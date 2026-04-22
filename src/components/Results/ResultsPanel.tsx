@@ -1,0 +1,221 @@
+import { memo, useState, useEffect, useRef } from "react";
+import type { QueryResult, DbError, ExplainResult, DatabaseEngine } from "../../types/database";
+import { ResultsGrid } from "./ResultsGrid";
+import { MessagesPanel } from "./MessagesPanel";
+import { PlanViewer } from "./PlanViewer";
+
+type BottomTab = "results" | "messages" | "plan";
+
+interface ResultsPanelProps {
+  results: QueryResult[] | null;
+  totalExecutionTimeMs: number;
+  error: DbError | null;
+  explainResult?: ExplainResult | null;
+  engine?: DatabaseEngine;
+  isLoading: boolean;
+  onCancel?: () => void;
+  isCancelling?: boolean;
+}
+
+const MIN_SECTION_HEIGHT = 150;
+
+export const ResultsPanel = memo(function ResultsPanel({
+  results,
+  totalExecutionTimeMs,
+  error,
+  explainResult,
+  engine,
+  isLoading,
+  onCancel,
+  isCancelling = false,
+}: ResultsPanelProps) {
+  const [activeTab, setActiveTab] = useState<BottomTab>("results");
+  const [collapsedSections, setCollapsedSections] = useState<Set<number>>(new Set());
+
+  const prevResultsRef = useRef(results);
+  const prevErrorRef = useRef(error);
+  const prevExplainRef = useRef(explainResult);
+
+  useEffect(() => {
+    if (error && error !== prevErrorRef.current) {
+      setActiveTab("messages");
+    } else if (explainResult && explainResult !== prevExplainRef.current) {
+      setActiveTab("plan");
+    } else if (results && results !== prevResultsRef.current) {
+      setActiveTab("results");
+      setCollapsedSections(new Set());
+    }
+    prevResultsRef.current = results;
+    prevErrorRef.current = error;
+    prevExplainRef.current = explainResult;
+  }, [results, error, explainResult]);
+
+  const toggleSection = (index: number) => {
+    setCollapsedSections((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  };
+
+  // Count how many result sets have SELECT data (columns)
+  const selectResults = results?.filter((r) => r.columns.length > 0) ?? [];
+  const hasMultipleResults = (results?.length ?? 0) > 1;
+
+  console.log("[Sukul] ResultsPanel: results =", results?.length ?? 0, "hasMultiple =", hasMultipleResults);
+
+  return (
+    <div className="h-full flex flex-col">
+      <div className="h-7 flex items-center border-b border-border bg-bg-secondary shrink-0">
+        <button
+          className={`px-3 h-full text-xs cursor-pointer border-b-2 transition-colors ${
+            activeTab === "results"
+              ? "border-b-accent text-text-primary"
+              : "border-b-transparent text-text-muted hover:text-text-secondary"
+          }`}
+          onClick={() => setActiveTab("results")}
+        >
+          Results
+          {selectResults.length > 1 && (
+            <span className="ml-1 text-text-muted">({selectResults.length})</span>
+          )}
+        </button>
+        <button
+          className={`px-3 h-full text-xs cursor-pointer border-b-2 transition-colors ${
+            activeTab === "messages"
+              ? "border-b-accent text-text-primary"
+              : "border-b-transparent text-text-muted hover:text-text-secondary"
+          }`}
+          onClick={() => setActiveTab("messages")}
+        >
+          Messages
+          {error && (
+            <span className="ml-1.5 w-1.5 h-1.5 rounded-full bg-error inline-block" />
+          )}
+        </button>
+        <button
+          className={`px-3 h-full text-xs cursor-pointer border-b-2 transition-colors ${
+            activeTab === "plan"
+              ? "border-b-accent text-text-primary"
+              : "border-b-transparent text-text-muted hover:text-text-secondary"
+          }`}
+          onClick={() => setActiveTab("plan")}
+        >
+          Plan
+          {explainResult && (
+            <span className="ml-1.5 w-1.5 h-1.5 rounded-full bg-accent inline-block" />
+          )}
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-hidden">
+        {activeTab === "results" ? (
+          results && hasMultipleResults ? (
+            <StackedResults
+              results={results}
+              collapsedSections={collapsedSections}
+              onToggleSection={toggleSection}
+              isLoading={isLoading}
+              onCancel={onCancel}
+              isCancelling={isCancelling}
+            />
+          ) : (
+            <ResultsGrid
+              result={results?.[0] ?? null}
+              isLoading={isLoading}
+              onCancel={onCancel}
+              isCancelling={isCancelling}
+            />
+          )
+        ) : activeTab === "messages" ? (
+          <MessagesPanel
+            results={results}
+            totalExecutionTimeMs={totalExecutionTimeMs}
+            error={error}
+            isLoading={isLoading}
+            onCancel={onCancel}
+            isCancelling={isCancelling}
+          />
+        ) : (
+          <PlanViewer
+            plan={explainResult ?? null}
+            engine={engine}
+            isLoading={isLoading}
+            onCancel={onCancel}
+            isCancelling={isCancelling}
+          />
+        )}
+      </div>
+    </div>
+  );
+});
+
+// --- Stacked SSMS-style results ---
+
+interface StackedResultsProps {
+  results: QueryResult[];
+  collapsedSections: Set<number>;
+  onToggleSection: (index: number) => void;
+  isLoading: boolean;
+  onCancel?: () => void;
+  isCancelling?: boolean;
+}
+
+function StackedResults({
+  results,
+  collapsedSections,
+  onToggleSection,
+  isLoading,
+  onCancel,
+  isCancelling,
+}: StackedResultsProps) {
+  return (
+    <div className="h-full flex flex-col overflow-auto">
+      {results.map((result, i) => {
+        const isCollapsed = collapsedSections.has(i);
+        const isDml = result.columns.length === 0 && result.row_count > 0;
+        const label = isDml
+          ? `Statement ${i + 1} (${result.row_count} affected)`
+          : `Result ${i + 1} (${result.row_count} row${result.row_count !== 1 ? "s" : ""})`;
+
+        return (
+          <div
+            key={i}
+            className={`flex flex-col overflow-hidden ${isCollapsed ? "shrink-0" : "shrink"}`}
+            style={isCollapsed ? undefined : { flex: 1, minHeight: MIN_SECTION_HEIGHT }}
+          >
+            {/* Section header */}
+            <button
+              className="h-6 flex items-center gap-1.5 px-2 border-b border-border bg-bg-elevated text-text-secondary text-[11px] cursor-pointer hover:text-text-primary hover:bg-bg-elevated/80 transition-colors shrink-0 select-none w-full text-left"
+              onClick={() => onToggleSection(i)}
+            >
+              <span className={`text-[9px] transition-transform ${isCollapsed ? "" : "rotate-90"}`}>&#9654;</span>
+              <span>{label}</span>
+            </button>
+
+            {/* Content */}
+            {!isCollapsed && (
+              <div className="flex-1 overflow-hidden">
+                {isDml ? (
+                  <div className="h-full flex items-start bg-bg-tertiary p-4">
+                    <span className="text-success text-sm font-mono">
+                      {result.row_count} row{result.row_count !== 1 ? "s" : ""} affected
+                    </span>
+                  </div>
+                ) : (
+                  <ResultsGrid
+                    result={result}
+                    isLoading={i === 0 && isLoading}
+                    onCancel={i === 0 ? onCancel : undefined}
+                    isCancelling={i === 0 ? isCancelling : false}
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}

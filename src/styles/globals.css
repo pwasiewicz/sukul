@@ -1,0 +1,123 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg-primary: #1e1e2e;
+  --color-bg-secondary: #181825;
+  --color-bg-tertiary: #11111b;
+  --color-bg-elevated: #313244;
+  --color-border: #45475a;
+  --color-text-primary: #cdd6f4;
+  --color-text-secondary: #a6adc8;
+  --color-text-muted: #6c7086;
+  --color-accent: #89b4fa;
+  --color-accent-hover: #74c7ec;
+  --color-success: #a6e3a1;
+  --color-error: #f38ba8;
+  --color-warning: #fab387;
+}
+
+/* Mocha (default) — values match @theme above */
+:root,
+[data-theme="mocha"] {
+  color-scheme: dark;
+}
+
+/* Latte (light) */
+[data-theme="latte"] {
+  color-scheme: light;
+  --color-bg-primary: #eff1f5;
+  --color-bg-secondary: #e6e9ef;
+  --color-bg-tertiary: #dce0e8;
+  --color-bg-elevated: #ccd0da;
+  --color-border: #bcc0cc;
+  --color-text-primary: #4c4f69;
+  --color-text-secondary: #5c5f77;
+  --color-text-muted: #9ca0b0;
+  --color-accent: #1e66f5;
+  --color-accent-hover: #209fb5;
+  --color-success: #40a02b;
+  --color-error: #d20f39;
+  --color-warning: #fe640b;
+}
+
+/* Gray (neutral dark) */
+[data-theme="gray"] {
+  color-scheme: dark;
+  --color-bg-primary: #1e1e1e;
+  --color-bg-secondary: #181818;
+  --color-bg-tertiary: #121212;
+  --color-bg-elevated: #2d2d2d;
+  --color-border: #3a3a3a;
+  --color-text-primary: #d4d4d4;
+  --color-text-secondary: #a0a0a0;
+  --color-text-muted: #666666;
+  --color-accent: #569cd6;
+  --color-accent-hover: #4fc1ff;
+  --color-success: #6a9955;
+  --color-error: #f44747;
+  --color-warning: #ce9178;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--color-bg-primary);
+  color: var(--color-text-primary);
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  overflow: hidden;
+  height: 100vh;
+  width: 100vw;
+}
+
+#root {
+  height: 100vh;
+  width: 100vw;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--color-bg-secondary);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--color-border);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-text-muted);
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.toast-appear {
+  animation: toastIn 160ms ease-out;
+}
+
+@keyframes toastOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+}
+
+.toast-exit {
+  animation: toastOut 180ms ease-in forwards;
+}

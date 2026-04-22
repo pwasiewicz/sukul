@@ -1,0 +1,129 @@
+use tauri::State;
+
+use crate::db::types::*;
+use crate::state::AppState;
+
+#[tauri::command]
+pub async fn get_databases(
+    connection_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, DbError> {
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    backend.get_databases().await
+}
+
+#[tauri::command]
+pub async fn get_schemas(
+    connection_id: String,
+    database: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, DbError> {
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    backend.get_schemas(&database).await
+}
+
+#[tauri::command]
+pub async fn get_tables(
+    connection_id: String,
+    database: String,
+    schema: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<TableInfo>, DbError> {
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    backend
+        .get_tables(&database, &schema)
+        .await
+}
+
+#[tauri::command]
+pub async fn build_select_query(
+    connection_id: String,
+    schema: String,
+    table: String,
+    limit: u32,
+    state: State<'_, AppState>,
+) -> Result<String, DbError> {
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    Ok(backend.build_select_query(&schema, &table, limit))
+}
+
+#[tauri::command]
+pub async fn get_routines(
+    connection_id: String,
+    database: String,
+    schema: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<RoutineInfo>, DbError> {
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    backend.get_routines(&database, &schema).await
+}
+
+#[tauri::command]
+pub async fn get_routine_definition(
+    connection_id: String,
+    database: String,
+    schema: String,
+    routine_name: String,
+    state: State<'_, AppState>,
+) -> Result<String, DbError> {
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    backend
+        .get_routine_definition(&database, &schema, &routine_name)
+        .await
+}
+
+#[tauri::command]
+pub async fn get_columns(
+    connection_id: String,
+    database: String,
+    schema: String,
+    table: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<ColumnInfo>, DbError> {
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    backend
+        .get_columns(&database, &schema, &table)
+        .await
+}

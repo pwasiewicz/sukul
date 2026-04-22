@@ -1,0 +1,54 @@
+[package]
+name = "sukul"
+version = "0.1.0"
+description = "A Tauri App"
+authors = ["you"]
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "sukul_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-chrono-0_4", "with-uuid-1"] }
+deadpool-postgres = "0.14"
+postgres-types = { version = "0.2", features = ["derive"] }
+async-trait = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+log = "0.4"
+rust_decimal = { version = "1", features = ["db-tokio-postgres"] }
+
+# SQL Server
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "chrono"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+
+# MySQL
+mysql_async = { version = "0.34", features = ["native-tls-tls"] }
+
+# SSH Tunnel
+russh = "0.46"
+russh-keys = "0.46"
+
+# URL parsing & regex
+url = "2"
+regex-lite = "0.1"
+
+# DBeaver import (AES-128-CBC decryption)
+aes = "0.8"
+cbc = "0.1"
+

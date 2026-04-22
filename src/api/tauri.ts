@@ -1,0 +1,126 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  Workspace,
+  MultiQueryResult,
+  ExplainResult,
+  TableInfo,
+  ColumnInfo,
+  RoutineInfo,
+  SavedConnectionConfig,
+} from "../types/database";
+
+export async function loadWorkspace(): Promise<Workspace> {
+  return invoke<Workspace>("load_workspace");
+}
+
+export async function saveWorkspace(workspace: Workspace): Promise<void> {
+  await invoke("save_workspace", { workspace });
+}
+
+export async function testConnection(
+  engine: SavedConnectionConfig["engine"],
+  connectionString: string,
+  sshTunnel: SavedConnectionConfig["ssh_tunnel"] | null
+): Promise<void> {
+  await invoke("test_connection", { engine, connectionString, sshTunnel });
+}
+
+export async function connect(
+  engine: SavedConnectionConfig["engine"],
+  connectionString: string,
+  sshTunnel: SavedConnectionConfig["ssh_tunnel"] | null
+): Promise<string> {
+  return invoke<string>("connect", { engine, connectionString, sshTunnel });
+}
+
+export async function disconnect(connectionId: string): Promise<void> {
+  await invoke("disconnect", { connectionId });
+}
+
+export async function executeQuery(
+  connectionId: string,
+  queryId: string,
+  sql: string,
+  database: string | null
+): Promise<MultiQueryResult> {
+  return invoke<MultiQueryResult>("execute_query", { connectionId, queryId, sql, database });
+}
+
+export async function cancelQuery(connectionId: string, queryId: string): Promise<void> {
+  await invoke("cancel_query", { connectionId, queryId });
+}
+
+export async function explainQuery(
+  connectionId: string,
+  sql: string,
+  database: string | null
+): Promise<ExplainResult> {
+  return invoke<ExplainResult>("explain_query", { connectionId, sql, database });
+}
+
+export async function getDatabases(connectionId: string): Promise<string[]> {
+  return invoke<string[]>("get_databases", { connectionId });
+}
+
+export async function getSchemas(connectionId: string, database: string): Promise<string[]> {
+  return invoke<string[]>("get_schemas", { connectionId, database });
+}
+
+export async function getTables(
+  connectionId: string,
+  database: string,
+  schema: string
+): Promise<TableInfo[]> {
+  return invoke<TableInfo[]>("get_tables", { connectionId, database, schema });
+}
+
+export async function getColumns(
+  connectionId: string,
+  database: string,
+  schema: string,
+  table: string
+): Promise<ColumnInfo[]> {
+  return invoke<ColumnInfo[]>("get_columns", { connectionId, database, schema, table });
+}
+
+export async function getRoutines(
+  connectionId: string,
+  database: string,
+  schema: string
+): Promise<RoutineInfo[]> {
+  return invoke<RoutineInfo[]>("get_routines", { connectionId, database, schema });
+}
+
+export async function getRoutineDefinition(
+  connectionId: string,
+  database: string,
+  schema: string,
+  routineName: string
+): Promise<string> {
+  return invoke<string>("get_routine_definition", { connectionId, database, schema, routineName });
+}
+
+export async function buildSelectQuery(
+  connectionId: string,
+  schema: string,
+  table: string,
+  limit: number
+): Promise<string> {
+  return invoke<string>("build_select_query", { connectionId, schema, table, limit });
+}
+
+export async function writeFile(path: string, content: string): Promise<void> {
+  await invoke("write_file", { path, content });
+}
+
+export async function readFileRaw(path: string): Promise<ArrayBuffer> {
+  return invoke<ArrayBuffer>("read_file_raw", { path });
+}
+
+export async function fileSize(path: string): Promise<number> {
+  return invoke<number>("file_size", { path });
+}
+
+export async function importDbeaver(dataSourcesPath: string): Promise<SavedConnectionConfig[]> {
+  return invoke<SavedConnectionConfig[]>("import_dbeaver", { dataSourcesPath });
+}

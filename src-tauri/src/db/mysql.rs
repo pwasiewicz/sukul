@@ -1,0 +1,449 @@
+use async_trait::async_trait;
+use mysql_async::prelude::*;
+use mysql_async::{Opts, OptsBuilder, Pool, Value as MysqlValue};
+use std::collections::HashMap;
+use std::time::Instant;
+use tokio::sync::Mutex;
+
+use super::types::*;
+use super::DatabaseBackend;
+
+pub struct MysqlBackend {
+    pool: Pool,
+    running_connection_ids: Mutex<HashMap<String, u64>>,
+}
+
+#[async_trait]
+impl DatabaseBackend for MysqlBackend {
+    async fn test_connection(connection_string: &str) -> Result<(), DbError>
+    where
+        Self: Sized,
+    {
+        let opts = parse_mysql_opts(connection_string)?;
+        let pool = Pool::new(opts);
+        let mut conn = pool.get_conn().await.map_err(map_mysql_error)?;
+        conn.query_drop("SELECT 1").await.map_err(map_mysql_error)?;
+        drop(conn);
+        pool.disconnect().await.map_err(map_mysql_error)?;
+        Ok(())
+    }
+
+    async fn connect(connection_string: &str) -> Result<Box<dyn DatabaseBackend>, DbError>
+    where
+        Self: Sized,
+    {
+        let opts = parse_mysql_opts(connection_string)?;
+        let pool = Pool::new(opts);
+
+        // Verify connection
+        let mut conn = pool.get_conn().await.map_err(map_mysql_error)?;
+        conn.query_drop("SELECT 1").await.map_err(map_mysql_error)?;
+        drop(conn);
+
+        Ok(Box::new(MysqlBackend {
+            pool,
+            running_connection_ids: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    async fn disconnect(&self) -> Result<(), DbError> {
+        self.pool.clone().disconnect().await.map_err(map_mysql_error)
+    }
+
+    async fn execute_query(
+        &self,
+        query_id: &str,
+        sql: &str,
+        database: Option<&str>,
+    ) -> Result<MultiQueryResult, DbError> {
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let current_id: Option<u64> = conn
+            .query_first("SELECT CONNECTION_ID()")
+            .await
+            .map_err(map_mysql_error)?;
+        if let Some(id) = current_id {
+            let mut lock = self.running_connection_ids.lock().await;
+            lock.insert(query_id.to_string(), id);
+        }
+
+        let start = Instant::now();
+        let result = async {
+            // Switch database context if requested
+            if let Some(db) = database {
+                conn.query_drop(format!("USE `{}`", db)).await.map_err(map_mysql_error)?;
+            }
+
+            let mut query_result = conn.query_iter(sql).await.map_err(map_mysql_error)?;
+            let mut results: Vec<QueryResult> = Vec::new();
+            let mut set_idx = 0usize;
+
+            loop {
+                let columns: Vec<ColumnMeta> = query_result
+                    .columns_ref()
+                    .iter()
+                    .map(|c| ColumnMeta {
+                        name: c.name_str().to_string(),
+                        data_type: mysql_type_to_string(c.column_type()),
+                    })
+                    .collect();
+
+                let rows: Vec<mysql_async::Row> =
+                    query_result.collect().await.map_err(map_mysql_error)?;
+
+                let affected = query_result.affected_rows();
+                let row_count = if !rows.is_empty() {
+                    rows.len()
+                } else {
+                    affected as usize
+                };
+
+                log::info!(
+                    "MySQL result set {}: {} col(s), {} row(s), {} affected",
+                    set_idx,
+                    columns.len(),
+                    rows.len(),
+                    affected
+                );
+                set_idx += 1;
+
+                if !columns.is_empty() || row_count > 0 {
+                    let result_rows: Vec<Vec<serde_json::Value>> = rows
+                        .into_iter()
+                        .map(|row| {
+                            let values = row.unwrap();
+                            values.iter().map(mysql_value_to_json).collect()
+                        })
+                        .collect();
+
+                    results.push(QueryResult {
+                        columns,
+                        rows: result_rows,
+                        row_count,
+                        execution_time_ms: 0,
+                    });
+                }
+
+                if query_result.is_empty() {
+                    break;
+                }
+            }
+
+            let total_execution_time_ms = start.elapsed().as_millis() as u64;
+            Ok(MultiQueryResult {
+                results,
+                total_execution_time_ms,
+            })
+        }
+        .await;
+
+        {
+            let mut lock = self.running_connection_ids.lock().await;
+            lock.remove(query_id);
+        }
+
+        result
+    }
+
+    async fn cancel_query(&self, query_id: &str) -> Result<(), DbError> {
+        let conn_id = {
+            let lock = self.running_connection_ids.lock().await;
+            lock.get(query_id).copied()
+        };
+        let conn_id = conn_id.ok_or_else(|| {
+            DbError::from(format!(
+                "No running MySQL query to cancel for query_id '{}'",
+                query_id
+            ))
+        })?;
+
+        let mut control_conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        control_conn
+            .query_drop(format!("KILL QUERY {}", conn_id))
+            .await
+            .map_err(map_mysql_error)?;
+
+        Ok(())
+    }
+
+    async fn get_databases(&self) -> Result<Vec<String>, DbError> {
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let rows: Vec<String> = conn.query("SHOW DATABASES").await.map_err(map_mysql_error)?;
+
+        let system_dbs = [
+            "information_schema",
+            "mysql",
+            "performance_schema",
+            "sys",
+        ];
+
+        Ok(rows
+            .into_iter()
+            .filter(|name| !system_dbs.contains(&name.as_str()))
+            .collect())
+    }
+
+    async fn get_schemas(&self, database: &str) -> Result<Vec<String>, DbError> {
+        // MySQL: database IS the schema
+        Ok(vec![database.to_string()])
+    }
+
+    async fn get_tables(
+        &self,
+        _database: &str,
+        schema: &str,
+    ) -> Result<Vec<TableInfo>, DbError> {
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let rows: Vec<mysql_async::Row> = conn
+            .exec(
+                "SELECT TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES \
+                 WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME",
+                (schema,),
+            )
+            .await
+            .map_err(map_mysql_error)?;
+
+        Ok(rows
+            .iter()
+            .map(|r| TableInfo {
+                name: r.get::<String, _>(0).unwrap_or_default(),
+                table_type: r.get::<String, _>(1).unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    async fn get_columns(
+        &self,
+        _database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Vec<ColumnInfo>, DbError> {
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let rows: Vec<mysql_async::Row> = conn
+            .exec(
+                "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, ORDINAL_POSITION, \
+                 CASE WHEN COLUMN_KEY = 'PRI' THEN 1 ELSE 0 END AS is_pk \
+                 FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                 ORDER BY ORDINAL_POSITION",
+                (schema, table),
+            )
+            .await
+            .map_err(map_mysql_error)?;
+
+        Ok(rows
+            .iter()
+            .map(|r| ColumnInfo {
+                name: r.get::<String, _>(0).unwrap_or_default(),
+                data_type: r.get::<String, _>(1).unwrap_or_default(),
+                is_nullable: r.get::<String, _>(2).unwrap_or_default() == "YES",
+                ordinal_position: r.get::<i32, _>(3).unwrap_or(0),
+                is_primary_key: r.get::<i32, _>(4).unwrap_or(0) != 0,
+            })
+            .collect())
+    }
+
+    async fn get_routines(
+        &self,
+        _database: &str,
+        schema: &str,
+    ) -> Result<Vec<RoutineInfo>, DbError> {
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let rows: Vec<mysql_async::Row> = conn
+            .exec(
+                "SELECT ROUTINE_NAME, ROUTINE_TYPE, DATA_TYPE \
+                 FROM INFORMATION_SCHEMA.ROUTINES \
+                 WHERE ROUTINE_SCHEMA = ? \
+                 ORDER BY ROUTINE_TYPE, ROUTINE_NAME",
+                (schema,),
+            )
+            .await
+            .map_err(map_mysql_error)?;
+
+        Ok(rows
+            .iter()
+            .map(|r| RoutineInfo {
+                name: r.get::<String, _>(0).unwrap_or_default(),
+                routine_type: r.get::<String, _>(1).unwrap_or_default(),
+                data_type: r.get::<Option<String>, _>(2).unwrap_or(None),
+            })
+            .collect())
+    }
+
+    async fn get_routine_definition(
+        &self,
+        _database: &str,
+        schema: &str,
+        routine_name: &str,
+    ) -> Result<String, DbError> {
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let row: Option<String> = conn
+            .exec_first(
+                "SELECT ROUTINE_DEFINITION FROM INFORMATION_SCHEMA.ROUTINES \
+                 WHERE ROUTINE_SCHEMA = ? AND ROUTINE_NAME = ?",
+                (schema, routine_name),
+            )
+            .await
+            .map_err(map_mysql_error)?;
+
+        match row {
+            Some(def) => Ok(def),
+            None => Err(DbError::from(format!(
+                "Routine '{}' not found in schema '{}'",
+                routine_name, schema
+            ))),
+        }
+    }
+
+    async fn explain_query(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+    ) -> Result<ExplainResult, DbError> {
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+
+        if let Some(db) = database {
+            conn.query_drop(format!("USE `{}`", db))
+                .await
+                .map_err(map_mysql_error)?;
+        }
+
+        let start = Instant::now();
+        let explain_sql = format!("EXPLAIN FORMAT=JSON {}", sql);
+        let plan: Option<String> = conn.query_first(&explain_sql).await.map_err(map_mysql_error)?;
+        let execution_time_ms = start.elapsed().as_millis() as u64;
+
+        Ok(ExplainResult {
+            plan: plan.unwrap_or_else(|| "{}".to_string()),
+            execution_time_ms,
+        })
+    }
+
+    fn engine(&self) -> DatabaseEngine {
+        DatabaseEngine::Mysql
+    }
+
+    fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
+        format!("SELECT * FROM `{}`.`{}` LIMIT {};", schema, table, limit)
+    }
+}
+
+fn parse_mysql_opts(input: &str) -> Result<Opts, DbError> {
+    // URL format: mysql://user:pass@host:port/db
+    if input.starts_with("mysql://") {
+        return Opts::from_url(input).map_err(|e| DbError {
+            message: format!("Invalid MySQL URL: {}", e),
+            code: None,
+        });
+    }
+
+    // Key-value format (.NET style): Server=localhost;Port=3306;Database=db;User=root;Password=pass;
+    let mut builder = OptsBuilder::default();
+
+    for pair in input.split(';') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = pair.split_once('=') {
+            let value = value.trim();
+            match key.trim().to_lowercase().as_str() {
+                "host" | "server" | "data source" => {
+                    builder = builder.ip_or_hostname(value);
+                }
+                "port" => {
+                    if let Ok(p) = value.parse::<u16>() {
+                        builder = builder.tcp_port(p);
+                    }
+                }
+                "database" | "initial catalog" => {
+                    builder = builder.db_name(Some(value));
+                }
+                "username" | "user id" | "uid" | "user" => {
+                    builder = builder.user(Some(value));
+                }
+                "password" | "pwd" => {
+                    builder = builder.pass(Some(value));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(Opts::from(builder))
+}
+
+fn map_mysql_error(e: mysql_async::Error) -> DbError {
+    match &e {
+        mysql_async::Error::Server(server_err) => DbError {
+            message: format!("MySQL Error {}: {}", server_err.code, server_err.message),
+            code: Some(server_err.code.to_string()),
+        },
+        _ => DbError {
+            message: format!("{}", e),
+            code: None,
+        },
+    }
+}
+
+fn mysql_type_to_string(col_type: mysql_async::consts::ColumnType) -> String {
+    use mysql_async::consts::ColumnType as CT;
+    match col_type {
+        CT::MYSQL_TYPE_TINY => "tinyint",
+        CT::MYSQL_TYPE_SHORT => "smallint",
+        CT::MYSQL_TYPE_LONG => "int",
+        CT::MYSQL_TYPE_LONGLONG => "bigint",
+        CT::MYSQL_TYPE_INT24 => "mediumint",
+        CT::MYSQL_TYPE_FLOAT => "float",
+        CT::MYSQL_TYPE_DOUBLE => "double",
+        CT::MYSQL_TYPE_DECIMAL | CT::MYSQL_TYPE_NEWDECIMAL => "decimal",
+        CT::MYSQL_TYPE_VARCHAR | CT::MYSQL_TYPE_VAR_STRING | CT::MYSQL_TYPE_STRING => "varchar",
+        CT::MYSQL_TYPE_BLOB | CT::MYSQL_TYPE_TINY_BLOB | CT::MYSQL_TYPE_MEDIUM_BLOB
+        | CT::MYSQL_TYPE_LONG_BLOB => "blob",
+        CT::MYSQL_TYPE_DATE | CT::MYSQL_TYPE_NEWDATE => "date",
+        CT::MYSQL_TYPE_TIME | CT::MYSQL_TYPE_TIME2 => "time",
+        CT::MYSQL_TYPE_DATETIME | CT::MYSQL_TYPE_DATETIME2 => "datetime",
+        CT::MYSQL_TYPE_TIMESTAMP | CT::MYSQL_TYPE_TIMESTAMP2 => "timestamp",
+        CT::MYSQL_TYPE_BIT => "bit",
+        CT::MYSQL_TYPE_JSON => "json",
+        CT::MYSQL_TYPE_ENUM => "enum",
+        CT::MYSQL_TYPE_SET => "set",
+        CT::MYSQL_TYPE_YEAR => "year",
+        CT::MYSQL_TYPE_NULL => "null",
+        CT::MYSQL_TYPE_GEOMETRY => "geometry",
+        _ => "unknown",
+    }
+    .to_string()
+}
+
+fn mysql_value_to_json(val: &MysqlValue) -> serde_json::Value {
+    match val {
+        MysqlValue::NULL => serde_json::Value::Null,
+        MysqlValue::Int(i) => serde_json::Value::Number((*i).into()),
+        MysqlValue::UInt(u) => serde_json::Value::Number((*u).into()),
+        MysqlValue::Float(f) => serde_json::Number::from_f64(*f as f64)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        MysqlValue::Double(d) => serde_json::Number::from_f64(*d)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        MysqlValue::Bytes(b) => String::from_utf8(b.clone())
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|_| {
+                serde_json::Value::String(format!("<binary {} bytes>", b.len()))
+            }),
+        MysqlValue::Date(y, m, d, h, mi, s, _us) => serde_json::Value::String(format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            y, m, d, h, mi, s
+        )),
+        MysqlValue::Time(neg, d, h, mi, s, _us) => {
+            let sign = if *neg { "-" } else { "" };
+            serde_json::Value::String(format!(
+                "{}{:02}:{:02}:{:02}",
+                sign,
+                *d * 24 + (*h as u32),
+                mi,
+                s
+            ))
+        }
+    }
+}

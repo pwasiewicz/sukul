@@ -1,0 +1,82 @@
+export const TAURI_COMMANDS = {
+  loadWorkspace: {
+    logPrefix: "load_workspace",
+    errorMessage: "Failed to load workspace",
+  },
+  saveWorkspace: {
+    logPrefix: "save_workspace",
+    errorMessage: "Failed to save workspace",
+  },
+  testConnection: {
+    logPrefix: "test_connection",
+    errorMessage: "Connection failed",
+  },
+  connect: {
+    logPrefix: "connect",
+    errorMessage: "Failed to connect",
+  },
+  disconnect: {
+    logPrefix: "disconnect",
+    errorMessage: "Failed to disconnect",
+  },
+  executeQuery: {
+    logPrefix: "execute_query",
+    errorMessage: "Query failed",
+  },
+  cancelQuery: {
+    logPrefix: "cancel_query",
+    errorMessage: "Failed to cancel query",
+  },
+  explainQuery: {
+    logPrefix: "explain_query",
+    errorMessage: "Failed to generate execution plan",
+  },
+  getDatabases: {
+    logPrefix: "get_databases",
+    errorMessage: "Failed to load databases",
+  },
+  getSchemas: {
+    logPrefix: "get_schemas",
+    errorMessage: "Failed to load schemas",
+  },
+  getTables: {
+    logPrefix: "get_tables",
+    errorMessage: "Failed to load tables",
+  },
+  getColumns: {
+    logPrefix: "get_columns",
+    errorMessage: "Failed to load columns",
+  },
+  getRoutines: {
+    logPrefix: "get_routines",
+    errorMessage: "Failed to load routines",
+  },
+  getRoutineDefinition: {
+    logPrefix: "get_routine_definition",
+    errorMessage: "Failed to load routine definition",
+  },
+  buildSelectQuery: {
+    logPrefix: "build_select_query",
+    errorMessage: "Failed to build query",
+  },
+  fileSize: {
+    logPrefix: "file_size",
+    errorMessage: "Failed to read file info",
+  },
+  readFileRaw: {
+    logPrefix: "read_file_raw",
+    errorMessage: "Failed to read file",
+  },
+  writeFile: {
+    logPrefix: "write_file",
+    errorMessage: "Failed to write file",
+  },
+  importDbeaver: {
+    logPrefix: "import_dbeaver",
+    errorMessage: "Failed to import from DBeaver",
+  },
+} as const;
+
+export type TauriCommandKey = keyof typeof TAURI_COMMANDS;
+
+export type TauriCommandConfig = (typeof TAURI_COMMANDS)[TauriCommandKey];

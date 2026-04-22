@@ -1,0 +1,146 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnMeta {
+    pub name: String,
+    pub data_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryResult {
+    pub columns: Vec<ColumnMeta>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub row_count: usize,
+    pub execution_time_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiQueryResult {
+    pub results: Vec<QueryResult>,
+    pub total_execution_time_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExplainResult {
+    pub plan: String,
+    pub execution_time_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableInfo {
+    pub name: String,
+    pub table_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub data_type: String,
+    pub is_nullable: bool,
+    pub is_primary_key: bool,
+    pub ordinal_position: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutineInfo {
+    pub name: String,
+    pub routine_type: String,
+    pub data_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseEngine {
+    Postgres,
+    Mssql,
+    Mysql,
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionConfig {
+    pub id: String,
+    pub engine: DatabaseEngine,
+    pub connection_string: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbError {
+    pub message: String,
+    pub code: Option<String>,
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl From<String> for DbError {
+    fn from(s: String) -> Self {
+        DbError {
+            message: s,
+            code: None,
+        }
+    }
+}
+
+// SSH Tunnel types
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshTunnelConfig {
+    pub ssh_host: String,
+    pub ssh_port: u16,
+    pub ssh_username: String,
+    pub auth_method: SshAuthMethod,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum SshAuthMethod {
+    Password { password: String },
+    KeyFile { key_path: String, passphrase: Option<String> },
+}
+
+// Workspace persistence types
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedConnectionConfig {
+    pub engine: DatabaseEngine,
+    pub connection_string: String,
+    pub display_name: String,
+    pub ssh_tunnel: Option<SshTunnelConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum WorkspaceItem {
+    Folder {
+        id: String,
+        name: String,
+        children: Vec<WorkspaceItem>,
+        expanded: bool,
+    },
+    Connection {
+        id: String,
+        config: SavedConnectionConfig,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Workspace {
+    pub version: u32,
+    pub items: Vec<WorkspaceItem>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Workspace {
+            version: 1,
+            items: Vec::new(),
+        }
+    }
+}

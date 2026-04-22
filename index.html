@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/tauri.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sukul</title>
+    <script>
+      // Sync theme before first paint to prevent flash
+      (function() {
+        var t = localStorage.getItem('sukul-theme');
+        if (t === 'mocha' || t === 'latte' || t === 'gray') {
+          document.documentElement.dataset.theme = t;
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

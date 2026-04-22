@@ -1,0 +1,47 @@
+mod commands;
+mod db;
+mod ssh_tunnel;
+mod state;
+
+use state::AppState;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    // Set WebView2 heap limit before initialization (more reliable than additionalBrowserArgs)
+    #[cfg(target_os = "windows")]
+    unsafe {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--js-flags=--max-old-space-size=4096 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+        );
+    }
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState::new())
+        .invoke_handler(tauri::generate_handler![
+            commands::connection::test_connection,
+            commands::connection::connect,
+            commands::connection::disconnect,
+            commands::query::execute_query,
+            commands::query::cancel_query,
+            commands::query::explain_query,
+            commands::schema::get_databases,
+            commands::schema::get_schemas,
+            commands::schema::get_tables,
+            commands::schema::get_columns,
+            commands::schema::get_routines,
+            commands::schema::get_routine_definition,
+            commands::schema::build_select_query,
+            commands::workspace::load_workspace,
+            commands::workspace::save_workspace,
+            commands::export::write_file,
+            commands::export::read_file,
+            commands::export::read_file_raw,
+            commands::export::file_size,
+            commands::import::import_dbeaver,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
