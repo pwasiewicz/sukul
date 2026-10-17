@@ -4,21 +4,21 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 
 ## Tech Stack
 
-- **Backend:** Tauri 2 (Rust) — `tokio-postgres`/`deadpool-postgres`, `tiberius` (MSSQL), `mysql_async`, `russh`/`russh-keys` (SSH), `rust_decimal`, `chrono`, `uuid`, `aes`/`cbc` (DBeaver import)
+- **Backend:** Tauri 2 (Rust) — `tokio-postgres`/`deadpool-postgres` + `postgres-native-tls`, `tiberius` (MSSQL), `mysql_async`, `russh`/`russh-keys` (SSH), `keyring` (hasla), `rust_decimal`, `chrono`, `uuid`, `aes`/`cbc` (DBeaver import)
 - **Frontend:** React 19, TypeScript, Monaco Editor, Tailwind CSS v4 (3 motywy: Mocha/Latte/Gray), `sql-formatter`, `html-to-image`
-- **Build:** pnpm, Vite 7, dev/build z **Windows** (nie WSL): `pnpm tauri dev` / `pnpm tauri build`
+- **Build:** pnpm, Vite 7. Windows (nie WSL): `pnpm tauri dev` / `pnpm tauri build`. Linux: `scripts/install-linux.sh` (build + instalacja do `~/.local`, wpis w launcherze; `--pull`, `--uninstall`)
 
 ## Architektura
 
 ### Rust (`src-tauri/src/`)
 - `db/mod.rs` — trait `DatabaseBackend` (async_trait), każdy silnik = osobny plik
 - `db/types.rs` — QueryResult, ColumnMeta, TableInfo, ColumnInfo, RoutineInfo, DbError, DatabaseEngine, SavedConnectionConfig (z `ssh_tunnel`), WorkspaceItem (serde tagged enum), Workspace
-- `db/postgres.rs` — `PostgresBackend`: deadpool-postgres, per-database pool cache (`client_for_db(database)`), `normalize_connection_string()` (.NET→PG), `pg_value_to_json()`, `EwkbReader` (PostGIS EWKB→WKT), `running_pids` (cancel tracking)
-- `db/mssql.rs` — `MssqlBackend`: tiberius, `Arc<Mutex<Client>>` (single conn for queries), `schema_client()` (osobne TCP dla metadanych), natywne ADO.NET parsing
-- `db/mysql.rs` — `MysqlBackend`: mysql_async Pool, URL i key-value, database=schema, `running_connection_ids` (cancel tracking)
-- `ssh_tunnel.rs` — local port forwarding via `russh`, transparent rewrite connection string na `localhost:random_port`
+- `db/postgres.rs` — `PostgresBackend`: `sessions` (dedykowany `Client` per karta), pula tylko na metadane/EXPLAIN + per-database pool cache (`client_for_db`), `parse_pg_config()` (sslmode/sslrootcert → TLS), `normalize_connection_string()` (.NET→PG), `parse_pg_kv`/`format_pg_kv`, `pg_value_to_json()`, `EwkbReader` (PostGIS EWKB→WKT), `running` (CancelToken per karta)
+- `db/mssql.rs` — `MssqlBackend`: tiberius, `sessions` (polaczenie per karta, `needs_reconnect`), `meta` (jedno cache'owane polaczenie na metadane), `fresh_client()` (KILL, EXPLAIN), natywne ADO.NET parsing
+- `db/mysql.rs` — `MysqlBackend`: mysql_async Pool, `sessions` (Conn per karta), URL i key-value (+ `SslMode`), database=schema, `running_connection_ids` (cancel tracking)
+- `ssh_tunnel.rs` — local port forwarding via `russh`, weryfikacja klucza hosta (known_hosts, TOFU), `Drop` zamyka tunel, transparent rewrite connection string na `localhost:random_port`
 - `state.rs` — `AppState`: connections `HashMap<String, Arc<dyn DatabaseBackend>>` + tunnels `HashMap<String, SshTunnel>`
-- `commands/` — connection (z SSH), query (`execute_query` + `cancel_query`), schema (`get_routines`, `get_routine_definition`, `build_select_query`), export (`write_file`, `read_file`, `read_file_raw`), workspace (load/save JSON), import (DBeaver)
+- `commands/` — connection (z SSH, `open_tunnel()`), query (`execute_query` + `cancel_query` + `close_query_session`), schema (`get_routines`, `get_routine_definition`, `build_select_query`), export (`write_file`, `read_file`, `read_file_raw`), workspace (load/save JSON), import (DBeaver)
 
 ### Frontend (`src/`)
 - `AppLayout.tsx` — layout z recznym resize, `useTabs`, screenshot (html-to-image)
@@ -35,18 +35,20 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 
 ## Kluczowe mechanizmy
 
-### execute_query — multi-result + database context
+### execute_query — sesja per karta, multi-result, limit wierszy
+- **Sesja per karta**: `query_id` = id karty = klucz dedykowanego polaczenia. `SET`, tabele tymczasowe, `USE` i otwarte transakcje zyja miedzy uruchomieniami w karcie i nie przeciekaja do innych. Zamkniecie karty → `close_query_session`. PG: zmiana bazy w karcie = nowa sesja.
+- **Limit wierszy**: `max_rows` z frontendu (Settings, localStorage `sukul-max-rows`, domyslnie 10 000, 0 = bez limitu). Wyniki sa streamowane; po limicie `QueryResult.truncated = true`. PG porzuca stream (tokio-postgres odrzuca reszte), MSSQL/MySQL doczytuja i odrzucaja (protokol tego wymaga).
 - Zwraca `MultiQueryResult { results: Vec<QueryResult>, total_execution_time_ms }`
-- **PG**: `split_sql_statements()` (respektuje stringi, komentarze, $$dollar$$), kazdy osobno z `prepare()+query()`
-- **MSSQL**: `stream.into_results()` (natywne multi-result), `USE [db]` osobno przez `execute()`
-- **MySQL**: `conn.query_iter()` + petla po result setach, `` USE `db` ``
+- **PG**: `split_sql_statements()` (respektuje stringi, `E'\''`, komentarze, $$dollar$$, `$1`), kazdy osobno `prepare()` + `query_raw()`
+- **MSSQL**: `QueryStream` po `QueryItem` (Metadata = nowy result set, takze pusty), `USE [db]` osobno przez `execute()`
+- **MySQL**: `conn.query_iter()` + `next()` po wierszach, `` USE `db` ``
 - DML: `columns: [], rows: [], row_count: affected`. Detection: `columns.length === 0 && row_count > 0`
 
 ### Query Cancellation
-- **PG**: `pg_backend_pid()` → `pg_cancel_backend()` na osobnym kliencie
-- **MSSQL**: NIE ZAIMPLEMENTOWANY
-- **MySQL**: `CONNECTION_ID()` → `KILL QUERY {id}` na osobnym conn
-- Cleanup: `running_pids`/`running_connection_ids` czyszczone w finally
+- **PG**: `client.cancel_token()` → `cancel_query(tls)` (protokol PG, bez puli)
+- **MSSQL**: `KILL {spid}` na `fresh_client()` (tiberius nie ma ATTENTION) — ginie tylko sesja tej karty, `needs_reconnect`
+- **MySQL**: `conn.id()` → `KILL QUERY {id}` na osobnym conn
+- Cleanup: `running`/`running_spids`/`running_connection_ids` czyszczone po zapytaniu
 
 ### Trzy tryby edytora (wg rozmiaru pliku)
 | Rozmiar | Edytor | Opis |
@@ -65,7 +67,14 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 ### SSH Tunnel
 - Transparent: extract host:port → start tunnel → rewrite conn string → connect through localhost
 - Auth: password lub key file (`russh_keys::load_secret_key`)
-- PG: URL lub key-value rewrite. MSSQL: ADO.NET `Server=tcp:host,port` regex. MySQL: URL.
+- PG: URL lub (po normalizacji .NET) key-value przez `parse_pg_kv`. MSSQL: ADO.NET `Server=tcp:host,port`. MySQL: URL lub ADO.NET `Server=;Port=`.
+- **Klucz hosta**: najpierw `~/.ssh/known_hosts` (tylko odczyt), potem `<app_data>/known_hosts`. Nieznany → zapis do pliku aplikacji (TOFU, jak `accept-new`). Zmieniony → odmowa z komunikatem plik:linia.
+- `key_path` z `~/` jest rozwijany. Tunel zamyka sie przy dropie (takze gdy polaczenie z baza padnie przez `?`).
+
+### TLS
+- **PG**: `sslmode` jak libpq: `disable`, `prefer` (domyslnie), `require` (bez weryfikacji certyfikatu), `verify-ca`, `verify-full`; .NET `SSL Mode=VerifyFull` tez. `sslrootcert=<PEM>` = wlasne CA. tokio-postgres nie zna `verify-*` ani `sslrootcert` → `extract_tls_params()` wycina je przed parsowaniem.
+- **MSSQL**: `Encrypt`/`TrustServerCertificate` z ADO.NET (tiberius, na Linuxie OpenSSL — stare serwery z TLS 1.0 moga nie przejsc).
+- **MySQL**: URL (`require_ssl=true` itd.) albo key-value `SslMode=None|Required|VerifyCA|VerifyFull`.
 
 ### System motywow
 - **UI**: CSS custom properties `--color-*` w `@theme` (Tailwind v4), nadpisywane `[data-theme]`. 3 motywy: Mocha (default), Latte (light), Gray.
@@ -74,7 +83,8 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - **Dodawanie motywu UI**: `globals.css` (13 tokenow) → `SettingsModal` → `ThemeName` union → `DEFAULT_MONACO` mapping → walidacja w `useTheme` + `index.html`
 
 ### Workspace
-- `%APPDATA%/com.sukul.app/workspace.json` (Rust tokio::fs)
+- `app_data_dir()/workspace.json` (Windows `%APPDATA%/com.sukul.app`, Linux `~/.local/share/com.sukul.app`), zapis atomowy (tmp + fsync + rename)
+- **Hasla w keyringu** (`keyring`: Credential Manager / Secret Service / Keychain), serwis `com.sukul.app`, konto = `workspaceId`, wartosc = JSON `{connection_string, ssh_password, ssh_passphrase}`. W pliku: connection string bez hasla + `secrets_in_keyring: true`. `load_workspace` odtwarza hasla (frontend widzi pelne dane) i migruje stare jawne hasla. Keyring niedostepny → zostaje jawny tekst w pliku (bez utraty danych). Zapis do keyringa tylko przy zmianie (`KEYRING_CACHE`).
 - `WorkspaceItem`: Folder (nested) | Connection. `SavedConnectionConfig` z opcjonalnym `ssh_tunnel`
 - Dwa systemy ID: `workspaceId` (UUID, persystowane) vs `connectionId` (runtime, sesyjne) — NIE mieszac
 - Debounced save 500ms, disconnected = greyed out
@@ -83,7 +93,11 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - PPM w drzewie → "Import from DBeaver" → `data-sources.json` + dekrypcja `credentials-config.json` (AES-128-CBC, publiczny klucz DBeaver)
 - Provider mapping: `postgresql`→PG, `mysql`→MySQL, `sqlserver`/`mssql`→MSSQL, reszta skip
 
-## Gotchas — WebView2 / Tauri
+## Gotchas — WebView2 / WebKitGTK / Tauri
+
+- **Monaco z bundla** (`src/monacoSetup.ts`: `loader.config({ monaco })` + workery `?worker`), NIE z CDN — dziala offline i pod CSP. Nowy jezyk z workerem → dodaj do `getWorker`.
+- **CSP** w `tauri.conf.json` (`devCsp: null` dla HMR). Zewnetrzne zasoby (fonty, CDN) zostana zablokowane.
+- **Linux (WebKitGTK)**: `additionalBrowserArgs`/`WEBVIEW2_*` dzialaja tylko na Windows. Dialog plikow GTK: nie uzywac `extensions: ["*"]` (robi sie `*.*` i chowa pliki bez kropki, np. `id_ed25519`).
 
 - **Re-render freeze**: Ciezkie komponenty MUSZA miec `React.memo()`. TanStack Table, react-resizable-panels, react-arborist — wszystkie wyjebane, zastapione plain HTML/custom code
 - **Monaco**: uncontrolled (`defaultValue`), update przez `setValue()`. `onChange` via `Editor onChange` prop + `prevValueRef` (zapobiega petli)
@@ -125,7 +139,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 
 ## Gotchas — rozne
 
-- **russh**: `check_server_key` → `Ok(true)`, port = `u32`, `channel.into_stream()` + `tokio::io::split`
+- **russh**: `check_server_key` → known_hosts (patrz SSH Tunnel), port = `u32`, `channel.into_stream()` + `tokio::io::split`. `learn_known_hosts_path` jest w `russh_keys::known_hosts` (nie re-exportowany)
 - **initialDatabase dropdown**: SqlEditor jest memo'd, ten sam connectionId nie odpala useEffect → osobny `useEffect([initialDatabase])`
 - **PG cross-database**: per-database pool cache (`client_for_db`), MSSQL uzywa `[db].INFORMATION_SCHEMA`
 - **IIFE async**: `(|| async { ... })()` nie dziala z `&mut` (borrow checker) — uzywac bare `async { ... }`
@@ -153,6 +167,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 ## Polecenia
 
 ```bash
-pnpm tauri dev      # Dev (z Windows!)
-pnpm tauri build    # Release (z Windows!)
+pnpm tauri dev                  # Dev (Windows: z Windows, nie WSL)
+pnpm tauri build                # Release
+scripts/install-linux.sh        # Linux: build + instalacja/aktualizacja w ~/.local (launcher)
 ```

@@ -26,6 +26,7 @@ pub fn run() {
             commands::connection::disconnect,
             commands::query::execute_query,
             commands::query::cancel_query,
+            commands::query::close_query_session,
             commands::query::explain_query,
             commands::schema::get_databases,
             commands::schema::get_schemas,

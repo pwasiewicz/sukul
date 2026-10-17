@@ -1,6 +1,6 @@
 use tauri::State;
 
-use crate::db::types::{DbError, ExplainResult, MultiQueryResult};
+use crate::db::types::{effective_max_rows, DbError, ExplainResult, MultiQueryResult};
 use crate::state::AppState;
 
 #[tauri::command]
@@ -9,6 +9,7 @@ pub async fn execute_query(
     query_id: String,
     sql: String,
     database: Option<String>,
+    max_rows: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<MultiQueryResult, DbError> {
     let backend = {
@@ -19,7 +20,9 @@ pub async fn execute_query(
             .ok_or_else(|| DbError::from(format!("No connection found with id: {}", connection_id)))?
     };
 
-    backend.execute_query(&query_id, &sql, database.as_deref()).await
+    backend
+        .execute_query(&query_id, &sql, database.as_deref(), effective_max_rows(max_rows))
+        .await
 }
 
 #[tauri::command]
@@ -55,4 +58,17 @@ pub async fn explain_query(
     };
 
     backend.explain_query(&sql, database.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn close_query_session(
+    connection_id: String,
+    query_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), DbError> {
+    let backend = state.connections.lock().await.get(&connection_id).cloned();
+    if let Some(backend) = backend {
+        backend.close_session(&query_id).await;
+    }
+    Ok(())
 }

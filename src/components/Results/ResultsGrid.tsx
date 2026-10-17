@@ -371,6 +371,14 @@ export const ResultsGrid = memo(function ResultsGrid({
       {/* Status bar */}
       <div className="h-7 flex items-center px-3 border-b border-border text-xs text-text-secondary shrink-0">
         <span>{result.row_count} row{result.row_count !== 1 ? "s" : ""}</span>
+        {result.truncated && (
+          <span
+            className="ml-2 text-warning"
+            title="Result truncated to the row limit. Change it in Settings or add LIMIT/TOP to the query."
+          >
+            (limit reached — more rows available)
+          </span>
+        )}
         <span className="mx-2 text-border">|</span>
         <span>{result.execution_time_ms}ms</span>
         <span className="mx-2 text-border">|</span>

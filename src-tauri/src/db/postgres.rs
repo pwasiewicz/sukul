@@ -1,19 +1,36 @@
 use async_trait::async_trait;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
-use tokio_postgres::types::Type;
-use tokio_postgres::NoTls;
+use futures_util::{pin_mut, TryStreamExt};
+use postgres_native_tls::MakeTlsConnector;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
+use tokio_postgres::config::SslMode;
+use tokio_postgres::types::{ToSql, Type};
+use tokio_postgres::{CancelToken, Client};
 
 use super::types::*;
 use super::DatabaseBackend;
 
+/// Dedykowane polaczenie jednej karty edytora. Dzieki temu `SET`, tabele tymczasowe
+/// i otwarte transakcje zyja miedzy kolejnymi uruchomieniami w tej samej karcie
+/// i nigdy nie przeciekaja do innych kart (jak przy wspolnej puli).
+struct Session {
+    database: Option<String>,
+    client: Client,
+    /// Serializuje zapytania w obrebie karty.
+    exec_lock: Mutex<()>,
+}
+
 pub struct PostgresBackend {
+    /// Pula tylko dla metadanych (drzewo, autocomplete) i EXPLAIN.
     pool: Pool,
     base_config: tokio_postgres::Config,
+    tls: MakeTlsConnector,
     db_pools: Mutex<HashMap<String, Pool>>,
-    running_pids: Mutex<HashMap<String, i32>>,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    running: Mutex<HashMap<String, CancelToken>>,
 }
 
 impl PostgresBackend {
@@ -30,22 +47,60 @@ impl PostgresBackend {
         let mut config = self.base_config.clone();
         config.dbname(database);
 
-        let mgr_config = ManagerConfig {
-            recycling_method: RecyclingMethod::Fast,
-        };
-        let mgr = Manager::from_config(config, NoTls, mgr_config);
-        let pool = Pool::builder(mgr)
-            .max_size(2)
-            .build()
-            .map_err(|e| DbError {
-                message: format!("Failed to create pool for database '{}': {}", database, e),
-                code: None,
-            })?;
+        let pool = build_pool(config, self.tls.clone(), 2).map_err(|e| DbError {
+            message: format!("Failed to create pool for database '{}': {}", database, e.message),
+            code: None,
+        })?;
 
         let client = pool.get().await.map_err(map_pool_error)?;
         pools.insert(database.to_string(), pool);
         Ok(client)
     }
+
+    /// Sesja karty `query_id` dla bazy `database`. Zmiana bazy w karcie albo zerwane
+    /// polaczenie = nowa sesja (stara jest zamykana).
+    async fn session_for(&self, query_id: &str, database: Option<&str>) -> Result<Arc<Session>, DbError> {
+        let wanted = database.map(str::to_string);
+        let mut sessions = self.sessions.lock().await;
+        if let Some(existing) = sessions.get(query_id) {
+            if existing.database == wanted && !existing.client.is_closed() {
+                return Ok(existing.clone());
+            }
+        }
+
+        let mut config = self.base_config.clone();
+        if let Some(db) = database {
+            config.dbname(db);
+        }
+        let (client, connection) = config
+            .connect(self.tls.clone())
+            .await
+            .map_err(map_query_error)?;
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                log::warn!("PG session connection closed: {}", e);
+            }
+        });
+
+        let session = Arc::new(Session {
+            database: wanted,
+            client,
+            exec_lock: Mutex::new(()),
+        });
+        sessions.insert(query_id.to_string(), session.clone());
+        Ok(session)
+    }
+}
+
+fn build_pool(config: tokio_postgres::Config, tls: MakeTlsConnector, max_size: usize) -> Result<Pool, DbError> {
+    let mgr_config = ManagerConfig {
+        recycling_method: RecyclingMethod::Fast,
+    };
+    let mgr = Manager::from_config(config, tls, mgr_config);
+    Pool::builder(mgr).max_size(max_size).build().map_err(|e| DbError {
+        message: format!("Failed to create connection pool: {}", e),
+        code: None,
+    })
 }
 
 #[async_trait]
@@ -54,10 +109,8 @@ impl DatabaseBackend for PostgresBackend {
     where
         Self: Sized,
     {
-        let normalized = normalize_connection_string(connection_string);
-        let (client, connection) = tokio_postgres::connect(&normalized, NoTls)
-            .await
-            .map_err(map_query_error)?;
+        let (config, tls) = parse_pg_config(connection_string)?;
+        let (client, connection) = config.connect(tls).await.map_err(map_query_error)?;
 
         tokio::spawn(async move {
             if let Err(e) = connection.await {
@@ -74,42 +127,35 @@ impl DatabaseBackend for PostgresBackend {
     where
         Self: Sized,
     {
-        let normalized = normalize_connection_string(connection_string);
-        let pg_config: tokio_postgres::Config = normalized
-            .parse()
-            .map_err(|e: tokio_postgres::Error| DbError {
-                message: format!("Invalid connection string: {}", e),
-                code: None,
-            })?;
-
-        let mgr_config = ManagerConfig {
-            recycling_method: RecyclingMethod::Fast,
-        };
-        let mgr = Manager::from_config(pg_config.clone(), NoTls, mgr_config);
-        let pool = Pool::builder(mgr)
-            .max_size(5)
-            .build()
-            .map_err(|e| DbError {
-                message: format!("Failed to create connection pool: {}", e),
-                code: None,
-            })?;
+        let (pg_config, tls) = parse_pg_config(connection_string)?;
+        let pool = build_pool(pg_config.clone(), tls.clone(), 5)?;
 
         // Verify the pool works
         let _client = pool.get().await.map_err(|e| DbError {
-            message: format!("Failed to get connection from pool: {}", e),
+            message: format!("Failed to connect: {}", error_chain(&e)),
             code: None,
         })?;
 
         Ok(Box::new(PostgresBackend {
             pool,
             base_config: pg_config,
+            tls,
             db_pools: Mutex::new(HashMap::new()),
-            running_pids: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashMap::new()),
         }))
     }
 
     async fn disconnect(&self) -> Result<(), DbError> {
+        // Zrzucenie klientow zamyka ich polaczenia (taski connection koncza sie same).
+        self.sessions.lock().await.clear();
+        self.db_pools.lock().await.clear();
+        self.pool.close();
         Ok(())
+    }
+
+    async fn close_session(&self, query_id: &str) {
+        self.sessions.lock().await.remove(query_id);
     }
 
     async fn execute_query(
@@ -117,20 +163,16 @@ impl DatabaseBackend for PostgresBackend {
         query_id: &str,
         sql: &str,
         database: Option<&str>,
+        max_rows: usize,
     ) -> Result<MultiQueryResult, DbError> {
-        let client = match database {
-            Some(db) => self.client_for_db(db).await?,
-            None => self.pool.get().await.map_err(map_pool_error)?,
-        };
-        let pid_row = client
-            .query_one("SELECT pg_backend_pid()", &[])
+        let session = self.session_for(query_id, database).await?;
+        let _exec = session.exec_lock.lock().await;
+        let client = &session.client;
+
+        self.running
+            .lock()
             .await
-            .map_err(map_query_error)?;
-        let pid: i32 = pid_row.get(0);
-        {
-            let mut pids = self.running_pids.lock().await;
-            pids.insert(query_id.to_string(), pid);
-        }
+            .insert(query_id.to_string(), client.cancel_token());
 
         let start = Instant::now();
 
@@ -167,26 +209,40 @@ impl DatabaseBackend for PostgresBackend {
                         rows: Vec::new(),
                         row_count: affected as usize,
                         execution_time_ms: 0,
+                        truncated: false,
                     });
                 } else {
-                    let rows = client.query(&stmt, &[]).await.map_err(map_query_error)?;
-                    let row_count = rows.len();
-                    let result_rows: Vec<Vec<serde_json::Value>> = rows
-                        .iter()
-                        .map(|row| {
+                    // Strumieniowo: w pamieci trzymamy najwyzej `max_rows` wierszy.
+                    // Po przekroczeniu limitu stream jest porzucany, a tokio-postgres
+                    // odrzuca reszte odpowiedzi serwera.
+                    let stream = client
+                        .query_raw(&stmt, std::iter::empty::<&(dyn ToSql + Sync)>())
+                        .await
+                        .map_err(map_query_error)?;
+                    pin_mut!(stream);
+
+                    let mut result_rows: Vec<Vec<serde_json::Value>> = Vec::new();
+                    let mut truncated = false;
+                    while let Some(row) = stream.try_next().await.map_err(map_query_error)? {
+                        if result_rows.len() >= max_rows {
+                            truncated = true;
+                            break;
+                        }
+                        result_rows.push(
                             stmt.columns()
                                 .iter()
                                 .enumerate()
-                                .map(|(i, col)| pg_value_to_json(row, i, col.type_()))
-                                .collect()
-                        })
-                        .collect();
+                                .map(|(i, col)| pg_value_to_json(&row, i, col.type_()))
+                                .collect(),
+                        );
+                    }
 
                     results.push(QueryResult {
                         columns,
+                        row_count: result_rows.len(),
                         rows: result_rows,
-                        row_count,
                         execution_time_ms: 0,
+                        truncated,
                     });
                 }
             }
@@ -199,37 +255,24 @@ impl DatabaseBackend for PostgresBackend {
         }
         .await;
 
-        {
-            let mut pids = self.running_pids.lock().await;
-            pids.remove(query_id);
-        }
+        self.running.lock().await.remove(query_id);
 
         result
     }
 
     async fn cancel_query(&self, query_id: &str) -> Result<(), DbError> {
-        let pid = {
-            let pid_guard = self.running_pids.lock().await;
-            pid_guard.get(query_id).copied()
-        };
-        let pid = pid.ok_or_else(|| {
+        let token = self.running.lock().await.get(query_id).cloned();
+        let token = token.ok_or_else(|| {
             DbError::from(format!(
                 "No running PostgreSQL query to cancel for query_id '{}'",
                 query_id
             ))
         })?;
 
-        let client = self.pool.get().await.map_err(map_pool_error)?;
-        let row = client
-            .query_one("SELECT pg_cancel_backend($1)", &[&pid])
+        token
+            .cancel_query(self.tls.clone())
             .await
-            .map_err(map_query_error)?;
-        let cancelled: bool = row.get(0);
-        if cancelled {
-            Ok(())
-        } else {
-            Err(DbError::from("PostgreSQL did not acknowledge query cancellation".to_string()))
-        }
+            .map_err(map_query_error)
     }
 
     async fn get_databases(&self) -> Result<Vec<String>, DbError> {
@@ -418,15 +461,30 @@ impl DatabaseBackend for PostgresBackend {
     }
 
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
-        format!(r#"SELECT * FROM "{}"."{}" LIMIT {};"#, schema, table, limit)
+        format!("SELECT * FROM {}.{} LIMIT {};", quote_ident(schema), quote_ident(table), limit)
     }
 }
 
 fn map_pool_error(e: deadpool_postgres::PoolError) -> DbError {
     DbError {
-        message: format!("Connection pool error: {}", e),
+        message: format!("Connection pool error: {}", error_chain(&e)),
         code: None,
     }
+}
+
+/// `Display` bledu + jego przyczyny ("error performing TLS handshake: certificate verify failed ...").
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !msg.contains(&text) {
+            msg.push_str(": ");
+            msg.push_str(&text);
+        }
+        source = cause.source();
+    }
+    msg
 }
 
 fn map_query_error(e: tokio_postgres::Error) -> DbError {
@@ -474,7 +532,7 @@ fn map_query_error(e: tokio_postgres::Error) -> DbError {
         }
     } else {
         DbError {
-            message: format!("{}", e),
+            message: error_chain(&e),
             code: e.code().map(|c| c.code().to_string()),
         }
     }
@@ -483,7 +541,7 @@ fn map_query_error(e: tokio_postgres::Error) -> DbError {
 /// Converts .NET/ADO.NET style connection strings to tokio-postgres format.
 /// Handles: Host→host, Port→port, Database→dbname, Username/User Id→user, Password→password
 /// Also handles semicolon-separated key=value pairs.
-fn normalize_connection_string(input: &str) -> String {
+pub(crate) fn normalize_connection_string(input: &str) -> String {
     // If it looks like a postgres:// URI or already uses spaces, pass through
     if input.starts_with("postgres://") || input.starts_with("postgresql://") {
         return input.to_string();
@@ -507,7 +565,9 @@ fn normalize_connection_string(input: &str) -> String {
                     "sslmode" | "ssl mode" => "sslmode",
                     _ => continue, // skip unknown keys
                 };
-                parts.push(format!("{}={}", pg_key, value.trim()));
+                // W cudzyslowie, zeby hasla ze spacjami/apostrofami przetrwaly
+                let escaped = value.trim().replace('\\', "\\\\").replace('\'', "\\'");
+                parts.push(format!("{}='{}'", pg_key, escaped));
             }
         }
         return parts.join(" ");
@@ -515,6 +575,174 @@ fn normalize_connection_string(input: &str) -> String {
 
     // Already in PG key-value format
     input.to_string()
+}
+
+/// Parsuje connection string w formacie key-value libpq (`host=x password='a b'`).
+/// Klucze sa zwracane malymi literami.
+pub(crate) fn parse_pg_kv(s: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut pairs = Vec::new();
+    let mut i = 0;
+    let skip_ws = |i: &mut usize| {
+        while *i < chars.len() && chars[*i].is_whitespace() {
+            *i += 1;
+        }
+    };
+    loop {
+        skip_ws(&mut i);
+        if i >= chars.len() {
+            break;
+        }
+        let key_start = i;
+        while i < chars.len() && chars[i] != '=' && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let key: String = chars[key_start..i].iter().collect::<String>().to_lowercase();
+        skip_ws(&mut i);
+        if i >= chars.len() || chars[i] != '=' {
+            continue; // smiec bez '=' - pomijamy
+        }
+        i += 1;
+        skip_ws(&mut i);
+        let mut value = String::new();
+        if i < chars.len() && chars[i] == '\'' {
+            i += 1;
+            while i < chars.len() && chars[i] != '\'' {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                }
+                value.push(chars[i]);
+                i += 1;
+            }
+            i += 1; // zamykajacy '
+        } else {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                }
+                value.push(chars[i]);
+                i += 1;
+            }
+        }
+        pairs.push((key, value));
+    }
+    pairs
+}
+
+/// Odwrotnosc `parse_pg_kv` - kazda wartosc w cudzyslowie.
+pub(crate) fn format_pg_kv(pairs: &[(String, String)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}='{}'", k, v.replace('\\', "\\\\").replace('\'', "\\'")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn kv_get(pairs: &[(String, String)], key: &str) -> Option<String> {
+    pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+}
+
+/// Identyfikator PG w cudzyslowach, z escapowaniem `"` -> `""`.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Parsuje connection string (URL, key-value albo .NET) i buduje konfiguracje TLS.
+///
+/// Semantyka `sslmode` jak w libpq:
+/// - `disable` - bez TLS
+/// - `allow`/`prefer` (domyslnie) - TLS jesli serwer obsluguje, bez weryfikacji certyfikatu
+/// - `require` - TLS wymagany, bez weryfikacji certyfikatu
+/// - `verify-ca` - TLS + weryfikacja lancucha (bez nazwy hosta)
+/// - `verify-full` - TLS + weryfikacja lancucha i nazwy hosta
+///
+/// `sslrootcert=<plik PEM>` dodaje wlasne CA (np. Azure/RDS).
+fn parse_pg_config(connection_string: &str) -> Result<(tokio_postgres::Config, MakeTlsConnector), DbError> {
+    let normalized = normalize_connection_string(connection_string);
+    let (stripped, sslmode, sslrootcert) = extract_tls_params(&normalized);
+
+    let mut config: tokio_postgres::Config = stripped.parse().map_err(|e: tokio_postgres::Error| DbError {
+        message: format!("Invalid connection string: {}", e),
+        code: None,
+    })?;
+
+    // .NET (Npgsql) uzywa `VerifyFull`/`VerifyCA`, libpq `verify-full`/`verify-ca`
+    let mode = sslmode.as_deref().map(|m| m.to_ascii_lowercase().replace(['-', '_'], ""));
+    let (ssl_mode, verify_chain, verify_host) = match mode.as_deref() {
+        None | Some("prefer") | Some("allow") => (SslMode::Prefer, false, false),
+        Some("disable") => (SslMode::Disable, false, false),
+        Some("require") => (SslMode::Require, false, false),
+        Some("verifyca") => (SslMode::Require, true, false),
+        Some("verifyfull") => (SslMode::Require, true, true),
+        Some(other) => {
+            return Err(DbError::from(format!(
+                "Invalid sslmode '{}' (expected disable, allow, prefer, require, verify-ca, verify-full)",
+                other
+            )))
+        }
+    };
+    config.ssl_mode(ssl_mode);
+
+    let mut builder = native_tls::TlsConnector::builder();
+    builder
+        .danger_accept_invalid_certs(!verify_chain)
+        .danger_accept_invalid_hostnames(!verify_host);
+    if let Some(path) = sslrootcert {
+        let pem = std::fs::read(&path)
+            .map_err(|e| DbError::from(format!("Failed to read sslrootcert '{}': {}", path, e)))?;
+        let cert = native_tls::Certificate::from_pem(&pem)
+            .map_err(|e| DbError::from(format!("Invalid sslrootcert '{}': {}", path, e)))?;
+        builder.add_root_certificate(cert);
+    }
+    let connector = builder
+        .build()
+        .map_err(|e| DbError::from(format!("Failed to initialize TLS: {}", e)))?;
+
+    Ok((config, MakeTlsConnector::new(connector)))
+}
+
+/// Wycina `sslmode`/`sslrootcert` z connection stringa - tokio-postgres nie zna
+/// `verify-ca`/`verify-full` ani `sslrootcert`, wiec obslugujemy je sami.
+fn extract_tls_params(cs: &str) -> (String, Option<String>, Option<String>) {
+    let mut sslmode = None;
+    let mut sslrootcert = None;
+
+    if cs.starts_with("postgres://") || cs.starts_with("postgresql://") {
+        if let Ok(mut url) = url::Url::parse(cs) {
+            let kept: Vec<(String, String)> = url
+                .query_pairs()
+                .filter_map(|(k, v)| match k.as_ref() {
+                    "sslmode" => {
+                        sslmode = Some(v.into_owned());
+                        None
+                    }
+                    "sslrootcert" => {
+                        sslrootcert = Some(v.into_owned());
+                        None
+                    }
+                    _ => Some((k.into_owned(), v.into_owned())),
+                })
+                .collect();
+            if kept.is_empty() {
+                url.set_query(None);
+            } else {
+                url.query_pairs_mut().clear().extend_pairs(kept);
+            }
+            return (url.to_string(), sslmode, sslrootcert);
+        }
+        return (cs.to_string(), None, None);
+    }
+
+    let re = regex_lite::Regex::new(r#"(?i)\b(sslmode|sslrootcert)\s*=\s*('(?:[^'\\]|\\.)*'|\S+)"#).unwrap();
+    for cap in re.captures_iter(cs) {
+        let value = cap[2].trim_matches('\'').to_string();
+        if cap[1].eq_ignore_ascii_case("sslmode") {
+            sslmode = Some(value);
+        } else {
+            sslrootcert = Some(value);
+        }
+    }
+    (re.replace_all(cs, "").trim().to_string(), sslmode, sslrootcert)
 }
 
 fn pg_type_to_string(pg_type: &Type) -> String {
@@ -554,10 +782,16 @@ fn split_sql_statements(sql: &str) -> Vec<&str> {
     while i < len {
         match bytes[i] {
             b'\'' => {
-                // Single-quoted string: skip to closing '
+                // Single-quoted string: skip to closing '.
+                // E'...' (escape string) dodatkowo pozwala na \' wewnatrz.
+                let is_escape_string = i > 0
+                    && matches!(bytes[i - 1], b'E' | b'e')
+                    && (i < 2 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
                 i += 1;
                 while i < len {
-                    if bytes[i] == b'\'' {
+                    if is_escape_string && bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'\'' {
                         i += 1;
                         if i < len && bytes[i] == b'\'' {
                             i += 1; // escaped ''
@@ -589,6 +823,11 @@ fn split_sql_statements(sql: &str) -> Vec<&str> {
                 // Dollar-quoted string: find the tag ($$ or $tag$)
                 let tag_start = i;
                 i += 1;
+                let in_identifier = tag_start > 0
+                    && (bytes[tag_start - 1].is_ascii_alphanumeric() || bytes[tag_start - 1] == b'_');
+                if in_identifier || (i < len && bytes[i].is_ascii_digit()) {
+                    continue; // `a$b` albo `$1` - nie dollar quote
+                }
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
@@ -596,10 +835,11 @@ fn split_sql_statements(sql: &str) -> Vec<&str> {
                     let tag = &sql[tag_start..=i];
                     i += 1;
                     // Find closing tag
-                    if let Some(pos) = sql[i..].find(tag) {
-                        i += pos + tag.len();
+                    match sql[i..].find(tag) {
+                        Some(pos) => i += pos + tag.len(),
+                        // Unterminated dollar quote: reszta to jeden statement
+                        None => i = len,
                     }
-                    // else: unterminated dollar quote, consume rest
                 }
                 // else: just a $ sign, continue
             }

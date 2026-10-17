@@ -8,6 +8,7 @@ import type {
   RoutineInfo,
   SavedConnectionConfig,
 } from "../types/database";
+import { getMaxRows } from "../utils/querySettings";
 
 export async function loadWorkspace(): Promise<Workspace> {
   return invoke<Workspace>("load_workspace");
@@ -43,7 +44,18 @@ export async function executeQuery(
   sql: string,
   database: string | null
 ): Promise<MultiQueryResult> {
-  return invoke<MultiQueryResult>("execute_query", { connectionId, queryId, sql, database });
+  return invoke<MultiQueryResult>("execute_query", {
+    connectionId,
+    queryId,
+    sql,
+    database,
+    maxRows: getMaxRows(),
+  });
+}
+
+/** Zamyka dedykowana sesje DB karty (wolane przy zamknieciu karty). */
+export async function closeQuerySession(connectionId: string, queryId: string): Promise<void> {
+  await invoke("close_query_session", { connectionId, queryId });
 }
 
 export async function cancelQuery(connectionId: string, queryId: string): Promise<void> {

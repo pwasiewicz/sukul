@@ -52,7 +52,7 @@ export const MessagesPanel = memo(function MessagesPanel({
       const isDml = r.columns.length === 0 && r.row_count > 0;
       const label = isDml
         ? `${r.row_count} row${r.row_count !== 1 ? "s" : ""} affected`
-        : `${r.row_count} row${r.row_count !== 1 ? "s" : ""} returned`;
+        : `${r.row_count} row${r.row_count !== 1 ? "s" : ""} returned${r.truncated ? " (truncated to row limit)" : ""}`;
       return (
         <div className="h-full flex items-start bg-bg-tertiary p-4">
           <span className="text-success text-sm font-mono">
@@ -71,7 +71,7 @@ export const MessagesPanel = memo(function MessagesPanel({
           const isDml = r.columns.length === 0 && r.row_count > 0;
           const label = isDml
             ? `${r.row_count} row${r.row_count !== 1 ? "s" : ""} affected`
-            : `${r.row_count} row${r.row_count !== 1 ? "s" : ""} returned`;
+            : `${r.row_count} row${r.row_count !== 1 ? "s" : ""} returned${r.truncated ? " (truncated to row limit)" : ""}`;
           return (
             <span key={i} className="text-text-secondary text-xs font-mono ml-4">
               Statement {i + 1}: {label}

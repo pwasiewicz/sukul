@@ -1,6 +1,7 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTheme, type ThemeName } from "../../hooks/useTheme";
 import { MONACO_THEMES } from "../../themes/monacoThemes";
+import { MAX_ROWS_OPTIONS, formatRowLimit, getMaxRows, setMaxRows } from "../../utils/querySettings";
 
 interface SettingsModalProps {
   onClose: () => void;
@@ -14,6 +15,7 @@ const UI_THEMES: { id: ThemeName; label: string; swatch: string }[] = [
 
 export function SettingsModal({ onClose }: SettingsModalProps) {
   const { theme, setTheme, monacoTheme, setMonacoTheme } = useTheme();
+  const [maxRows, setMaxRowsState] = useState(getMaxRows);
   const dialogRef = useRef<HTMLDivElement>(null);
   const titleId = "settings-modal-title";
 
@@ -127,6 +129,31 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
                 </option>
               ))}
             </select>
+          </div>
+
+          {/* Row limit */}
+          <div>
+            <label className="block text-text-secondary text-xs font-medium mb-2">
+              Max rows per result
+            </label>
+            <select
+              value={maxRows}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setMaxRowsState(v);
+                setMaxRows(v);
+              }}
+              className="w-full px-3 py-2 text-xs bg-bg-primary border border-border rounded text-text-primary focus:border-accent focus:outline-none cursor-pointer"
+            >
+              {MAX_ROWS_OPTIONS.map((v) => (
+                <option key={v} value={v}>
+                  {formatRowLimit(v)}
+                </option>
+              ))}
+            </select>
+            <p className="mt-1 text-text-muted text-[11px]">
+              Larger results are cut off. Unlimited can freeze the app on huge tables.
+            </p>
           </div>
         </div>
       </div>

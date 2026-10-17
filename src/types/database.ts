@@ -8,6 +8,8 @@ export interface QueryResult {
   rows: (string | number | boolean | null | object)[][];
   row_count: number;
   execution_time_ms: number;
+  /** Wynik uciety do limitu wierszy z ustawien - serwer mial wiecej. */
+  truncated?: boolean;
 }
 
 export interface MultiQueryResult {

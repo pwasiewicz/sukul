@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -5,7 +6,18 @@ use tokio::sync::Notify;
 
 use crate::db::types::{DbError, SshAuthMethod, SshTunnelConfig};
 
-struct ClientHandler;
+/// Weryfikacja klucza hosta jak `ssh -o StrictHostKeyChecking=accept-new`:
+/// - klucz znany z `~/.ssh/known_hosts` albo z known_hosts aplikacji -> OK
+/// - klucz inny niz zapisany -> odmowa (mozliwy MITM)
+/// - host nieznany -> zapamietaj w known_hosts aplikacji (TOFU) i polacz
+///
+/// `~/.ssh/known_hosts` jest tylko czytany, nigdy modyfikowany.
+struct ClientHandler {
+    host: String,
+    port: u16,
+    app_known_hosts: PathBuf,
+    rejection: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 #[async_trait::async_trait]
 impl russh::client::Handler for ClientHandler {
@@ -13,11 +25,64 @@ impl russh::client::Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh_keys::key::PublicKey,
+        server_public_key: &russh_keys::key::PublicKey,
     ) -> Result<bool, Self::Error> {
-        // Accept all host keys (like ssh -o StrictHostKeyChecking=no)
+        let mut files = Vec::new();
+        if let Some(home) = home_dir() {
+            files.push(home.join(".ssh").join("known_hosts"));
+        }
+        files.push(self.app_known_hosts.clone());
+
+        for file in files.iter().filter(|f| f.exists()) {
+            match russh_keys::check_known_hosts_path(&self.host, self.port, server_public_key, file) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(russh_keys::Error::KeyChanged { line }) => {
+                    let msg = format!(
+                        "SSH host key for {}:{} has CHANGED (does not match {}:{}). \
+                         Possible man-in-the-middle attack. If the server key was legitimately \
+                         rotated, remove that line and connect again.",
+                        self.host,
+                        self.port,
+                        file.display(),
+                        line
+                    );
+                    log::error!("{}", msg);
+                    *self.rejection.lock().unwrap() = Some(msg);
+                    return Ok(false);
+                }
+                Err(e) => log::warn!("Failed to read {}: {}", file.display(), e),
+            }
+        }
+
+        log::info!(
+            "SSH: new host {}:{} ({}), saving to {}",
+            self.host,
+            self.port,
+            server_public_key.fingerprint(),
+            self.app_known_hosts.display()
+        );
+        if let Err(e) =
+            russh_keys::known_hosts::learn_known_hosts_path(&self.host, self.port, server_public_key, &self.app_known_hosts)
+        {
+            log::warn!("Failed to save host key: {}", e);
+        }
         Ok(true)
     }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
+/// `~/.ssh/id_ed25519` -> `/home/user/.ssh/id_ed25519`
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        if let Some(home) = home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(path)
 }
 
 pub struct SshTunnel {
@@ -31,15 +96,29 @@ impl SshTunnel {
         config: &SshTunnelConfig,
         remote_host: &str,
         remote_port: u16,
+        app_known_hosts: &Path,
     ) -> Result<SshTunnel, DbError> {
         // Connect SSH
         let ssh_config = Arc::new(russh::client::Config::default());
-        let handler = ClientHandler;
+        let rejection = Arc::new(std::sync::Mutex::new(None));
+        let handler = ClientHandler {
+            host: config.ssh_host.clone(),
+            port: config.ssh_port,
+            app_known_hosts: app_known_hosts.to_path_buf(),
+            rejection: rejection.clone(),
+        };
         let addr = format!("{}:{}", config.ssh_host, config.ssh_port);
 
         let mut session = russh::client::connect(ssh_config, &addr, handler)
             .await
-            .map_err(|e| DbError::from(format!("SSH connect failed: {}", e)))?;
+            .map_err(|e| {
+                let msg = rejection
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or_else(|| format!("SSH connect failed: {}", e));
+                DbError::from(msg)
+            })?;
 
         // Authenticate
         let authenticated = match &config.auth_method {
@@ -53,13 +132,11 @@ impl SshTunnel {
                 key_path,
                 passphrase,
             } => {
-                let key = if let Some(pass) = passphrase {
-                    russh_keys::load_secret_key(key_path, Some(pass))
-                        .map_err(|e| DbError::from(format!("SSH key load failed: {}", e)))?
-                } else {
-                    russh_keys::load_secret_key(key_path, None)
-                        .map_err(|e| DbError::from(format!("SSH key load failed: {}", e)))?
-                };
+                let key_path = expand_tilde(key_path);
+                let passphrase = passphrase.as_deref().filter(|p| !p.is_empty());
+                let key = russh_keys::load_secret_key(&key_path, passphrase).map_err(|e| {
+                    DbError::from(format!("SSH key load failed ({}): {}", key_path.display(), e))
+                })?;
                 session
                     .authenticate_publickey(&config.ssh_username, Arc::new(key))
                     .await
@@ -93,7 +170,10 @@ impl SshTunnel {
                     accept_result = listener.accept() => {
                         let (local_stream, _) = match accept_result {
                             Ok(v) => v,
-                            Err(_) => continue,
+                            Err(e) => {
+                                log::warn!("SSH tunnel accept failed: {}", e);
+                                continue;
+                            }
                         };
 
                         let session = session.clone();
@@ -106,7 +186,10 @@ impl SshTunnel {
                                 .await
                             {
                                 Ok(ch) => ch,
-                                Err(_) => return,
+                                Err(e) => {
+                                    log::warn!("SSH direct-tcpip to {}:{} failed: {}", rh, remote_port, e);
+                                    return;
+                                }
                             };
 
                             let (mut local_read, mut local_write) = tokio::io::split(local_stream);
@@ -158,6 +241,14 @@ impl SshTunnel {
     }
 
     pub fn stop(self) {
+        drop(self);
+    }
+}
+
+/// Tunel zamyka sie przy kazdym dropie - takze gdy polaczenie z baza sie nie uda
+/// i tunel wypada ze scope'u przez `?` (wczesniej listener i sesja SSH zostawaly).
+impl Drop for SshTunnel {
+    fn drop(&mut self) {
         self.shutdown.notify_waiters();
         self.task.abort();
     }

@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use mysql_async::prelude::*;
-use mysql_async::{Opts, OptsBuilder, Pool, Value as MysqlValue};
+use mysql_async::{Conn, Opts, OptsBuilder, Pool, SslOpts, Value as MysqlValue};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
 
@@ -10,7 +11,25 @@ use super::DatabaseBackend;
 
 pub struct MysqlBackend {
     pool: Pool,
-    running_connection_ids: Mutex<HashMap<String, u64>>,
+    /// Dedykowane polaczenie per karta (USE, SET, zmienne sesji, transakcje).
+    sessions: Mutex<HashMap<String, Arc<Mutex<Option<Conn>>>>>,
+    running_connection_ids: Mutex<HashMap<String, u32>>,
+}
+
+impl MysqlBackend {
+    async fn session(&self, query_id: &str) -> Arc<Mutex<Option<Conn>>> {
+        self.sessions
+            .lock()
+            .await
+            .entry(query_id.to_string())
+            .or_default()
+            .clone()
+    }
+}
+
+/// `` `name` `` z escapowaniem backticka.
+fn quote_ident(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
 }
 
 #[async_trait]
@@ -42,12 +61,19 @@ impl DatabaseBackend for MysqlBackend {
 
         Ok(Box::new(MysqlBackend {
             pool,
+            sessions: Mutex::new(HashMap::new()),
             running_connection_ids: Mutex::new(HashMap::new()),
         }))
     }
 
     async fn disconnect(&self) -> Result<(), DbError> {
+        // Polaczenia sesji wracaja do puli przy dropie, wiec najpierw sesje, potem pula
+        self.sessions.lock().await.clear();
         self.pool.clone().disconnect().await.map_err(map_mysql_error)
+    }
+
+    async fn close_session(&self, query_id: &str) {
+        self.sessions.lock().await.remove(query_id);
     }
 
     async fn execute_query(
@@ -55,25 +81,28 @@ impl DatabaseBackend for MysqlBackend {
         query_id: &str,
         sql: &str,
         database: Option<&str>,
+        max_rows: usize,
     ) -> Result<MultiQueryResult, DbError> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
-        let current_id: Option<u64> = conn
-            .query_first("SELECT CONNECTION_ID()")
-            .await
-            .map_err(map_mysql_error)?;
-        if let Some(id) = current_id {
-            let mut lock = self.running_connection_ids.lock().await;
-            lock.insert(query_id.to_string(), id);
+        let session = self.session(query_id).await;
+        let mut slot = session.lock().await;
+        if slot.is_none() {
+            *slot = Some(self.pool.get_conn().await.map_err(map_mysql_error)?);
         }
+        let conn = slot.as_mut().expect("session connection");
+
+        self.running_connection_ids
+            .lock()
+            .await
+            .insert(query_id.to_string(), conn.id());
 
         let start = Instant::now();
         let result = async {
             // Switch database context if requested
             if let Some(db) = database {
-                conn.query_drop(format!("USE `{}`", db)).await.map_err(map_mysql_error)?;
+                conn.query_drop(format!("USE {}", quote_ident(db))).await?;
             }
 
-            let mut query_result = conn.query_iter(sql).await.map_err(map_mysql_error)?;
+            let mut query_result = conn.query_iter(sql).await?;
             let mut results: Vec<QueryResult> = Vec::new();
             let mut set_idx = 0usize;
 
@@ -87,12 +116,21 @@ impl DatabaseBackend for MysqlBackend {
                     })
                     .collect();
 
-                let rows: Vec<mysql_async::Row> =
-                    query_result.collect().await.map_err(map_mysql_error)?;
+                // Strumieniowo; ponad limit wiersze sa czytane i odrzucane
+                // (protokol wymaga dociagniecia result setu do konca).
+                let mut result_rows: Vec<Vec<serde_json::Value>> = Vec::new();
+                let mut truncated = false;
+                while let Some(row) = query_result.next().await? {
+                    if result_rows.len() >= max_rows {
+                        truncated = true;
+                        continue;
+                    }
+                    result_rows.push(row.unwrap().iter().map(mysql_value_to_json).collect());
+                }
 
                 let affected = query_result.affected_rows();
-                let row_count = if !rows.is_empty() {
-                    rows.len()
+                let row_count = if !result_rows.is_empty() {
+                    result_rows.len()
                 } else {
                     affected as usize
                 };
@@ -101,25 +139,18 @@ impl DatabaseBackend for MysqlBackend {
                     "MySQL result set {}: {} col(s), {} row(s), {} affected",
                     set_idx,
                     columns.len(),
-                    rows.len(),
+                    result_rows.len(),
                     affected
                 );
                 set_idx += 1;
 
                 if !columns.is_empty() || row_count > 0 {
-                    let result_rows: Vec<Vec<serde_json::Value>> = rows
-                        .into_iter()
-                        .map(|row| {
-                            let values = row.unwrap();
-                            values.iter().map(mysql_value_to_json).collect()
-                        })
-                        .collect();
-
                     results.push(QueryResult {
                         columns,
                         rows: result_rows,
                         row_count,
                         execution_time_ms: 0,
+                        truncated,
                     });
                 }
 
@@ -129,19 +160,22 @@ impl DatabaseBackend for MysqlBackend {
             }
 
             let total_execution_time_ms = start.elapsed().as_millis() as u64;
-            Ok(MultiQueryResult {
+            Ok::<_, mysql_async::Error>(MultiQueryResult {
                 results,
                 total_execution_time_ms,
             })
         }
         .await;
 
-        {
-            let mut lock = self.running_connection_ids.lock().await;
-            lock.remove(query_id);
-        }
+        self.running_connection_ids.lock().await.remove(query_id);
 
-        result
+        result.map_err(|e| {
+            if !matches!(e, mysql_async::Error::Server(_)) {
+                // Polaczenie w nieznanym stanie - nastepne uruchomienie wezmie nowe z puli
+                *slot = None;
+            }
+            map_mysql_error(e)
+        })
     }
 
     async fn cancel_query(&self, query_id: &str) -> Result<(), DbError> {
@@ -302,7 +336,7 @@ impl DatabaseBackend for MysqlBackend {
         let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
 
         if let Some(db) = database {
-            conn.query_drop(format!("USE `{}`", db))
+            conn.query_drop(format!("USE {}", quote_ident(db)))
                 .await
                 .map_err(map_mysql_error)?;
         }
@@ -323,7 +357,7 @@ impl DatabaseBackend for MysqlBackend {
     }
 
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
-        format!("SELECT * FROM `{}`.`{}` LIMIT {};", schema, table, limit)
+        format!("SELECT * FROM {}.{} LIMIT {};", quote_ident(schema), quote_ident(table), limit)
     }
 }
 
@@ -363,6 +397,26 @@ fn parse_mysql_opts(input: &str) -> Result<Opts, DbError> {
                 }
                 "password" | "pwd" => {
                     builder = builder.pass(Some(value));
+                }
+                // Semantyka jak w MySQL Connector/NET i mysql CLI
+                "sslmode" | "ssl mode" | "ssl-mode" => {
+                    let ssl = match value.to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+                        "none" | "disabled" | "preferred" => None,
+                        "required" => Some(
+                            SslOpts::default()
+                                .with_danger_accept_invalid_certs(true)
+                                .with_danger_skip_domain_validation(true),
+                        ),
+                        "verifyca" => Some(SslOpts::default().with_danger_skip_domain_validation(true)),
+                        "verifyfull" | "verifyidentity" => Some(SslOpts::default()),
+                        other => {
+                            return Err(DbError::from(format!(
+                                "Invalid SslMode '{}' (expected None, Required, VerifyCA, VerifyFull)",
+                                other
+                            )))
+                        }
+                    };
+                    builder = builder.ssl_opts(ssl);
                 }
                 _ => {}
             }

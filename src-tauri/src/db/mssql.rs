@@ -1,55 +1,95 @@
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use tiberius::{Client, ColumnType, Config, Row, xml::XmlData};
+use tiberius::{Client, ColumnType, Config, QueryItem, Row, xml::XmlData};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use super::types::*;
 use super::DatabaseBackend;
 
-pub struct MssqlBackend {
-    client: Arc<Mutex<Client<Compat<TcpStream>>>>,
-    connection_string: String,
-    running_spids: Mutex<HashMap<String, i16>>,
+type MssqlClient = Client<Compat<TcpStream>>;
+
+/// Polaczenie jednej karty edytora (`USE`, `SET`, #temp i transakcje zostaja w karcie).
+struct SessionConn {
+    client: MssqlClient,
+    spid: Option<i16>,
+}
+
+#[derive(Default)]
+struct Session {
+    conn: Mutex<Option<SessionConn>>,
+    /// Ustawiane po KILL albo zerwanym polaczeniu - nastepne zapytanie laczy od nowa.
     needs_reconnect: AtomicBool,
 }
 
+pub struct MssqlBackend {
+    connection_string: String,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    running_spids: Mutex<HashMap<String, i16>>,
+    /// Jedno wspoldzielone polaczenie na metadane (drzewo, autocomplete) - frontend
+    /// laduje je sekwencyjnie, wiec nie ma sensu otwierac TCP+TLS+login na kazde.
+    meta: Mutex<Option<MssqlClient>>,
+    meta_broken: AtomicBool,
+}
+
 impl MssqlBackend {
-    /// Create a short-lived connection for schema/metadata queries.
-    /// This prevents metadata loading (which fires many concurrent Tauri commands)
-    /// from monopolizing the shared `client` mutex and blocking execute_query.
-    async fn schema_client(&self) -> Result<Client<Compat<TcpStream>>, DbError> {
-        let config = parse_mssql_config(&self.connection_string)?;
-        let tcp = TcpStream::connect(config.get_addr())
-            .await
-            .map_err(map_io_error)?;
-        tcp.set_nodelay(true).map_err(map_io_error)?;
-        Client::connect(config, tcp.compat_write())
-            .await
-            .map_err(map_tiberius_error)
+    /// Nowe, osobne polaczenie (KILL, EXPLAIN).
+    async fn fresh_client(&self) -> Result<MssqlClient, DbError> {
+        open_client(&self.connection_string).await
     }
 
-    /// Replace the dead client with a fresh connection.
-    /// Must be called with the client mutex already held — pass the guard.
-    async fn reconnect_into(
-        guard: &mut Client<Compat<TcpStream>>,
-        connection_string: &str,
-    ) -> Result<(), DbError> {
-        let config = parse_mssql_config(connection_string)?;
-        let tcp = TcpStream::connect(config.get_addr())
-            .await
-            .map_err(map_io_error)?;
-        tcp.set_nodelay(true).map_err(map_io_error)?;
-        let new_client = Client::connect(config, tcp.compat_write())
-            .await
-            .map_err(map_tiberius_error)?;
-        *guard = new_client;
-        Ok(())
+    async fn meta_client(&self) -> Result<MutexGuard<'_, Option<MssqlClient>>, DbError> {
+        let mut guard = self.meta.lock().await;
+        if self.meta_broken.swap(false, Ordering::Relaxed) {
+            *guard = None;
+        }
+        if guard.is_none() {
+            *guard = Some(self.fresh_client().await?);
+        }
+        Ok(guard)
     }
+
+    /// Mapuje blad zapytania o metadane; blad inny niz serwerowy = polaczenie do wymiany.
+    fn meta_err(&self, e: tiberius::error::Error) -> DbError {
+        if is_connection_error(&e) {
+            self.meta_broken.store(true, Ordering::Relaxed);
+        }
+        map_tiberius_error(e)
+    }
+
+    async fn session(&self, query_id: &str) -> Arc<Session> {
+        self.sessions
+            .lock()
+            .await
+            .entry(query_id.to_string())
+            .or_default()
+            .clone()
+    }
+}
+
+async fn open_client(connection_string: &str) -> Result<MssqlClient, DbError> {
+    let config = parse_mssql_config(connection_string)?;
+    let tcp = TcpStream::connect(config.get_addr())
+        .await
+        .map_err(map_io_error)?;
+    tcp.set_nodelay(true).map_err(map_io_error)?;
+    Client::connect(config, tcp.compat_write())
+        .await
+        .map_err(map_tiberius_error)
+}
+
+/// `[name]` z escapowaniem `]` -> `]]` (jak QUOTENAME).
+fn quote_ident(name: &str) -> String {
+    format!("[{}]", name.replace(']', "]]"))
+}
+
+fn is_connection_error(e: &tiberius::error::Error) -> bool {
+    !matches!(e, tiberius::error::Error::Server(_))
 }
 
 #[async_trait]
@@ -58,14 +98,7 @@ impl DatabaseBackend for MssqlBackend {
     where
         Self: Sized,
     {
-        let config = parse_mssql_config(connection_string)?;
-        let tcp = TcpStream::connect(config.get_addr())
-            .await
-            .map_err(map_io_error)?;
-        tcp.set_nodelay(true).map_err(map_io_error)?;
-        let mut client = Client::connect(config, tcp.compat_write())
-            .await
-            .map_err(map_tiberius_error)?;
+        let mut client = open_client(connection_string).await?;
 
         client
             .query("SELECT 1", &[])
@@ -82,25 +115,26 @@ impl DatabaseBackend for MssqlBackend {
     where
         Self: Sized,
     {
-        let config = parse_mssql_config(connection_string)?;
-        let tcp = TcpStream::connect(config.get_addr())
-            .await
-            .map_err(map_io_error)?;
-        tcp.set_nodelay(true).map_err(map_io_error)?;
-        let client = Client::connect(config, tcp.compat_write())
-            .await
-            .map_err(map_tiberius_error)?;
+        // Weryfikacja od razu; to polaczenie zostaje jako polaczenie na metadane
+        let client = open_client(connection_string).await?;
 
         Ok(Box::new(MssqlBackend {
-            client: Arc::new(Mutex::new(client)),
             connection_string: connection_string.to_string(),
+            sessions: Mutex::new(HashMap::new()),
             running_spids: Mutex::new(HashMap::new()),
-            needs_reconnect: AtomicBool::new(false),
+            meta: Mutex::new(Some(client)),
+            meta_broken: AtomicBool::new(false),
         }))
     }
 
     async fn disconnect(&self) -> Result<(), DbError> {
+        self.sessions.lock().await.clear();
+        *self.meta.lock().await = None;
         Ok(())
+    }
+
+    async fn close_session(&self, query_id: &str) {
+        self.sessions.lock().await.remove(query_id);
     }
 
     async fn execute_query(
@@ -108,113 +142,99 @@ impl DatabaseBackend for MssqlBackend {
         query_id: &str,
         sql: &str,
         database: Option<&str>,
+        max_rows: usize,
     ) -> Result<MultiQueryResult, DbError> {
-        let mut client = self.client.lock().await;
+        let session = self.session(query_id).await;
+        let mut slot = session.conn.lock().await;
 
-        // Reconnect if the previous session was killed by cancel_query
-        if self.needs_reconnect.load(Ordering::Relaxed) {
-            log::info!("MSSQL: reconnecting after cancelled query");
-            Self::reconnect_into(&mut client, &self.connection_string).await?;
-            self.needs_reconnect.store(false, Ordering::Relaxed);
-        }
-
-        if let Some(db) = database {
-            client
-                .execute(format!("USE [{}]", db), &[])
-                .await
-                .map_err(map_tiberius_error)?;
-        }
-
-        // Track SPID for cancel support
-        let spid_rows = client
-            .query("SELECT @@SPID", &[])
-            .await
-            .map_err(map_tiberius_error)?
-            .into_first_result()
-            .await
-            .map_err(map_tiberius_error)?;
-        if let Some(row) = spid_rows.first() {
-            if let Ok(Some(spid)) = row.try_get::<i16, _>(0) {
-                self.running_spids.lock().await.insert(query_id.to_string(), spid);
+        // Nowe polaczenie: pierwsze uzycie karty, po KILL z cancel_query albo po zerwaniu
+        if session.needs_reconnect.swap(false, Ordering::Relaxed) || slot.is_none() {
+            if slot.is_some() {
+                log::info!("MSSQL: reconnecting session for tab '{}'", query_id);
             }
+            *slot = None;
+            let mut client = self.fresh_client().await?;
+            let spid = client
+                .query("SELECT CAST(@@SPID AS smallint)", &[])
+                .await
+                .map_err(map_tiberius_error)?
+                .into_row()
+                .await
+                .map_err(map_tiberius_error)?
+                .and_then(|row| row.try_get::<i16, _>(0).ok().flatten());
+            *slot = Some(SessionConn { client, spid });
+        }
+        let conn = slot.as_mut().expect("session connection");
+
+        if let Some(spid) = conn.spid {
+            self.running_spids.lock().await.insert(query_id.to_string(), spid);
         }
 
         let start = Instant::now();
 
-        let result = async {
-            let stream = client
-                .query(sql, &[])
-                .await
-                .map_err(map_tiberius_error)?;
-            let all_result_sets = stream
-                .into_results()
-                .await
-                .map_err(map_tiberius_error)?;
-
-            let total_execution_time_ms = start.elapsed().as_millis() as u64;
-
-            log::info!(
-                "MSSQL execute_query: into_results returned {} result set(s)",
-                all_result_sets.len()
-            );
-
-            let mut results: Vec<QueryResult> = Vec::new();
-            for (set_idx, result_set) in all_result_sets.iter().enumerate() {
-                log::info!(
-                    "MSSQL result set {}: {} row(s)",
-                    set_idx,
-                    result_set.len()
-                );
-                let columns: Vec<ColumnMeta> = if let Some(first_row) = result_set.first() {
-                    first_row
-                        .columns()
-                        .iter()
-                        .map(|c| ColumnMeta {
-                            name: c.name().to_string(),
-                            data_type: mssql_type_to_string(c.column_type()),
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-
-                let col_count = columns.len();
-                let row_count = result_set.len();
-                let result_rows: Vec<Vec<serde_json::Value>> = result_set
-                    .iter()
-                    .map(|row| {
-                        (0..col_count)
-                            .map(|i| mssql_value_to_json(row, i))
-                            .collect()
-                    })
-                    .collect();
-
-                results.push(QueryResult {
-                    columns,
-                    rows: result_rows,
-                    row_count,
-                    execution_time_ms: 0,
-                });
+        let result: Result<MultiQueryResult, tiberius::error::Error> = async {
+            let client = &mut conn.client;
+            if let Some(db) = database {
+                client.execute(format!("USE {}", quote_ident(db)), &[]).await?;
             }
 
-            log::info!(
-                "MSSQL: returning {} result set(s)",
-                results.len()
-            );
+            let mut stream = client.query(sql, &[]).await?;
+            let mut results: Vec<QueryResult> = Vec::new();
+
+            // Strumieniowo: Metadata otwiera nowy result set (takze pusty - kolumny
+            // widac nawet przy 0 wierszy). Ponad limit wiersze sa tylko czytane
+            // i odrzucane, bo TDS wymaga dociagniecia odpowiedzi do konca.
+            while let Some(item) = stream.try_next().await? {
+                match item {
+                    QueryItem::Metadata(meta) => {
+                        results.push(QueryResult {
+                            columns: meta
+                                .columns()
+                                .iter()
+                                .map(|c| ColumnMeta {
+                                    name: c.name().to_string(),
+                                    data_type: mssql_type_to_string(c.column_type()),
+                                })
+                                .collect(),
+                            rows: Vec::new(),
+                            row_count: 0,
+                            execution_time_ms: 0,
+                            truncated: false,
+                        });
+                    }
+                    QueryItem::Row(row) => {
+                        let Some(current) = results.last_mut() else { continue };
+                        if current.rows.len() >= max_rows {
+                            current.truncated = true;
+                            continue;
+                        }
+                        let col_count = current.columns.len();
+                        current
+                            .rows
+                            .push((0..col_count).map(|i| mssql_value_to_json(&row, i)).collect());
+                        current.row_count = current.rows.len();
+                    }
+                }
+            }
+
+            log::info!("MSSQL execute_query: {} result set(s)", results.len());
 
             Ok(MultiQueryResult {
                 results,
-                total_execution_time_ms,
+                total_execution_time_ms: start.elapsed().as_millis() as u64,
             })
         }
         .await;
 
-        // Always clean up SPID tracking
-        {
-            self.running_spids.lock().await.remove(query_id);
-        }
+        self.running_spids.lock().await.remove(query_id);
 
-        result
+        result.map_err(|e| {
+            if is_connection_error(&e) {
+                // Polaczenie w nieznanym stanie (zerwane, KILL, blad protokolu)
+                session.needs_reconnect.store(true, Ordering::Relaxed);
+            }
+            map_tiberius_error(e)
+        })
     }
 
     async fn cancel_query(&self, query_id: &str) -> Result<(), DbError> {
@@ -231,32 +251,34 @@ impl DatabaseBackend for MssqlBackend {
 
         log::info!("MSSQL: killing SPID {} for query_id '{}'", spid, query_id);
 
-        // KILL via a separate connection — the main client is busy with the query
-        let mut kill_client = self.schema_client().await?;
+        // tiberius nie obsluguje ATTENTION, wiec KILL na osobnym polaczeniu.
+        // Ginie tylko sesja tej karty (transakcja jest wycofywana).
+        let mut kill_client = self.fresh_client().await?;
         kill_client
             .execute(format!("KILL {}", spid), &[])
             .await
             .map_err(map_tiberius_error)?;
 
-        // Mark for reconnect — the killed session is now dead,
-        // next execute_query will create a fresh connection
-        self.needs_reconnect.store(true, Ordering::Relaxed);
+        if let Some(session) = self.sessions.lock().await.get(query_id) {
+            session.needs_reconnect.store(true, Ordering::Relaxed);
+        }
 
         Ok(())
     }
 
     async fn get_databases(&self) -> Result<Vec<String>, DbError> {
-        let mut client = self.schema_client().await?;
+        let mut guard = self.meta_client().await?;
+        let client = guard.as_mut().expect("meta client");
         let rows = client
             .query(
                 "SELECT name FROM sys.databases WHERE database_id > 4 ORDER BY name",
                 &[],
             )
             .await
-            .map_err(map_tiberius_error)?
+            .map_err(|e| self.meta_err(e))?
             .into_first_result()
             .await
-            .map_err(map_tiberius_error)?;
+            .map_err(|e| self.meta_err(e))?;
 
         Ok(rows
             .iter()
@@ -265,24 +287,25 @@ impl DatabaseBackend for MssqlBackend {
     }
 
     async fn get_schemas(&self, database: &str) -> Result<Vec<String>, DbError> {
-        let mut client = self.schema_client().await?;
+        let mut guard = self.meta_client().await?;
+        let client = guard.as_mut().expect("meta client");
         let query = format!(
-            "SELECT SCHEMA_NAME FROM [{db}].INFORMATION_SCHEMA.SCHEMATA \
+            "SELECT SCHEMA_NAME FROM {db}.INFORMATION_SCHEMA.SCHEMATA \
              WHERE SCHEMA_NAME NOT IN (\
                 'guest','INFORMATION_SCHEMA','sys',\
                 'db_owner','db_accessadmin','db_securityadmin',\
                 'db_ddladmin','db_backupoperator','db_datareader',\
                 'db_datawriter','db_denydatareader','db_denydatawriter'\
              ) ORDER BY SCHEMA_NAME",
-            db = database
+            db = quote_ident(database)
         );
         let rows = client
             .query(query, &[])
             .await
-            .map_err(map_tiberius_error)?
+            .map_err(|e| self.meta_err(e))?
             .into_first_result()
             .await
-            .map_err(map_tiberius_error)?;
+            .map_err(|e| self.meta_err(e))?;
 
         Ok(rows
             .iter()
@@ -295,20 +318,21 @@ impl DatabaseBackend for MssqlBackend {
         database: &str,
         schema: &str,
     ) -> Result<Vec<TableInfo>, DbError> {
-        let mut client = self.schema_client().await?;
+        let mut guard = self.meta_client().await?;
+        let client = guard.as_mut().expect("meta client");
         let query = format!(
-            "SELECT TABLE_NAME, TABLE_TYPE FROM [{db}].INFORMATION_SCHEMA.TABLES \
+            "SELECT TABLE_NAME, TABLE_TYPE FROM {db}.INFORMATION_SCHEMA.TABLES \
              WHERE TABLE_SCHEMA = @P1 ORDER BY TABLE_NAME",
-            db = database
+            db = quote_ident(database)
         );
         let schema_owned = schema.to_string();
         let rows = client
             .query(query, &[&schema_owned])
             .await
-            .map_err(map_tiberius_error)?
+            .map_err(|e| self.meta_err(e))?
             .into_first_result()
             .await
-            .map_err(map_tiberius_error)?;
+            .map_err(|e| self.meta_err(e))?;
 
         Ok(rows
             .iter()
@@ -325,15 +349,16 @@ impl DatabaseBackend for MssqlBackend {
         schema: &str,
         table: &str,
     ) -> Result<Vec<ColumnInfo>, DbError> {
-        let mut client = self.schema_client().await?;
+        let mut guard = self.meta_client().await?;
+        let client = guard.as_mut().expect("meta client");
         let query = format!(
             "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE, c.ORDINAL_POSITION, \
              CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 1 ELSE 0 END AS is_pk \
-             FROM [{db}].INFORMATION_SCHEMA.COLUMNS c \
+             FROM {db}.INFORMATION_SCHEMA.COLUMNS c \
              LEFT JOIN ( \
                  SELECT ku.COLUMN_NAME \
-                 FROM [{db}].INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
-                 JOIN [{db}].INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku \
+                 FROM {db}.INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
+                 JOIN {db}.INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku \
                      ON tc.CONSTRAINT_NAME = ku.CONSTRAINT_NAME \
                      AND tc.TABLE_SCHEMA = ku.TABLE_SCHEMA \
                  WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' \
@@ -342,17 +367,17 @@ impl DatabaseBackend for MssqlBackend {
              ) pk ON c.COLUMN_NAME = pk.COLUMN_NAME \
              WHERE c.TABLE_SCHEMA = @P1 AND c.TABLE_NAME = @P2 \
              ORDER BY c.ORDINAL_POSITION",
-            db = database
+            db = quote_ident(database)
         );
         let schema_owned = schema.to_string();
         let table_owned = table.to_string();
         let rows = client
             .query(query, &[&schema_owned, &table_owned])
             .await
-            .map_err(map_tiberius_error)?
+            .map_err(|e| self.meta_err(e))?
             .into_first_result()
             .await
-            .map_err(map_tiberius_error)?;
+            .map_err(|e| self.meta_err(e))?;
 
         Ok(rows
             .iter()
@@ -371,22 +396,23 @@ impl DatabaseBackend for MssqlBackend {
         database: &str,
         schema: &str,
     ) -> Result<Vec<RoutineInfo>, DbError> {
-        let mut client = self.schema_client().await?;
+        let mut guard = self.meta_client().await?;
+        let client = guard.as_mut().expect("meta client");
         let query = format!(
             "SELECT ROUTINE_NAME, ROUTINE_TYPE, DATA_TYPE \
-             FROM [{db}].INFORMATION_SCHEMA.ROUTINES \
+             FROM {db}.INFORMATION_SCHEMA.ROUTINES \
              WHERE ROUTINE_SCHEMA = @P1 \
              ORDER BY ROUTINE_TYPE, ROUTINE_NAME",
-            db = database
+            db = quote_ident(database)
         );
         let schema_owned = schema.to_string();
         let rows = client
             .query(query, &[&schema_owned])
             .await
-            .map_err(map_tiberius_error)?
+            .map_err(|e| self.meta_err(e))?
             .into_first_result()
             .await
-            .map_err(map_tiberius_error)?;
+            .map_err(|e| self.meta_err(e))?;
 
         Ok(rows
             .iter()
@@ -404,21 +430,22 @@ impl DatabaseBackend for MssqlBackend {
         schema: &str,
         routine_name: &str,
     ) -> Result<String, DbError> {
-        let mut client = self.schema_client().await?;
+        let mut guard = self.meta_client().await?;
+        let client = guard.as_mut().expect("meta client");
         let query = format!(
-            "SELECT definition FROM [{db}].sys.sql_modules \
-             WHERE object_id = OBJECT_ID('[{db}].[' + @P1 + '].[' + @P2 + ']')",
-            db = database
+            "SELECT definition FROM {db}.sys.sql_modules \
+             WHERE object_id = OBJECT_ID('{db}.[' + @P1 + '].[' + @P2 + ']')",
+            db = quote_ident(database)
         );
         let schema_owned = schema.to_string();
         let name_owned = routine_name.to_string();
         let rows = client
             .query(query, &[&schema_owned, &name_owned])
             .await
-            .map_err(map_tiberius_error)?
+            .map_err(|e| self.meta_err(e))?
             .into_first_result()
             .await
-            .map_err(map_tiberius_error)?;
+            .map_err(|e| self.meta_err(e))?;
 
         match rows.first() {
             Some(r) => Ok(r.get::<&str, _>(0).unwrap_or("").to_string()),
@@ -434,12 +461,12 @@ impl DatabaseBackend for MssqlBackend {
         sql: &str,
         database: Option<&str>,
     ) -> Result<ExplainResult, DbError> {
-        // Use a dedicated connection to avoid mutex contention
-        let mut client = self.schema_client().await?;
+        // Osobne polaczenie: STATISTICS XML nie moze zostac w sesji karty
+        let mut client = self.fresh_client().await?;
 
         if let Some(db) = database {
             client
-                .execute(format!("USE [{}]", db), &[])
+                .execute(format!("USE {}", quote_ident(db)), &[])
                 .await
                 .map_err(map_tiberius_error)?;
         }
@@ -499,7 +526,7 @@ impl DatabaseBackend for MssqlBackend {
     }
 
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
-        format!("SELECT TOP {} * FROM [{}].[{}];", limit, schema, table)
+        format!("SELECT TOP {} * FROM {}.{};", limit, quote_ident(schema), quote_ident(table))
     }
 }
 

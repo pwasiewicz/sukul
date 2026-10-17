@@ -32,6 +32,11 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 log = "0.4"
 rust_decimal = { version = "1", features = ["db-tokio-postgres"] }
+futures-util = "0.3"
+
+# TLS (PostgreSQL)
+postgres-native-tls = "0.5"
+native-tls = "0.2"
 
 # SQL Server
 tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "chrono"] }
@@ -52,3 +57,5 @@ regex-lite = "0.1"
 aes = "0.8"
 cbc = "0.1"
 
+# Hasla w systemowym keyringu (Secret Service / Credential Manager / Keychain)
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }

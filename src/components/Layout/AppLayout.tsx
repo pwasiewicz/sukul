@@ -16,6 +16,7 @@ import { useTabs } from "../../hooks/useTabs";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
 import {
   cancelQuery,
+  closeQuerySession,
   executeQuery,
   fileSize,
   readFileRaw,
@@ -373,15 +374,17 @@ export function AppLayout({
   const closeTabWithCleanup = useCallback(
     async (tabId: string) => {
       const tab = tabs.find((t) => t.id === tabId);
-      if (tab?.isExecuting) {
-        const runtimeId = activeConnections.get(tab.workspaceId);
-        if (runtimeId) {
+      const runtimeId = tab ? activeConnections.get(tab.workspaceId) : undefined;
+      if (tab && runtimeId) {
+        if (tab.isExecuting) {
           try {
             await runSilent("cancelQuery", () => cancelQuery(runtimeId, tab.id));
           } catch {
             // Query may have already finished/disconnected; close tab regardless.
           }
         }
+        // Zwolnij dedykowane polaczenie karty (konczy tez jej otwarta transakcje)
+        runSilent("closeQuerySession", () => closeQuerySession(runtimeId, tab.id)).catch(() => {});
       }
       closeTab(tabId);
     },

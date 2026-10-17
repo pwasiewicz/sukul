@@ -27,6 +27,10 @@ export const TAURI_COMMANDS = {
     logPrefix: "cancel_query",
     errorMessage: "Failed to cancel query",
   },
+  closeQuerySession: {
+    logPrefix: "close_query_session",
+    errorMessage: "Failed to close query session",
+  },
   explainQuery: {
     logPrefix: "explain_query",
     errorMessage: "Failed to generate execution plan",

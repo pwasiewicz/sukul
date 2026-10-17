@@ -258,6 +258,7 @@ pub async fn import_dbeaver(
             connection_string,
             display_name,
             ssh_tunnel: None,
+            secrets_in_keyring: false,
         });
     }
 

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { homeDir, join } from "@tauri-apps/api/path";
 import type { DatabaseEngine, SavedConnectionConfig, SshTunnelConfig } from "../../types/database";
 import { useToast } from "../ToastHost";
 import { testConnection } from "../../api/tauri";
@@ -296,7 +297,9 @@ export function ConnectionDialog({
                       <button
                         type="button"
                         onClick={async () => {
-                          const path = await open({ filters: [{ name: "SSH Key", extensions: ["*"] }] });
+                          // Bez filtra rozszerzen: na GTK `*` zamienia sie w `*.*` i chowa id_ed25519/id_rsa
+                          const defaultPath = await homeDir().then((h) => join(h, ".ssh")).catch(() => undefined);
+                          const path = await open({ title: "Select SSH private key", defaultPath });
                           if (path) setSshKeyPath(typeof path === "string" ? path : (path as { path: string }).path);
                         }}
                         className="px-3 py-1.5 text-xs border border-border rounded text-text-secondary hover:border-accent hover:text-text-primary transition-colors cursor-pointer"

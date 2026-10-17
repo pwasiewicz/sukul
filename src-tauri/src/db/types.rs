@@ -12,6 +12,21 @@ pub struct QueryResult {
     pub rows: Vec<Vec<serde_json::Value>>,
     pub row_count: usize,
     pub execution_time_ms: u64,
+    /// true gdy wynik zostal uciety do `max_rows` (serwer mial wiecej wierszy)
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Domyslny limit wierszy na jeden result set, gdy frontend nie poda wlasnego.
+pub const DEFAULT_MAX_ROWS: usize = 10_000;
+
+/// `None` = domyslny limit, `Some(0)` = bez limitu.
+pub fn effective_max_rows(max_rows: Option<u32>) -> usize {
+    match max_rows {
+        Some(0) => usize::MAX,
+        Some(n) => n as usize,
+        None => DEFAULT_MAX_ROWS,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,14 +71,6 @@ pub enum DatabaseEngine {
     Mysql,
 }
 
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConnectionConfig {
-    pub id: String,
-    pub engine: DatabaseEngine,
-    pub connection_string: String,
-    pub display_name: String,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DbError {
@@ -113,6 +120,10 @@ pub struct SavedConnectionConfig {
     pub connection_string: String,
     pub display_name: String,
     pub ssh_tunnel: Option<SshTunnelConfig>,
+    /// Tylko w pliku workspace.json: hasla sa w systemowym keyringu, a
+    /// `connection_string`/`ssh_tunnel` w pliku maja je wyciete.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secrets_in_keyring: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

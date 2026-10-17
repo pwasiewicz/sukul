@@ -18,12 +18,19 @@ pub trait DatabaseBackend: Send + Sync {
 
     async fn disconnect(&self) -> Result<(), DbError>;
 
+    /// Wykonuje SQL w dedykowanej sesji karty `query_id` (stan sesji - SET, tabele
+    /// tymczasowe, transakcje - przezywa miedzy uruchomieniami w tej karcie).
+    /// Kazdy result set jest ucinany do `max_rows` wierszy.
     async fn execute_query(
         &self,
         query_id: &str,
         sql: &str,
         database: Option<&str>,
+        max_rows: usize,
     ) -> Result<MultiQueryResult, DbError>;
+
+    /// Zamyka sesje karty (np. po zamknieciu karty). Brak sesji = no-op.
+    async fn close_session(&self, query_id: &str);
 
     async fn cancel_query(&self, query_id: &str) -> Result<(), DbError>;
 
