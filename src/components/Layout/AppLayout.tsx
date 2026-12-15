@@ -8,7 +8,6 @@ import { TopMenu } from "./TopMenu";
 import type { Workspace, SavedConnectionConfig, DbError, MultiQueryResult } from "../../types/database";
 import { useState, useCallback, useEffect, useRef } from "react";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
-import { toBlob } from "html-to-image";
 import { findWorkspaceItem } from "../../utils/workspace";
 import { formatError, normalizeError } from "../../utils/errors";
 import { useToast } from "../ToastHost";
@@ -96,8 +95,8 @@ export function AppLayout({
 
   const switchTab = useCallback(
     (tabId: string) => {
-      // Save large file tab content from Monaco before switching away
-      if (activeTab?.isLargeFile && sqlEditorRef.current) {
+      // Edytor jest zrodlem prawdy dla tresci aktywnej karty — zrzut do stanu przy wyjsciu z karty
+      if (activeTab && activeTab.id !== tabId && sqlEditorRef.current) {
         updateTab(activeTab.id, { sqlContent: sqlEditorRef.current.getContent() });
       }
       setActiveTabId(tabId);
@@ -117,19 +116,10 @@ export function AppLayout({
   const activeTabIdRef = useRef(activeTabId);
   activeTabIdRef.current = activeTabId;
 
-  // For large files: skip syncing onChange→state (avoid 200MB string copies per keystroke)
-  const activeTabLargeFileRef = useRef(false);
-  activeTabLargeFileRef.current = activeTab?.isLargeFile ?? false;
-
-  const handleEditorChange = useCallback(
-    (sql: string) => {
-      const id = activeTabIdRef.current;
-      if (!id) return;
-      if (activeTabLargeFileRef.current) return; // Large file: Monaco is source of truth
-      updateTab(id, { sqlContent: sql });
-    },
-    [updateTab]
-  );
+  // Tresc aktywnej karty zyje w edytorze (Monaco/textarea), NIE w stanie React: setTabs na kazdy
+  // klawisz re-renderowal caly layout (drzewo, panel wynikow, Monaco wrapper). Do stanu trafia przy
+  // przelaczeniu karty (switchTab), odczyt przez sqlEditorRef.getContent().
+  const handleEditorChange = useCallback((_sql: string) => {}, []);
 
   const handleQueryResult = useCallback(
     (result: MultiQueryResult | null) => {
@@ -185,16 +175,34 @@ export function AppLayout({
     [createTab]
   );
 
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+
+  const handleTreeNewConnection = useCallback((folderId: string | null) => {
+    setEditingWorkspaceId(null);
+    setConnectionTargetFolderId(folderId);
+    setShowConnectionDialog(true);
+  }, []);
+
+  const handleTreeEditConnection = useCallback((workspaceId: string) => {
+    setEditingWorkspaceId(workspaceId);
+    setShowConnectionDialog(true);
+  }, []);
+
+  const handleOpenSettings = useCallback(() => setShowSettings(true), []);
+
   const handleTableSelect = useCallback(
     (sql: string, workspaceId: string, database?: string) => {
+      const activeTab = activeTabRef.current;
       if (activeTab && activeTab.workspaceId === workspaceId) {
+        sqlEditorRef.current?.setContent?.(sql);
         updateTab(activeTab.id, { sqlContent: sql });
       } else {
         const tabId = createTab(workspaceId, { sql });
         if (database) updateTab(tabId, { initialDatabase: database });
       }
     },
-    [activeTab, updateTab, createTab]
+    [updateTab, createTab]
   );
 
   const handleNewQuery = useCallback(
@@ -352,6 +360,7 @@ export function AppLayout({
 
     try {
       const bgColor = getComputedStyle(document.documentElement).getPropertyValue("--color-bg-primary").trim();
+      const { toBlob } = await import("html-to-image");
       const blob = await toBlob(el, {
         backgroundColor: bgColor || "#1e1e2e",
         pixelRatio: 2,
@@ -554,21 +563,14 @@ export function AppLayout({
             onDeleteItem={onDeleteItem}
             onMoveItem={onMoveItem}
             onToggleFolder={onToggleFolder}
-            onNewConnection={(folderId) => {
-              setEditingWorkspaceId(null);
-              setConnectionTargetFolderId(folderId);
-              setShowConnectionDialog(true);
-            }}
+            onNewConnection={handleTreeNewConnection}
             onServerClick={handleServerClick}
             onNewQuery={handleNewQuery}
             onTableSelect={handleTableSelect}
             onExecuteQuery={executeDirectQuery}
             onSaveConnection={onSaveConnection}
-            onEditConnection={(workspaceId) => {
-              setEditingWorkspaceId(workspaceId);
-              setShowConnectionDialog(true);
-            }}
-            onOpenSettings={() => setShowSettings(true)}
+            onEditConnection={handleTreeEditConnection}
+            onOpenSettings={handleOpenSettings}
             lastConnectedId={lastConnectedId}
             onLastConnectedHandled={onLastConnectedHandled}
           />

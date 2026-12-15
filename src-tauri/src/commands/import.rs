@@ -1,5 +1,5 @@
 use crate::db::types::{DatabaseEngine, SavedConnectionConfig};
-use aes::cipher::{BlockDecryptMut, KeyIvInit};
+use aes::cipher::{BlockModeDecrypt, KeyIvInit};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -20,7 +20,7 @@ fn decrypt_dbeaver_credentials(encrypted_base64: &str) -> Option<String> {
 
     let mut buf = data;
     let decryptor = Aes128CbcDec::new(&DBEAVER_KEY.into(), &DBEAVER_IV.into());
-    let decrypted = decryptor.decrypt_padded_mut::<aes::cipher::block_padding::Pkcs7>(&mut buf).ok()?;
+    let decrypted = decryptor.decrypt_padded::<aes::cipher::block_padding::Pkcs7>(&mut buf).ok()?;
     String::from_utf8(decrypted.to_vec()).ok()
 }
 

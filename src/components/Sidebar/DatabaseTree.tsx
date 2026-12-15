@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import type {
   Workspace,
@@ -59,7 +59,7 @@ interface DragState {
   isDragging: boolean; // true after moving 5px threshold
 }
 
-export function DatabaseTree({
+export const DatabaseTree = memo(function DatabaseTree({
   workspace,
   activeConnections,
   selectedWorkspaceId,
@@ -759,7 +759,7 @@ export function DatabaseTree({
       {renderContextMenu()}
     </div>
   );
-}
+});
 
 const NODE_ICONS: Record<string, string> = {
   folder: "\u{1F4C2}",

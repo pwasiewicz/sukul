@@ -1,8 +1,10 @@
-import { memo, useState, useEffect, useRef } from "react";
+import { memo, useState, useEffect, useRef, lazy, Suspense } from "react";
 import type { QueryResult, DbError, ExplainResult, DatabaseEngine } from "../../types/database";
 import { ResultsGrid } from "./ResultsGrid";
 import { MessagesPanel } from "./MessagesPanel";
-import { PlanViewer } from "./PlanViewer";
+
+// Plan wykonania rzadko uzywany — osobny chunk, ladowany przy pierwszym EXPLAIN
+const PlanViewer = lazy(() => import("./PlanViewer").then((m) => ({ default: m.PlanViewer })));
 
 type BottomTab = "results" | "messages" | "plan";
 
@@ -138,13 +140,15 @@ export const ResultsPanel = memo(function ResultsPanel({
             isCancelling={isCancelling}
           />
         ) : (
-          <PlanViewer
-            plan={explainResult ?? null}
-            engine={engine}
-            isLoading={isLoading}
-            onCancel={onCancel}
-            isCancelling={isCancelling}
-          />
+          <Suspense fallback={null}>
+            <PlanViewer
+              plan={explainResult ?? null}
+              engine={engine}
+              isLoading={isLoading}
+              onCancel={onCancel}
+              isCancelling={isCancelling}
+            />
+          </Suspense>
         )}
       </div>
     </div>

@@ -13,6 +13,9 @@
     "isolatedModules": true,
     "noEmit": true,
     "jsx": "react-jsx",
+    "paths": {
+      "monaco-editor-esm/*": ["./node_modules/monaco-editor/esm/vs/*"]
+    },
 
     /* Linting */
     "strict": true,

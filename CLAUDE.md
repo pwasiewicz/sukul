@@ -4,9 +4,9 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 
 ## Tech Stack
 
-- **Backend:** Tauri 2 (Rust) — `tokio-postgres`/`deadpool-postgres` + `postgres-native-tls`, `tiberius` (MSSQL), `mysql_async`, `russh`/`russh-keys` (SSH), `keyring` (hasla), `rust_decimal`, `chrono`, `uuid`, `aes`/`cbc` (DBeaver import)
+- **Backend:** Tauri 2 (Rust) — `tokio-postgres`/`deadpool-postgres` + `postgres-native-tls`, `tiberius` (MSSQL), `mysql_async`, `russh` (SSH, klucze w `russh::keys`), `keyring` (hasla), `rust_decimal`, `chrono`, `uuid`, `aes`/`cbc` (DBeaver import)
 - **Frontend:** React 19, TypeScript, Monaco Editor, Tailwind CSS v4 (3 motywy: Mocha/Latte/Gray), `sql-formatter`, `html-to-image`
-- **Build:** pnpm, Vite 7. Windows (nie WSL): `pnpm tauri dev` / `pnpm tauri build`. Linux: `scripts/install-linux.sh` (build + instalacja do `~/.local`, wpis w launcherze; `--pull`, `--uninstall`)
+- **Build:** pnpm, Vite 8 (rolldown), TypeScript 7. Windows (nie WSL): `pnpm tauri dev` / `pnpm tauri build`. Linux: `scripts/install-linux.sh` (build + instalacja do `~/.local`, wpis w launcherze; `--pull`, `--uninstall`)
 
 ## Architektura
 
@@ -25,7 +25,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - `TopMenu.tsx` — File menu: Open/Save/SaveAs/Format/Screenshot
 - `SqlEditor.tsx` — Monaco (uncontrolled, `forwardRef` → `SqlEditorHandle { getContent(), formatSql?() }`), autocomplete (CompletionItemProvider), database selector dropdown
 - `PlainTextEditor.tsx` — virtual scrolling viewer dla plikow >50MB (read-only, offset-based)
-- `ResultsGrid.tsx` — plain `<table>`, `table-layout: fixed`, virtual scroll (spacer rows), resizable kolumny, cell interactions (double-click=copy, single-click=peek/JSON viewer, PPM=context menu)
+- `ResultsGrid.tsx` — plain `<table>`, `table-layout: fixed`, virtual scroll (spacer rows, `startIndex` skokowo co `SCROLL_STEP`), wiersze `GridRow` memo, zdarzenia komorek przez delegacje na `<tbody>` (`data-r`/`data-c`), resizable kolumny, cell interactions (double-click=copy, single-click=peek/JSON viewer, PPM=context menu)
 - `ResultsPanel.tsx` — taby Results/Messages/Plan, stacked SSMS-style dla multi-result
 - `DatabaseTree.tsx` — workspace tree + schema browser (Tables/Views/Functions/Procedures), custom mouse DnD, context menu
 - `ConnectionDialog.tsx` — modal z SSH Tunnel sekcja
@@ -96,6 +96,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 ## Gotchas — WebView2 / WebKitGTK / Tauri
 
 - **Monaco z bundla** (`src/monacoSetup.ts`: `loader.config({ monaco })` + workery `?worker`), NIE z CDN — dziala offline i pod CSP. Nowy jezyk z workerem → dodaj do `getWorker`.
+- **Odchudzony Monaco** (`src/monacoSlim.ts`, alias `monaco-editor-esm` w `vite.config.ts` + `paths` w tsconfig): tylko sql/json/xml (pelny `monaco-editor` = +9 MB workerow TS/CSS/HTML). Nowy jezyk → import `languages/definitions/<lang>/register.js`. Po podbiciu monaco porownaj liste kontrybucji z `esm/vs/index.js`.
 - **CSP** w `tauri.conf.json` (`devCsp: null` dla HMR). Zewnetrzne zasoby (fonty, CDN) zostana zablokowane.
 - **Linux (WebKitGTK)**: `additionalBrowserArgs`/`WEBVIEW2_*` dzialaja tylko na Windows. Dialog plikow GTK: nie uzywac `extensions: ["*"]` (robi sie `*.*` i chowa pliki bez kropki, np. `id_ed25519`).
 
@@ -106,7 +107,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - **`window.confirm()`**: auto-resolves do `true` w WebView2! Uzywac `ask()` z `@tauri-apps/plugin-dialog`
 - **WebView2 memory**: `--max-old-space-size=4096` w env var `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` (lib.rs) + `additionalBrowserArgs` (tauri.conf.json). Trzeba re-dodac `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`
 - **IPC duze pliki**: `tauri::ipc::Response` (raw bytes) zamiast JSON — ~50% mniej peak memory
-- **Large file tabs**: skip onChange→state, content zyje w Monaco/textarea, `getContent()` ref do odczytu
+- **Tresc karty zyje w edytorze** (wszystkie karty, nie tylko duze pliki): `onChange` NIE robi `setTabs` (re-render calego layoutu na kazdy klawisz). Do stanu przy `switchTab`, odczyt `sqlEditorRef.getContent()`, zapis z zewnatrz `setContent()` (executeEdits — zachowuje undo).
 
 ## Gotchas — tokio-postgres
 
@@ -139,7 +140,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 
 ## Gotchas — rozne
 
-- **russh**: `check_server_key` → known_hosts (patrz SSH Tunnel), port = `u32`, `channel.into_stream()` + `tokio::io::split`. `learn_known_hosts_path` jest w `russh_keys::known_hosts` (nie re-exportowany)
+- **russh**: `check_server_key(&PublicKeyOrCertificate)` → known_hosts (patrz SSH Tunnel), port = `u32`, `channel.into_stream()` + `copy_bidirectional_with_sizes`, `nodelay: true`. Auth zwraca `AuthResult` (`.success()`), klucz RSA przez `PrivateKeyWithHashAlg` + `best_supported_rsa_hash()`. `learn_known_hosts_path` jest w `russh::keys::known_hosts`
 - **initialDatabase dropdown**: SqlEditor jest memo'd, ten sam connectionId nie odpala useEffect → osobny `useEffect([initialDatabase])`
 - **PG cross-database**: per-database pool cache (`client_for_db`), MSSQL uzywa `[db].INFORMATION_SCHEMA`
 - **IIFE async**: `(|| async { ... })()` nie dziala z `&mut` (borrow checker) — uzywac bare `async { ... }`

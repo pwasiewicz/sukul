@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
@@ -19,14 +19,22 @@ struct ClientHandler {
     rejection: Arc<std::sync::Mutex<Option<String>>>,
 }
 
-#[async_trait::async_trait]
 impl russh::client::Handler for ClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh_keys::key::PublicKey,
+        server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // Certyfikat hosta: weryfikujemy (TOFU) jego klucz publiczny, tak jak zwykly klucz
+        let cert_key;
+        let server_public_key: &PublicKey = match server_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key,
+            PublicKeyOrCertificate::Certificate(cert) => {
+                cert_key = PublicKey::new(cert.public_key().clone(), "");
+                &cert_key
+            }
+        };
         let mut files = Vec::new();
         if let Some(home) = home_dir() {
             files.push(home.join(".ssh").join("known_hosts"));
@@ -34,10 +42,10 @@ impl russh::client::Handler for ClientHandler {
         files.push(self.app_known_hosts.clone());
 
         for file in files.iter().filter(|f| f.exists()) {
-            match russh_keys::check_known_hosts_path(&self.host, self.port, server_public_key, file) {
+            match keys::check_known_hosts_path(&self.host, self.port, server_public_key, file) {
                 Ok(true) => return Ok(true),
                 Ok(false) => {}
-                Err(russh_keys::Error::KeyChanged { line }) => {
+                Err(keys::Error::KeyChanged { line }) => {
                     let msg = format!(
                         "SSH host key for {}:{} has CHANGED (does not match {}:{}). \
                          Possible man-in-the-middle attack. If the server key was legitimately \
@@ -59,11 +67,11 @@ impl russh::client::Handler for ClientHandler {
             "SSH: new host {}:{} ({}), saving to {}",
             self.host,
             self.port,
-            server_public_key.fingerprint(),
+            server_public_key.fingerprint(HashAlg::Sha256),
             self.app_known_hosts.display()
         );
         if let Err(e) =
-            russh_keys::known_hosts::learn_known_hosts_path(&self.host, self.port, server_public_key, &self.app_known_hosts)
+            keys::known_hosts::learn_known_hosts_path(&self.host, self.port, server_public_key, &self.app_known_hosts)
         {
             log::warn!("Failed to save host key: {}", e);
         }
@@ -99,7 +107,12 @@ impl SshTunnel {
         app_known_hosts: &Path,
     ) -> Result<SshTunnel, DbError> {
         // Connect SSH
-        let ssh_config = Arc::new(russh::client::Config::default());
+        let ssh_config = Arc::new(russh::client::Config {
+            // Bez Nagle'a: zapytania SQL to male pakiety, opoznienie 40 ms na kazdym round-tripie zabija interaktywnosc
+            nodelay: true,
+            keepalive_interval: Some(std::time::Duration::from_secs(30)),
+            ..Default::default()
+        });
         let rejection = Arc::new(std::sync::Mutex::new(None));
         let handler = ClientHandler {
             host: config.ssh_host.clone(),
@@ -127,6 +140,7 @@ impl SshTunnel {
                     .authenticate_password(&config.ssh_username, password)
                     .await
                     .map_err(|e| DbError::from(format!("SSH auth failed: {}", e)))?
+                    .success()
             }
             SshAuthMethod::KeyFile {
                 key_path,
@@ -134,13 +148,19 @@ impl SshTunnel {
             } => {
                 let key_path = expand_tilde(key_path);
                 let passphrase = passphrase.as_deref().filter(|p| !p.is_empty());
-                let key = russh_keys::load_secret_key(&key_path, passphrase).map_err(|e| {
+                let key = keys::load_secret_key(&key_path, passphrase).map_err(|e| {
                     DbError::from(format!("SSH key load failed ({}): {}", key_path.display(), e))
                 })?;
+                // RSA: najlepszy hash wspierany przez serwer (rsa-sha2-512/256 zamiast SHA-1)
+                let hash_alg = session.best_supported_rsa_hash().await.ok().flatten().flatten();
                 session
-                    .authenticate_publickey(&config.ssh_username, Arc::new(key))
+                    .authenticate_publickey(
+                        &config.ssh_username,
+                        PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+                    )
                     .await
                     .map_err(|e| DbError::from(format!("SSH auth failed: {}", e)))?
+                    .success()
             }
         };
 
@@ -176,6 +196,7 @@ impl SshTunnel {
                             }
                         };
 
+                        let _ = local_stream.set_nodelay(true);
                         let session = session.clone();
                         let rh = remote_host.clone();
                         let shutdown = shutdown_clone.clone();
@@ -192,40 +213,17 @@ impl SshTunnel {
                                 }
                             };
 
-                            let (mut local_read, mut local_write) = tokio::io::split(local_stream);
+                            let mut local_stream = local_stream;
                             let mut channel_stream = channel.into_stream();
-
-                            let shutdown2 = shutdown.clone();
+                            // 64 KB bufory: duze wyniki zapytan leca przez tunel w mniejszej liczbie syscalli
                             tokio::select! {
-                                _ = shutdown2.notified() => {},
-                                _ = async {
-                                    let mut buf_local = vec![0u8; 8192];
-                                    let mut buf_remote = vec![0u8; 8192];
-                                    loop {
-                                        tokio::select! {
-                                            result = local_read.read(&mut buf_local) => {
-                                                match result {
-                                                    Ok(0) | Err(_) => break,
-                                                    Ok(n) => {
-                                                        if channel_stream.write_all(&buf_local[..n]).await.is_err() {
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            result = channel_stream.read(&mut buf_remote) => {
-                                                match result {
-                                                    Ok(0) | Err(_) => break,
-                                                    Ok(n) => {
-                                                        if local_write.write_all(&buf_remote[..n]).await.is_err() {
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } => {}
+                                _ = shutdown.notified() => {},
+                                _ = tokio::io::copy_bidirectional_with_sizes(
+                                    &mut local_stream,
+                                    &mut channel_stream,
+                                    64 * 1024,
+                                    64 * 1024,
+                                ) => {}
                             }
                         });
                     }
