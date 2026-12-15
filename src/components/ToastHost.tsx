@@ -48,37 +48,21 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       {children}
       {toast && (
         <div
-          className={`fixed top-3 right-3 z-[60] px-4 py-2 text-xs font-medium rounded shadow-lg flex items-center gap-2 ${
+          className={`popover fixed top-14 right-4 z-[60] flex items-center gap-2.5 py-2! px-3! text-[12.5px] text-text-primary max-w-[420px] ${
             isClosing ? "toast-exit" : "toast-appear"
-          } ${
-            toast.kind === "success"
-              ? "bg-success/90 text-bg-primary"
-              : toast.kind === "error"
-                ? "bg-error/90 text-bg-primary"
-                : toast.kind === "warning"
-                  ? "bg-warning/90 text-bg-primary"
-                  : "bg-bg-elevated text-text-primary border border-border"
           }`}
         >
           <span
-            className={`px-1.5 py-0.5 rounded text-[10px] leading-none tracking-wide border ${
+            className={`w-2 h-2 rounded-full shrink-0 ${
               toast.kind === "success"
-                ? "border-bg-primary/30 bg-bg-primary/10"
+                ? "bg-success"
                 : toast.kind === "error"
-                  ? "border-bg-primary/30 bg-bg-primary/10"
+                  ? "bg-error"
                   : toast.kind === "warning"
-                    ? "border-bg-primary/30 bg-bg-primary/10"
-                    : "border-border/80 bg-bg-primary/40"
+                    ? "bg-warning"
+                    : "bg-accent"
             }`}
-          >
-            {toast.kind === "success"
-              ? "OK"
-              : toast.kind === "error"
-                ? "ERR"
-                : toast.kind === "warning"
-                  ? "WARN"
-                  : "INFO"}
-          </span>
+          />
           <span>{toast.message}</span>
         </div>
       )}

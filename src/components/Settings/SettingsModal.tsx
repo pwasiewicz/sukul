@@ -8,6 +8,7 @@ interface SettingsModalProps {
 }
 
 const UI_THEMES: { id: ThemeName; label: string; swatch: string }[] = [
+  { id: "nova", label: "Nova", swatch: "#1d2639" },
   { id: "mocha", label: "Mocha", swatch: "#1e1e2e" },
   { id: "latte", label: "Latte", swatch: "#eff1f5" },
   { id: "gray", label: "Gray", swatch: "#1e1e1e" },
@@ -60,7 +61,7 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[2px]"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -70,7 +71,7 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="bg-bg-secondary border border-border rounded-lg shadow-xl w-[420px] max-h-[80vh] overflow-y-auto"
+        className="bg-bg-secondary border border-border rounded-xl shadow-2xl w-[460px] max-h-[80vh] overflow-y-auto"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-border">
@@ -89,14 +90,14 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
             <label className="block text-text-secondary text-xs font-medium mb-3">
               App Theme
             </label>
-            <div className="flex gap-3">
+            <div className="flex flex-wrap gap-2">
               {UI_THEMES.map((t) => {
                 const isActive = theme === t.id;
                 return (
                   <button
                     key={t.id}
                     onClick={() => setTheme(t.id)}
-                    className={`flex items-center gap-2 px-3 py-2 rounded border text-xs cursor-pointer transition-colors
+                    className={`flex items-center gap-2 px-3 py-2 rounded-md border text-xs cursor-pointer transition-colors
                       ${isActive
                         ? "border-accent bg-accent/10 text-accent"
                         : "border-border bg-bg-primary text-text-secondary hover:border-text-muted"
@@ -121,7 +122,7 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
             <select
               value={monacoTheme}
               onChange={(e) => setMonacoTheme(e.target.value)}
-              className="w-full px-3 py-2 text-xs bg-bg-primary border border-border rounded text-text-primary focus:border-accent focus:outline-none cursor-pointer"
+              className="w-full px-3 py-2 text-xs bg-bg-primary border border-border rounded-md text-text-primary focus:border-accent focus:outline-none cursor-pointer"
             >
               {MONACO_THEMES.map((t) => (
                 <option key={t.id} value={t.id}>
@@ -143,7 +144,7 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
                 setMaxRowsState(v);
                 setMaxRows(v);
               }}
-              className="w-full px-3 py-2 text-xs bg-bg-primary border border-border rounded text-text-primary focus:border-accent focus:outline-none cursor-pointer"
+              className="w-full px-3 py-2 text-xs bg-bg-primary border border-border rounded-md text-text-primary focus:border-accent focus:outline-none cursor-pointer"
             >
               {MAX_ROWS_OPTIONS.map((v) => (
                 <option key={v} value={v}>

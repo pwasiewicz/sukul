@@ -5,6 +5,8 @@ import type * as monacoNs from "monaco-editor";
 import type { ExplainResult, DbError, DatabaseEngine, ColumnInfo } from "../../types/database";
 import type { TauriCommandKey } from "../../constants/tauriCommands";
 import { normalizeError } from "../../utils/errors";
+import { EngineBadge } from "../ui/EngineBadge";
+import { ChevronDownIcon, ChevronRightIcon, DatabaseIcon } from "../ui/Icons";
 import {
   executeQuery,
   explainQuery,
@@ -22,6 +24,9 @@ export interface SqlEditorHandle {
   /** Podmienia tresc z zewnatrz (np. SELECT z drzewa) z zachowaniem historii undo */
   setContent?: (sql: string) => void;
   formatSql?: () => void;
+  /** Uruchomienie z zewnatrz (pasek glowny) — to samo co Ctrl+Enter */
+  execute?: () => void;
+  explain?: () => void;
 }
 
 const SQL_DIALECT_MAP: Record<DatabaseEngine, string> = {
@@ -163,6 +168,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   // Track value to distinguish external changes (tab switch) from user typing
   const prevValueRef = useRef(value);
   const executeRef = useRef<() => void>(() => {});
+  const explainRef = useRef<() => void>(() => {});
   const engineRef = useRef(engine);
   engineRef.current = engine;
 
@@ -180,6 +186,8 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
     formatSql: isLargeFile ? undefined : () => {
       if (editorRef.current) void formatEditorSql(editorRef.current, engineRef.current);
     },
+    execute: () => executeRef.current(),
+    explain: () => explainRef.current(),
   }));
 
   const handleBeforeMount = useCallback((monaco: typeof monacoNs) => {
@@ -514,6 +522,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   }, [connectionId, onQueryResult, onQueryError, onExplainResult, onExecutingChange, onRequestConnect, runSilent]);
 
   executeRef.current = handleExecute;
+  explainRef.current = handleExplain;
 
 
   // Called when user types in Monaco
@@ -542,38 +551,46 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   };
 
   return (
-    <div className="h-full flex flex-col bg-bg-secondary" onKeyDown={handleKeyDown}>
-      <div className="h-9 flex items-center px-3 border-b border-border shrink-0 gap-2">
-        <button
-          onClick={handleExecute}
-          className="px-3 py-1 text-xs bg-success/20 text-success border border-success/30 rounded hover:bg-success/30 transition-colors cursor-pointer"
-        >
-          &#9654; Execute
-        </button>
-        <button
-          onClick={handleExplain}
-          className="px-3 py-1 text-xs bg-accent/20 text-accent border border-accent/30 rounded hover:bg-accent/30 transition-colors cursor-pointer"
-        >
-          Explain
-        </button>
-        <span className={connectionId ? "text-accent text-xs font-medium" : "text-warning text-xs italic"}>
+    <div className="h-full flex flex-col bg-bg-primary" onKeyDown={handleKeyDown}>
+      <div className="h-9 flex items-center px-3 border-b border-border shrink-0 gap-1.5 text-xs select-none">
+        <EngineBadge engine={engine} size={16} dimmed={!connectionId} />
+        <span className={connectionId ? "text-text-primary font-medium" : "text-text-muted"}>
           {connectionName}
-          {!connectionId && " (disconnected)"}
         </span>
-        {databases.length > 0 && (
-          <select
-            value={selectedDb ?? ""}
-            onChange={(e) => setSelectedDb(e.target.value)}
-            className="px-2 py-0.5 text-xs bg-bg-primary border border-border rounded text-text-primary focus:border-accent focus:outline-none cursor-pointer"
-          >
-            {databases.map((db) => (
-              <option key={db} value={db}>{db}</option>
-            ))}
-          </select>
+        {!connectionId && (
+          <span className="px-1.5 py-0.5 rounded bg-warning/15 text-warning text-[10px] font-medium">
+            disconnected
+          </span>
         )}
-        <span className="text-text-muted text-xs ml-auto">
-          {isLargeFile && <span className="text-warning mr-2">[large file]</span>}
-          Ctrl+Enter to run | Select text to run partial
+        {databases.length > 0 && (
+          <>
+            <ChevronRightIcon size={12} className="text-text-muted" />
+            <span className="relative inline-flex items-center">
+              <DatabaseIcon size={13} className="absolute left-1.5 text-text-muted pointer-events-none" />
+              <select
+                value={selectedDb ?? ""}
+                onChange={(e) => setSelectedDb(e.target.value)}
+                className="appearance-none h-6 pl-6 pr-6 rounded-md bg-transparent text-text-primary hover:bg-bg-elevated focus:outline-none focus:ring-1 focus:ring-accent cursor-pointer"
+              >
+                {databases.map((db) => (
+                  <option key={db} value={db} className="bg-bg-secondary">{db}</option>
+                ))}
+              </select>
+              <ChevronDownIcon size={12} className="absolute right-1.5 text-text-muted pointer-events-none" />
+            </span>
+          </>
+        )}
+        <span className="ml-auto flex items-center gap-3 text-text-muted">
+          {isLargeFile && (
+            <span className="px-1.5 py-0.5 rounded bg-warning/15 text-warning text-[10px] font-medium">
+              large file · plain text
+            </span>
+          )}
+          <span>
+            <kbd className="font-sans text-text-secondary">Ctrl+Enter</kbd> run
+            <span className="mx-1.5 opacity-50">·</span>
+            selection runs partially
+          </span>
         </span>
       </div>
 
@@ -588,6 +605,12 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
           options={{
             minimap: { enabled: false },
             fontSize: 14,
+            fontFamily: "'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, 'DejaVu Sans Mono', monospace",
+            lineHeight: 22,
+            padding: { top: 8 },
+            renderLineHighlightOnlyWhenFocus: true,
+            cursorSmoothCaretAnimation: "on",
+            smoothScrolling: true,
             lineNumbers: "on",
             scrollBeyondLastLine: false,
             wordWrap: isLargeFile ? "off" : "on",

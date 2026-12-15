@@ -5,7 +5,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 ## Tech Stack
 
 - **Backend:** Tauri 2 (Rust) — `tokio-postgres`/`deadpool-postgres` + `postgres-native-tls`, `tiberius` (MSSQL), `mysql_async`, `russh` (SSH, klucze w `russh::keys`), `keyring` (hasla), `rust_decimal`, `chrono`, `uuid`, `aes`/`cbc` (DBeaver import)
-- **Frontend:** React 19, TypeScript, Monaco Editor, Tailwind CSS v4 (3 motywy: Mocha/Latte/Gray), `sql-formatter`, `html-to-image`
+- **Frontend:** React 19, TypeScript, Monaco Editor, Tailwind CSS v4 (4 motywy: Nova/Mocha/Latte/Gray), `sql-formatter`, `html-to-image`
 - **Build:** pnpm, Vite 8 (rolldown), TypeScript 7. Windows (nie WSL): `pnpm tauri dev` / `pnpm tauri build`. Linux: `scripts/install-linux.sh` (build + instalacja do `~/.local`, wpis w launcherze; `--pull`, `--uninstall`)
 
 ## Architektura
@@ -21,15 +21,16 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - `commands/` — connection (z SSH, `open_tunnel()`), query (`execute_query` + `cancel_query` + `close_query_session`), schema (`get_routines`, `get_routine_definition`, `build_select_query`), export (`write_file`, `read_file`, `read_file_raw`), workspace (load/save JSON), import (DBeaver)
 
 ### Frontend (`src/`)
-- `AppLayout.tsx` — layout z recznym resize, `useTabs`, screenshot (html-to-image)
+- `AppLayout.tsx` — layout w stylu IDE: pasek glowny (`bg-header`: File, polaczenie karty, Run/Explain/Stop przez `SqlEditorHandle.execute/explain`), pionowy pasek narzedzi (Explorer Alt+1), "wyspy" (`.island`) na tle `bg-app`, pasek statusu; reczny resize, `useTabs`, screenshot (html-to-image)
+- `ui/Icons.tsx` (ikony SVG, bez zaleznosci), `ui/EngineBadge.tsx` (plakietka PG/MS/MY + logo)
 - `TopMenu.tsx` — File menu: Open/Save/SaveAs/Format/Screenshot
-- `SqlEditor.tsx` — Monaco (uncontrolled, `forwardRef` → `SqlEditorHandle { getContent(), formatSql?() }`), autocomplete (CompletionItemProvider), database selector dropdown
+- `SqlEditor.tsx` — Monaco (uncontrolled, `forwardRef` → `SqlEditorHandle { getContent(), setContent?(), formatSql?(), execute?(), explain?() }`), autocomplete (CompletionItemProvider), pasek-breadcrumb z selektorem bazy
 - `PlainTextEditor.tsx` — virtual scrolling viewer dla plikow >50MB (read-only, offset-based)
 - `ResultsGrid.tsx` — plain `<table>`, `table-layout: fixed`, virtual scroll (spacer rows, `startIndex` skokowo co `SCROLL_STEP`), wiersze `GridRow` memo, zdarzenia komorek przez delegacje na `<tbody>` (`data-r`/`data-c`), resizable kolumny, cell interactions (double-click=copy, single-click=peek/JSON viewer, PPM=context menu)
 - `ResultsPanel.tsx` — taby Results/Messages/Plan, stacked SSMS-style dla multi-result
 - `DatabaseTree.tsx` — workspace tree + schema browser (Tables/Views/Functions/Procedures), custom mouse DnD, context menu
-- `ConnectionDialog.tsx` — modal z SSH Tunnel sekcja
-- `SettingsModal.tsx` — motyw UI (3) + motyw Monaco (9)
+- `ConnectionDialog.tsx` — modal z SSH Tunnel sekcja; tryb "Parameters" (pola host/port/db/user/haslo/SSL) albo "Connection string". Pola skladane do stringa w `utils/connectionParams.ts` (PG: libpq key=value, a przy `;` w wartosci URL — backend bierze kazdy string PG z `;` za .NET; MSSQL: ADO.NET z '...'; MySQL: URL). Nieznane opcje → `extra` (bez strat); string nierozbieralny bez strat = zostaje tryb tekstowy. Zapisywany jest tylko connection string
+- `SettingsModal.tsx` — motyw UI (4) + motyw Monaco (11)
 - `hooks/` — `useTabs`, `useTauriCommand` (standaryzowane logi/bledy), `useTheme` (ThemeProvider + localStorage)
 - `constants/tauriCommands.ts` — centralny slownik `logPrefix`/`errorMessage`
 
@@ -77,10 +78,10 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - **MySQL**: URL (`require_ssl=true` itd.) albo key-value `SslMode=None|Required|VerifyCA|VerifyFull`.
 
 ### System motywow
-- **UI**: CSS custom properties `--color-*` w `@theme` (Tailwind v4), nadpisywane `[data-theme]`. 3 motywy: Mocha (default), Latte (light), Gray.
-- **Monaco**: 9 opcji (4 built-in + 5 custom w `monacoThemes.ts`). Auto-sync z UI theme, override po recznym wyborze.
+- **UI**: CSS custom properties `--color-*` w `@theme` (Tailwind v4), nadpisywane `[data-theme]`. 4 motywy: Nova (default), Mocha, Latte (light), Gray. Wspolne klasy w `globals.css`: `.island`, `.popover`, `.menu-item`/`.menu-shortcut`/`.menu-separator`, `.tool-btn` (`data-active`), `.resize-h`/`.resize-v`. Sa poza `@layer`, wiec wygrywaja z utility Tailwinda — nadpisanie wymaga `!` (np. `p-0!`).
+- **Monaco**: 11 opcji (4 built-in + 7 custom w `monacoThemes.ts`, w tym `nova-dark`/`nova-light`). Auto-sync z UI theme, override po recznym wyborze.
 - **Persystencja**: localStorage, synchroniczny odczyt w `index.html` <script> (no flash)
-- **Dodawanie motywu UI**: `globals.css` (13 tokenow) → `SettingsModal` → `ThemeName` union → `DEFAULT_MONACO` mapping → walidacja w `useTheme` + `index.html`
+- **Dodawanie motywu UI**: `globals.css` (16 tokenow, m.in. `bg-app`, `bg-header`, `on-accent` = tekst na przycisku accent) → `SettingsModal` → `ThemeName` union → `DEFAULT_MONACO` mapping → walidacja w `useTheme` + `index.html`
 
 ### Workspace
 - `app_data_dir()/workspace.json` (Windows `%APPDATA%/com.sukul.app`, Linux `~/.local/share/com.sukul.app`), zapis atomowy (tmp + fsync + rename)
@@ -163,7 +164,8 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 | Shift+Alt+F | Formatuj SQL |
 | Ctrl+Shift+X | Screenshot do schowka |
 | Ctrl+W / Middle-click | Zamknij tab |
-| Ctrl+T | Nowy tab |
+| Ctrl+T | New SQL — nowa karta (polaczenie aktywnej karty → zaznaczone w drzewie → pierwsze aktywne) |
+| Alt+1 | Pokaz/ukryj Explorer |
 
 ## Polecenia
 

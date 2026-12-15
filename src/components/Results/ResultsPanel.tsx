@@ -1,4 +1,5 @@
-import { memo, useState, useEffect, useRef, lazy, Suspense } from "react";
+import { memo, useState, useEffect, useRef, lazy, Suspense, type ReactNode } from "react";
+import { ListIcon, MessageIcon, PlanIcon, ChevronRightIcon } from "../ui/Icons";
 import type { QueryResult, DbError, ExplainResult, DatabaseEngine } from "../../types/database";
 import { ResultsGrid } from "./ResultsGrid";
 import { MessagesPanel } from "./MessagesPanel";
@@ -65,50 +66,25 @@ export const ResultsPanel = memo(function ResultsPanel({
   const selectResults = results?.filter((r) => r.columns.length > 0) ?? [];
   const hasMultipleResults = (results?.length ?? 0) > 1;
 
-  console.log("[Sukul] ResultsPanel: results =", results?.length ?? 0, "hasMultiple =", hasMultipleResults);
-
   return (
     <div className="h-full flex flex-col">
-      <div className="h-7 flex items-center border-b border-border bg-bg-secondary shrink-0">
-        <button
-          className={`px-3 h-full text-xs cursor-pointer border-b-2 transition-colors ${
-            activeTab === "results"
-              ? "border-b-accent text-text-primary"
-              : "border-b-transparent text-text-muted hover:text-text-secondary"
-          }`}
-          onClick={() => setActiveTab("results")}
-        >
+      <div className="h-10 flex items-center gap-1 px-2 border-b border-border shrink-0 select-none">
+        <PanelTab active={activeTab === "results"} onClick={() => setActiveTab("results")} icon={<ListIcon size={14} />}>
           Results
           {selectResults.length > 1 && (
-            <span className="ml-1 text-text-muted">({selectResults.length})</span>
+            <span className="ml-1.5 px-1.5 rounded-full bg-text-primary/10 text-[10px] text-text-secondary">
+              {selectResults.length}
+            </span>
           )}
-        </button>
-        <button
-          className={`px-3 h-full text-xs cursor-pointer border-b-2 transition-colors ${
-            activeTab === "messages"
-              ? "border-b-accent text-text-primary"
-              : "border-b-transparent text-text-muted hover:text-text-secondary"
-          }`}
-          onClick={() => setActiveTab("messages")}
-        >
+        </PanelTab>
+        <PanelTab active={activeTab === "messages"} onClick={() => setActiveTab("messages")} icon={<MessageIcon size={14} />}>
           Messages
-          {error && (
-            <span className="ml-1.5 w-1.5 h-1.5 rounded-full bg-error inline-block" />
-          )}
-        </button>
-        <button
-          className={`px-3 h-full text-xs cursor-pointer border-b-2 transition-colors ${
-            activeTab === "plan"
-              ? "border-b-accent text-text-primary"
-              : "border-b-transparent text-text-muted hover:text-text-secondary"
-          }`}
-          onClick={() => setActiveTab("plan")}
-        >
+          {error && <span className="ml-1.5 w-1.5 h-1.5 rounded-full bg-error inline-block" />}
+        </PanelTab>
+        <PanelTab active={activeTab === "plan"} onClick={() => setActiveTab("plan")} icon={<PlanIcon size={14} />}>
           Plan
-          {explainResult && (
-            <span className="ml-1.5 w-1.5 h-1.5 rounded-full bg-accent inline-block" />
-          )}
-        </button>
+          {explainResult && <span className="ml-1.5 w-1.5 h-1.5 rounded-full bg-accent inline-block" />}
+        </PanelTab>
       </div>
 
       <div className="flex-1 overflow-hidden">
@@ -155,6 +131,30 @@ export const ResultsPanel = memo(function ResultsPanel({
   );
 });
 
+function PanelTab({
+  active,
+  onClick,
+  icon,
+  children,
+}: {
+  active: boolean;
+  onClick: () => void;
+  icon: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className={`relative h-7 flex items-center gap-1.5 px-2.5 rounded-md text-[12.5px] cursor-pointer transition-colors
+        ${active ? "text-text-primary font-medium" : "text-text-secondary hover:text-text-primary hover:bg-text-primary/5"}`}
+    >
+      <span className={active ? "text-accent" : "text-text-muted"}>{icon}</span>
+      {children}
+      {active && <span className="absolute left-2 right-2 -bottom-[7px] h-[2px] rounded-full bg-accent" />}
+    </button>
+  );
+}
+
 // --- Stacked SSMS-style results ---
 
 interface StackedResultsProps {
@@ -191,11 +191,11 @@ function StackedResults({
           >
             {/* Section header */}
             <button
-              className="h-6 flex items-center gap-1.5 px-2 border-b border-border bg-bg-elevated text-text-secondary text-[11px] cursor-pointer hover:text-text-primary hover:bg-bg-elevated/80 transition-colors shrink-0 select-none w-full text-left"
+              className="h-7 flex items-center gap-1.5 px-2 border-b border-border bg-bg-secondary text-text-secondary text-[12px] cursor-pointer hover:text-text-primary hover:bg-text-primary/5 transition-colors shrink-0 select-none w-full text-left"
               onClick={() => onToggleSection(i)}
             >
-              <span className={`text-[9px] transition-transform ${isCollapsed ? "" : "rotate-90"}`}>&#9654;</span>
-              <span>{label}</span>
+              <ChevronRightIcon size={13} className={`transition-transform duration-100 ${isCollapsed ? "" : "rotate-90"}`} />
+              <span className="font-medium">{label}</span>
             </button>
 
             {/* Content */}

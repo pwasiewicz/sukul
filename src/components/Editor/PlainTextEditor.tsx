@@ -1,5 +1,6 @@
 import { useRef, useState, useCallback, useEffect, memo, forwardRef, useImperativeHandle } from "react";
-import type { MultiQueryResult, DbError } from "../../types/database";
+import type { MultiQueryResult, DbError, DatabaseEngine } from "../../types/database";
+import { EngineBadge } from "../ui/EngineBadge";
 import type { SqlEditorHandle } from "./SqlEditor";
 import { normalizeError } from "../../utils/errors";
 import { executeQuery } from "../../api/tauri";
@@ -19,11 +20,12 @@ interface PlainTextEditorProps {
   onQueryError: (error: DbError | null) => void;
   onExecutingChange: (executing: boolean) => void;
   onRequestConnect: () => void;
+  engine?: DatabaseEngine;
 }
 
 export const PlainTextEditor = memo(forwardRef<SqlEditorHandle, PlainTextEditorProps>(
   function PlainTextEditor(
-    { queryId, value, connectionId, connectionName, onQueryResult, onQueryError, onExecutingChange, onRequestConnect },
+    { queryId, value, connectionId, connectionName, onQueryResult, onQueryError, onExecutingChange, onRequestConnect, engine },
     ref,
   ) {
     const { runSilent } = useTauriCommand();
@@ -36,8 +38,11 @@ export const PlainTextEditor = memo(forwardRef<SqlEditorHandle, PlainTextEditorP
     const containerRef = useRef<HTMLDivElement>(null);
     const rafRef = useRef(0);
 
+    const executeRef = useRef<() => void>(() => {});
+
     useImperativeHandle(ref, () => ({
       getContent: () => contentRef.current,
+      execute: () => executeRef.current(),
     }));
 
     // Compute line offsets via indexOf (native C++, fast even for 200MB)
@@ -122,6 +127,8 @@ export const PlainTextEditor = memo(forwardRef<SqlEditorHandle, PlainTextEditorP
       }
     }, [connectionId, queryId, onQueryResult, onQueryError, onExecutingChange, onRequestConnect, runSilent]);
 
+    executeRef.current = handleExecute;
+
     const handleKeyDown = useCallback(
       (e: React.KeyboardEvent) => {
         if (e.key === "F5" || (e.ctrlKey && e.key === "Enter")) {
@@ -143,21 +150,26 @@ export const PlainTextEditor = memo(forwardRef<SqlEditorHandle, PlainTextEditorP
     const sizeMB = (contentRef.current.length / (1024 * 1024)).toFixed(1);
 
     return (
-      <div className="h-full flex flex-col bg-bg-secondary" onKeyDown={handleKeyDown}>
-        <div className="h-9 flex items-center px-3 border-b border-border shrink-0 gap-2">
-          <button
-            onClick={handleExecute}
-            className="px-3 py-1 text-xs bg-success/20 text-success border border-success/30 rounded hover:bg-success/30 transition-colors cursor-pointer"
-          >
-            &#9654; Execute
-          </button>
-          <span className={connectionId ? "text-accent text-xs font-medium" : "text-warning text-xs italic"}>
+      <div className="h-full flex flex-col bg-bg-primary" onKeyDown={handleKeyDown}>
+        <div className="h-9 flex items-center px-3 border-b border-border shrink-0 gap-1.5 text-xs select-none">
+          <EngineBadge engine={engine} size={16} dimmed={!connectionId} />
+          <span className={connectionId ? "text-text-primary font-medium" : "text-text-muted"}>
             {connectionName}
-            {!connectionId && " (disconnected)"}
           </span>
-          <span className="text-text-muted text-xs ml-auto">
-            <span className="text-warning mr-2">[virtual · {sizeMB} MB · {totalLines.toLocaleString()} lines]</span>
-            Ctrl+Enter / F5 to run | Select text to run partial
+          {!connectionId && (
+            <span className="px-1.5 py-0.5 rounded bg-warning/15 text-warning text-[10px] font-medium">
+              disconnected
+            </span>
+          )}
+          <span className="ml-auto flex items-center gap-3 text-text-muted">
+            <span className="px-1.5 py-0.5 rounded bg-warning/15 text-warning text-[10px] font-medium">
+              read-only · {sizeMB} MB · {totalLines.toLocaleString()} lines
+            </span>
+            <span>
+              <kbd className="font-sans text-text-secondary">Ctrl+Enter</kbd> run
+              <span className="mx-1.5 opacity-50">·</span>
+              selection runs partially
+            </span>
           </span>
         </div>
 

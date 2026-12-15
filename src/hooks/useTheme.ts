@@ -1,10 +1,11 @@
 import { createContext, useContext, useState, useEffect, useCallback, createElement, type ReactNode } from "react";
 
-export type ThemeName = "mocha" | "latte" | "gray";
+export type ThemeName = "nova" | "mocha" | "latte" | "gray";
 
 const DEFAULT_MONACO: Record<ThemeName, string> = {
+  nova: "nova-dark",
   mocha: "vs-dark",
-  latte: "vs",
+  latte: "nova-light",
   gray: "vs-dark",
 };
 
@@ -16,9 +17,9 @@ interface ThemeContextValue {
 }
 
 const ThemeContext = createContext<ThemeContextValue>({
-  theme: "mocha",
+  theme: "nova",
   setTheme: () => {},
-  monacoTheme: "vs-dark",
+  monacoTheme: "nova-dark",
   setMonacoTheme: () => {},
 });
 
@@ -28,8 +29,8 @@ const LS_MONACO_CUSTOM = "sukul-monaco-custom"; // flag: user picked Monaco them
 
 function readTheme(): ThemeName {
   const v = localStorage.getItem(LS_THEME);
-  if (v === "mocha" || v === "latte" || v === "gray") return v;
-  return "mocha";
+  if (v === "nova" || v === "mocha" || v === "latte" || v === "gray") return v;
+  return "nova";
 }
 
 function readMonacoTheme(uiTheme: ThemeName): string {

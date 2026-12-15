@@ -256,10 +256,10 @@ fn redact_connection_string(cs: &str) -> String {
         }
         return cs.to_string();
     }
-    // ADO.NET: Server=x;Password=y;
+    // ADO.NET: Server=x;Password=y; (wartosci w '...'/"..." moga zawierac ';')
     if cs.contains(';') {
-        let parts: Vec<&str> = cs
-            .split(';')
+        let parts: Vec<&str> = split_ado_pairs(cs)
+            .into_iter()
             .filter(|part| {
                 part.split_once('=')
                     .map_or(true, |(k, _)| !is_password_key(k.trim()))
@@ -276,6 +276,73 @@ fn redact_connection_string(cs: &str) -> String {
     cs.to_string()
 }
 
+/// Dzieli ADO.NET po `;` poza cudzyslowami. Cudzyslow otwiera sie tylko na poczatku wartosci
+/// (zaraz po `=`), podwojony znak cudzyslowu w srodku to literal - jak w tiberius/ADO.NET.
+fn split_ado_pairs(cs: &str) -> Vec<&str> {
+    let bytes = cs.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<u8> = None;
+    let mut value_start = false; // ostatni nie-bialy znak to '='
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match quote {
+            Some(q) => {
+                if c == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 1; // podwojony cudzyslow = literal
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            None => match c {
+                b';' => {
+                    parts.push(&cs[start..i]);
+                    start = i + 1;
+                    value_start = false;
+                }
+                b'\'' | b'"' if value_start => {
+                    quote = Some(c);
+                    value_start = false;
+                }
+                b'=' => value_start = true,
+                b' ' | b'\t' => {}
+                _ => value_start = false,
+            },
+        }
+        i += 1;
+    }
+    parts.push(&cs[start..]);
+    parts
+}
+
 fn is_password_key(key: &str) -> bool {
     matches!(key.to_ascii_lowercase().as_str(), "password" | "pwd" | "pass")
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::redact_connection_string;
+
+    #[test]
+    fn ado_quoted_password_with_semicolon_is_fully_removed() {
+        let cs = "Server=tcp:h,1433;User Id=sa;Password='a;b''c';TrustServerCertificate=true;";
+        assert_eq!(redact_connection_string(cs), "Server=tcp:h,1433;User Id=sa;TrustServerCertificate=true;");
+        let cs = "Server=h;Pwd=\"x;y\"\"z\";Database=d";
+        assert_eq!(redact_connection_string(cs), "Server=h;Database=d");
+    }
+
+    #[test]
+    fn ado_plain_password_is_removed() {
+        let cs = "Server=h;Password=secret;Database=d;";
+        assert_eq!(redact_connection_string(cs), "Server=h;Database=d;");
+    }
+
+    #[test]
+    fn url_and_kv_passwords_are_removed() {
+        assert_eq!(redact_connection_string("mysql://u:p%3Bx@h:3306/db"), "mysql://u@h:3306/db");
+        assert_eq!(redact_connection_string("host=h user=u password='a b' dbname=d"), "host='h' user='u' dbname='d'");
+    }
 }

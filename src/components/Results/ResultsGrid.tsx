@@ -75,14 +75,14 @@ function cellText(cell: unknown): string {
 }
 
 const CELL_CLASS =
-  "px-2 py-1 border-r border-border/20 whitespace-nowrap overflow-hidden text-ellipsis text-text-primary font-mono text-xs cursor-default";
+  "px-2 py-1 border-r border-border/40 whitespace-nowrap overflow-hidden text-ellipsis text-text-primary font-mono text-xs cursor-default";
 
 /** Wiersz memo: przy scrollu montuja sie tylko nowe wiersze, reszta to cache hit (tablica wiersza ma stala tozsamosc).
  *  Zdarzenia komorek obsluguje delegacja na <tbody> (data-r / data-c) — zero closure per komorka. */
 const GridRow = memo(function GridRow({ row, rowIdx }: { row: unknown[]; rowIdx: number }) {
   return (
-    <tr data-r={rowIdx} className="hover:bg-bg-elevated/50 border-b border-border/30">
-      <td className="px-2 py-1 border-r border-border/20 text-text-muted text-xs">{rowIdx + 1}</td>
+    <tr data-r={rowIdx} className="hover:bg-accent/10 border-b border-border/40">
+      <td className="px-2 py-1 border-r border-border/40 text-text-muted text-[11px] text-right tabular-nums">{rowIdx + 1}</td>
       {row.map((cell, colIdx) => (
         <td key={colIdx} data-c={colIdx} className={CELL_CLASS}>
           {cell === null ? <span className="text-text-muted italic">NULL</span> : cellText(cell)}
@@ -362,12 +362,13 @@ export const ResultsGrid = memo(function ResultsGrid({
   if (isLoading) {
     return (
       <div className="h-full flex flex-col items-center justify-center bg-bg-tertiary gap-3">
-        <span className="text-text-muted text-sm animate-pulse">Executing query...</span>
+        <div className="w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin" />
+        <span className="text-text-secondary text-sm">Executing query…</span>
         {onCancel && (
           <button
             onClick={onCancel}
             disabled={isCancelling}
-            className="px-3 py-1 text-xs bg-error/20 text-error border border-error/30 rounded hover:bg-error/30 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+            className="px-3 py-1 text-xs bg-error/15 text-error border border-error/30 rounded-md hover:bg-error/25 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
           >
             {isCancelling ? "Cancelling..." : "Cancel"}
           </button>
@@ -378,8 +379,9 @@ export const ResultsGrid = memo(function ResultsGrid({
 
   if (!result) {
     return (
-      <div className="h-full flex items-center justify-center bg-bg-tertiary">
+      <div className="h-full flex flex-col items-center justify-center gap-2 bg-bg-tertiary select-none">
         <span className="text-text-muted text-sm">Execute a query to see results</span>
+        <span className="text-text-muted/70 text-xs">Ctrl+Enter · F5</span>
       </div>
     );
   }
@@ -416,8 +418,8 @@ export const ResultsGrid = memo(function ResultsGrid({
       )}
 
       {/* Status bar */}
-      <div className="h-7 flex items-center px-3 border-b border-border text-xs text-text-secondary shrink-0">
-        <span>{result.row_count} row{result.row_count !== 1 ? "s" : ""}</span>
+      <div className="h-7 flex items-center px-3 border-b border-border text-[11.5px] text-text-secondary bg-bg-secondary shrink-0 select-none">
+        <span className="text-text-primary font-medium">{result.row_count.toLocaleString()} row{result.row_count !== 1 ? "s" : ""}</span>
         {result.truncated && (
           <span
             className="ml-2 text-warning"
@@ -426,9 +428,9 @@ export const ResultsGrid = memo(function ResultsGrid({
             (limit reached — more rows available)
           </span>
         )}
-        <span className="mx-2 text-border">|</span>
+        <span className="mx-2 text-text-muted">·</span>
         <span>{result.execution_time_ms}ms</span>
-        <span className="mx-2 text-border">|</span>
+        <span className="mx-2 text-text-muted">·</span>
         <span>{result.columns.length} column{result.columns.length !== 1 ? "s" : ""}</span>
       </div>
 
@@ -455,13 +457,13 @@ export const ResultsGrid = memo(function ResultsGrid({
               </colgroup>
               <thead className="sticky top-0 z-10">
                 <tr>
-                  <th className="bg-bg-secondary border-b border-r border-border px-2 py-1 text-left text-text-secondary font-medium text-xs whitespace-nowrap">
+                  <th className="bg-bg-secondary border-b border-r border-border px-2 py-1 text-right text-text-muted font-medium text-[11px] whitespace-nowrap">
                     #
                   </th>
                   {result.columns.map((col, colIdx) => (
                     <th
                       key={colIdx}
-                      className="bg-bg-secondary border-b border-r border-border px-2 py-1 text-left text-text-secondary font-medium text-xs whitespace-nowrap relative group"
+                      className="bg-bg-secondary border-b border-r border-border px-2 py-1 text-left text-text-primary font-semibold text-xs whitespace-nowrap relative group"
                     >
                       <div className="flex flex-col overflow-hidden text-ellipsis">
                         <span>{col.name}</span>
@@ -498,7 +500,7 @@ export const ResultsGrid = memo(function ResultsGrid({
       {cellPeek && (
         <div
           id="cell-peek-popup"
-          className="fixed z-50 bg-bg-elevated border border-border rounded shadow-lg flex flex-col"
+          className="popover fixed z-50 flex flex-col p-0!"
           style={{
             left: Math.min(cellPeek.x, window.innerWidth - 420),
             top: Math.min(cellPeek.y, window.innerHeight - 340),
@@ -527,10 +529,10 @@ export const ResultsGrid = memo(function ResultsGrid({
       {/* JSON/XML Content Viewer */}
       {contentViewer && (
         <div
-          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center"
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center"
           onClick={(e) => { if (e.target === e.currentTarget) setContentViewer(null); }}
         >
-          <div className="bg-bg-secondary border border-border rounded-lg shadow-xl flex flex-col" style={{ width: 700, height: 500 }}>
+          <div className="bg-bg-secondary border border-border rounded-xl shadow-2xl flex flex-col overflow-hidden" style={{ width: 700, height: 500 }}>
             <div className="flex items-center justify-between px-4 py-2 border-b border-border shrink-0">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-text-primary">{contentViewer.language.toUpperCase()}</span>
@@ -579,7 +581,7 @@ export const ResultsGrid = memo(function ResultsGrid({
       {/* Context menu */}
       {contextMenu && (
         <div
-          className="fixed z-50 bg-bg-elevated border border-border rounded shadow-lg py-1 min-w-[200px]"
+          className="popover fixed z-50 min-w-[210px]"
           style={{ left: contextMenu.x, top: contextMenu.y }}
         >
           {contextMenu.cellValue !== undefined && (
@@ -589,7 +591,7 @@ export const ResultsGrid = memo(function ResultsGrid({
                 setContextMenu(null);
                 navigator.clipboard.writeText(cellText(contextMenu.cellValue));
               }}
-              className="w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-accent/20 cursor-pointer"
+              className="menu-item"
             >
               Copy cell
             </button>
@@ -605,13 +607,13 @@ export const ResultsGrid = memo(function ResultsGrid({
               ).join("\n");
               navigator.clipboard.writeText(header + "\n" + rows);
             }}
-            className="w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-accent/20 cursor-pointer"
+            className="menu-item"
           >
             Copy with Headers
           </button>
           <button
             onClick={exportToCsv}
-            className="w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-accent/20 cursor-pointer"
+            className="menu-item"
           >
             Export to CSV
           </button>

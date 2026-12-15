@@ -1,58 +1,91 @@
 @import "tailwindcss";
 
 @theme {
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, "DejaVu Sans Mono", monospace;
+
+  /* Nova (default) — ciemny, chlodny, w duchu "nowych" IDE */
+  --color-bg-app: #141517;
+  --color-bg-header: #1d2639;
+  --color-bg-primary: #1e1f22;
+  --color-bg-secondary: #26282c;
+  --color-bg-tertiary: #1e1f22;
+  --color-bg-elevated: #33363b;
+  --color-border: #393b40;
+  --color-text-primary: #dfe1e5;
+  --color-text-secondary: #b4b8bf;
+  --color-text-muted: #6f737a;
+  --color-accent: #3d7cf5;
+  --color-accent-hover: #5a90f7;
+  --color-on-accent: #ffffff;
+  --color-success: #5fb865;
+  --color-error: #f75464;
+  --color-warning: #e9b65a;
+}
+
+:root,
+[data-theme="nova"] {
+  color-scheme: dark;
+}
+
+/* Mocha */
+[data-theme="mocha"] {
+  color-scheme: dark;
+  --color-bg-app: #11111b;
+  --color-bg-header: #232740;
   --color-bg-primary: #1e1e2e;
   --color-bg-secondary: #181825;
-  --color-bg-tertiary: #11111b;
+  --color-bg-tertiary: #1e1e2e;
   --color-bg-elevated: #313244;
-  --color-border: #45475a;
+  --color-border: #313244;
   --color-text-primary: #cdd6f4;
   --color-text-secondary: #a6adc8;
   --color-text-muted: #6c7086;
   --color-accent: #89b4fa;
   --color-accent-hover: #74c7ec;
+  --color-on-accent: #11111b;
   --color-success: #a6e3a1;
   --color-error: #f38ba8;
   --color-warning: #fab387;
 }
 
-/* Mocha (default) — values match @theme above */
-:root,
-[data-theme="mocha"] {
-  color-scheme: dark;
-}
-
 /* Latte (light) */
 [data-theme="latte"] {
   color-scheme: light;
-  --color-bg-primary: #eff1f5;
-  --color-bg-secondary: #e6e9ef;
-  --color-bg-tertiary: #dce0e8;
-  --color-bg-elevated: #ccd0da;
-  --color-border: #bcc0cc;
-  --color-text-primary: #4c4f69;
+  --color-bg-app: #dce0e8;
+  --color-bg-header: #d3dcf2;
+  --color-bg-primary: #ffffff;
+  --color-bg-secondary: #f3f4f8;
+  --color-bg-tertiary: #ffffff;
+  --color-bg-elevated: #e4e7ee;
+  --color-border: #d5d9e2;
+  --color-text-primary: #3b3f55;
   --color-text-secondary: #5c5f77;
-  --color-text-muted: #9ca0b0;
+  --color-text-muted: #8c8fa1;
   --color-accent: #1e66f5;
-  --color-accent-hover: #209fb5;
+  --color-accent-hover: #3a7af7;
+  --color-on-accent: #ffffff;
   --color-success: #40a02b;
   --color-error: #d20f39;
-  --color-warning: #fe640b;
+  --color-warning: #df8e1d;
 }
 
 /* Gray (neutral dark) */
 [data-theme="gray"] {
   color-scheme: dark;
+  --color-bg-app: #121212;
+  --color-bg-header: #22272f;
   --color-bg-primary: #1e1e1e;
-  --color-bg-secondary: #181818;
-  --color-bg-tertiary: #121212;
-  --color-bg-elevated: #2d2d2d;
-  --color-border: #3a3a3a;
+  --color-bg-secondary: #232323;
+  --color-bg-tertiary: #1e1e1e;
+  --color-bg-elevated: #2f2f2f;
+  --color-border: #353535;
   --color-text-primary: #d4d4d4;
   --color-text-secondary: #a0a0a0;
-  --color-text-muted: #666666;
+  --color-text-muted: #6a6a6a;
   --color-accent: #569cd6;
   --color-accent-hover: #4fc1ff;
+  --color-on-accent: #ffffff;
   --color-success: #6a9955;
   --color-error: #f44747;
   --color-warning: #ce9178;
@@ -61,9 +94,11 @@
 body {
   margin: 0;
   padding: 0;
-  background-color: var(--color-bg-primary);
+  background-color: var(--color-bg-app);
   color: var(--color-text-primary);
-  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
   overflow: hidden;
   height: 100vh;
   width: 100vw;
@@ -75,21 +110,151 @@ body {
 }
 
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 10px;
+  height: 10px;
 }
 
-::-webkit-scrollbar-track {
-  background: var(--color-bg-secondary);
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--color-border);
-  border-radius: 4px;
+  background: color-mix(in srgb, var(--color-text-muted) 35%, transparent);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--color-text-muted);
+  background: color-mix(in srgb, var(--color-text-muted) 60%, transparent);
+  background-clip: padding-box;
+}
+
+/* Wyspy: panele zaokraglone na ciemniejszym tle aplikacji */
+.island {
+  background: var(--color-bg-secondary);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.popover {
+  background: var(--color-bg-secondary);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.35), 0 2px 6px rgb(0 0 0 / 0.2);
+  padding: 4px;
+}
+
+.menu-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 5px 10px;
+  border-radius: 5px;
+  font-size: 12px;
+  text-align: left;
+  color: var(--color-text-primary);
+  cursor: pointer;
+}
+
+.menu-item:hover {
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.menu-item:hover .menu-shortcut {
+  color: inherit;
+  opacity: 0.8;
+}
+
+.menu-shortcut {
+  color: var(--color-text-muted);
+  font-size: 11px;
+}
+
+.menu-separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--color-border);
+}
+
+/* Przyciski-ikony w paskach narzedzi */
+.tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 6px;
+  border-radius: 6px;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: background-color 120ms, color 120ms;
+}
+
+.tool-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-text-primary) 9%, transparent);
+  color: var(--color-text-primary);
+}
+
+.tool-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.tool-btn[data-active="true"] {
+  background: color-mix(in srgb, var(--color-accent) 22%, transparent);
+  color: var(--color-accent);
+}
+
+/* Uchwyty resize: niewidoczne, podswietlenie przy hover */
+.resize-h,
+.resize-v {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.resize-h {
+  width: 6px;
+  cursor: col-resize;
+}
+
+.resize-v {
+  height: 6px;
+  cursor: row-resize;
+}
+
+.resize-h::after,
+.resize-v::after {
+  content: "";
+  position: absolute;
+  border-radius: 2px;
+  background: var(--color-accent);
+  opacity: 0;
+  transition: opacity 120ms;
+}
+
+.resize-h::after {
+  top: 8px;
+  bottom: 8px;
+  left: 2px;
+  width: 2px;
+}
+
+.resize-v::after {
+  left: 8px;
+  right: 8px;
+  top: 2px;
+  height: 2px;
+}
+
+.resize-h:hover::after,
+.resize-v:hover::after {
+  opacity: 0.8;
 }
 
 @keyframes toastIn {

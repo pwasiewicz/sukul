@@ -1,4 +1,19 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { EngineBadge } from "../ui/EngineBadge";
+import {
+  ChevronRightIcon,
+  ColumnIcon,
+  DatabaseIcon,
+  FolderIcon,
+  FunctionIcon,
+  KeyIcon,
+  PlusIcon,
+  ProcedureIcon,
+  SchemaIcon,
+  ServerIcon,
+  TableIcon,
+  ViewIcon,
+} from "../ui/Icons";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import type {
   Workspace,
@@ -41,7 +56,6 @@ interface DatabaseTreeProps {
   onExecuteQuery: (sql: string, connectionId: string, database?: string) => void;
   onSaveConnection: (config: SavedConnectionConfig, targetFolderId: string | null) => string;
   onEditConnection: (workspaceId: string) => void;
-  onOpenSettings: () => void;
   lastConnectedId: string | null;
   onLastConnectedHandled: () => void;
 }
@@ -78,7 +92,6 @@ export const DatabaseTree = memo(function DatabaseTree({
   onExecuteQuery,
   onSaveConnection,
   onEditConnection,
-  onOpenSettings,
   lastConnectedId,
   onLastConnectedHandled,
 }: DatabaseTreeProps) {
@@ -682,15 +695,15 @@ export const DatabaseTree = memo(function DatabaseTree({
 
     return (
       <div
-        className="fixed z-50 bg-bg-elevated border border-border rounded shadow-lg py-1 min-w-[200px]"
+        className="popover fixed z-50 min-w-[210px]"
         style={{ left: contextMenu.x, top: contextMenu.y }}
       >
         {items.map((item) => (
           <div key={item.action}>
-            {item.separator && <div className="border-t border-border my-1" />}
+            {item.separator && <div className="menu-separator" />}
             <button
               onClick={menuAction(item.action)}
-              className="w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-accent/20 cursor-pointer"
+              className="menu-item"
             >
               {item.label}
             </button>
@@ -702,24 +715,37 @@ export const DatabaseTree = memo(function DatabaseTree({
 
   return (
     <div className="h-full bg-bg-secondary flex flex-col">
-      <div className="h-9 flex items-center px-3 border-b border-border shrink-0">
-        <span className="text-text-secondary text-xs font-medium uppercase tracking-wider">
-          Explorer
-        </span>
+      <div className="h-10 flex items-center pl-3.5 pr-1.5 shrink-0 select-none">
+        <span className="text-text-primary text-[13px] font-semibold">Explorer</span>
+        <button
+          onClick={() => onNewConnection(null)}
+          className="tool-btn ml-auto"
+          title="New connection"
+        >
+          <PlusIcon size={15} />
+        </button>
       </div>
       <div
         ref={treeContainerRef}
-        className={`flex-1 overflow-auto p-1 ${dropTargetId === "__root__" ? "bg-accent/10" : ""}`}
+        className={`flex-1 overflow-auto px-1.5 pb-2 ${dropTargetId === "__root__" ? "bg-accent/10" : ""}`}
         onContextMenu={(e) => {
           if (e.target === e.currentTarget) handleContextMenu(null, e);
         }}
       >
         {treeData.length === 0 ? (
           <div
-            className="flex items-center justify-center h-full text-text-muted text-xs"
+            className="flex flex-col items-center justify-center gap-3 h-full text-text-muted text-xs text-center px-6"
             onContextMenu={(e) => handleContextMenu(null, e)}
           >
-            Right-click to add a folder or connection
+            <ServerIcon size={28} className="opacity-50" />
+            <span>No connections yet.</span>
+            <button
+              onClick={() => onNewConnection(null)}
+              className="px-3 py-1.5 rounded-md bg-accent text-on-accent hover:bg-accent-hover cursor-pointer font-medium"
+            >
+              Add connection
+            </button>
+            <span className="opacity-70">or right-click to add a folder</span>
           </div>
         ) : (
           treeData.map((node) => (
@@ -742,36 +768,57 @@ export const DatabaseTree = memo(function DatabaseTree({
         )}
       </div>
 
-      {/* Settings cog */}
-      <div className="h-9 flex items-center px-3 border-t border-border shrink-0">
-        <button
-          onClick={onOpenSettings}
-          className="text-text-muted hover:text-text-primary transition-colors cursor-pointer"
-          title="Settings"
-        >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
-            <circle cx="12" cy="12" r="3"/>
-          </svg>
-        </button>
-      </div>
-
       {renderContextMenu()}
     </div>
   );
 });
 
-const NODE_ICONS: Record<string, string> = {
-  folder: "\u{1F4C2}",
-  server: "\u{1F5A5}\uFE0F",
-  database: "\u{1F4BE}",
-  schema: "\u{1F4C1}",
-  category: "\u{1F4C1}",
-  table: "\u{1F4C4}",
-  view: "\u{1F441}\uFE0F",
-  routine: "\u{2699}\uFE0F",
-  column: "\u2022",
-};
+const ROUTINE_COLOR = "text-[#b480e0]";
+
+function NodeIcon({ node }: { node: DbTreeNode }) {
+  switch (node.type) {
+    case "folder":
+      return <FolderIcon size={15} className="text-warning shrink-0" />;
+    case "server":
+      return <EngineBadge engine={node.meta?.engine} size={15} dimmed={!node.meta?.isConnected} />;
+    case "database":
+      return <DatabaseIcon size={14} className="text-accent shrink-0" />;
+    case "schema":
+      return <SchemaIcon size={14} className="text-text-secondary shrink-0" />;
+    case "category":
+      return <FolderIcon size={14} className="text-text-muted shrink-0" />;
+    case "table":
+      return <TableIcon size={14} className="text-accent shrink-0" />;
+    case "view":
+      return <ViewIcon size={14} className="text-success shrink-0" />;
+    case "routine":
+      return node.meta?.routineType === "PROCEDURE"
+        ? <ProcedureIcon size={14} className={`${ROUTINE_COLOR} shrink-0`} />
+        : <FunctionIcon size={14} className={`${ROUTINE_COLOR} shrink-0`} />;
+    case "column":
+      return node.meta?.isPrimaryKey
+        ? <KeyIcon size={13} className="text-warning shrink-0" />
+        : <ColumnIcon size={13} className="text-text-muted shrink-0" />;
+    default:
+      return null;
+  }
+}
+
+/** Kolumny maja nazwe "col (type) PK NOT NULL" — typ i flagi wyszarzone. */
+function NodeLabel({ node }: { node: DbTreeNode }) {
+  if (node.type === "column") {
+    const idx = node.name.indexOf(" (");
+    if (idx > 0) {
+      return (
+        <span className="truncate">
+          {node.name.slice(0, idx)}
+          <span className="text-text-muted">{node.name.slice(idx)}</span>
+        </span>
+      );
+    }
+  }
+  return <span className="truncate">{node.name}</span>;
+}
 
 interface TreeNodeProps {
   node: DbTreeNode;
@@ -869,11 +916,10 @@ function TreeNode({
   return (
     <div>
       <div
-        className={`flex items-center gap-1 py-0.5 px-1 cursor-pointer text-xs select-none rounded
-          ${isDisconnectedServer ? "opacity-50" : ""}
-          ${isSelected ? "bg-accent/10 hover:bg-accent/20" : "hover:bg-bg-elevated/50"}
-          ${isDragTarget ? "bg-accent/20 outline outline-1 outline-accent" : ""}
-          text-text-primary`}
+        className={`flex items-center gap-1.5 h-[26px] pr-2 cursor-pointer text-[12.5px] select-none rounded-md
+          ${isDisconnectedServer ? "text-text-muted" : "text-text-primary"}
+          ${isSelected ? "bg-accent/20" : "hover:bg-text-primary/5"}
+          ${isDragTarget ? "bg-accent/20 outline outline-1 outline-accent" : ""}`}
         style={{ paddingLeft: `${depth * 16 + 4}px` }}
         data-ws-id={node.meta?.workspaceId}
         data-node-type={node.type}
@@ -883,18 +929,22 @@ function TreeNode({
         onMouseDown={(e) => onMouseDown(e, node)}
       >
         {isLeaf ? (
-          <span className="w-3" />
+          <span className="w-3.5 shrink-0" />
         ) : loadingNodes.has(node.id) ? (
-          <span className="w-3 h-3 flex items-center justify-center">
-            <span className="w-2.5 h-2.5 border border-accent border-t-transparent rounded-full animate-spin" />
+          <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
+            <span className="w-2.5 h-2.5 border-[1.5px] border-accent border-t-transparent rounded-full animate-spin" />
           </span>
         ) : (
-          <span className="w-3 text-text-muted text-[10px]">
-            {isOpen ? "\u25BC" : "\u25B6"}
-          </span>
+          <ChevronRightIcon
+            size={14}
+            className={`shrink-0 text-text-muted transition-transform duration-100 ${isOpen ? "rotate-90" : ""}`}
+          />
         )}
-        <span>{NODE_ICONS[node.type] ?? ""}</span>
-        <span className="truncate">{node.name}</span>
+        <NodeIcon node={node} />
+        <NodeLabel node={node} />
+        {isCategory && node.children && node.children.length > 0 && (
+          <span className="ml-auto pl-2 text-[11px] text-text-muted">{node.children.length}</span>
+        )}
       </div>
       {isOpen && node.children && node.children.map((child) => (
         <TreeNode

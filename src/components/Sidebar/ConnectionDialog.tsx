@@ -6,6 +6,20 @@ import { useToast } from "../ToastHost";
 import { testConnection } from "../../api/tauri";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
 import { formatError, normalizeError } from "../../utils/errors";
+import {
+  DEFAULT_PARAMS,
+  SSL_LABEL,
+  SSL_OPTIONS,
+  buildConnectionString,
+  parseConnectionString,
+  type ConnParams,
+} from "../../utils/connectionParams";
+import { ViewIcon } from "../ui/Icons";
+
+type InputMode = "params" | "string";
+
+const INPUT_CLASS =
+  "w-full px-3 py-1.5 bg-bg-primary border border-border rounded-md text-text-primary text-sm focus:border-accent focus:ring-2 focus:ring-accent/25 focus:outline-none";
 
 interface ConnectionDialogProps {
   onSave: (config: SavedConnectionConfig) => void;
@@ -44,9 +58,43 @@ export function ConnectionDialog({
     editingConnection?.engine ?? "postgres"
   );
   const defaultEngine = editingConnection?.engine ?? "postgres";
-  const [connectionString, setConnectionString] = useState(
+  const [rawString, setRawString] = useState(
     editingConnection?.connection_string ?? DEFAULT_CONN_STRINGS[defaultEngine]
   );
+  // Edycja: pola, jesli string da sie rozebrac bez strat; inaczej zostaje tryb connection string
+  const [initialParsed] = useState(() =>
+    editingConnection
+      ? parseConnectionString(editingConnection.engine, editingConnection.connection_string)
+      : { ...DEFAULT_PARAMS[defaultEngine], extra: [] }
+  );
+  const [mode, setMode] = useState<InputMode>(initialParsed ? "params" : "string");
+  const [params, setParams] = useState<ConnParams>(
+    initialParsed ?? { ...DEFAULT_PARAMS[defaultEngine], extra: [] }
+  );
+  const [parseError, setParseError] = useState<string | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
+
+  const connectionString = mode === "params" ? buildConnectionString(engine, params) : rawString;
+
+  const setParam = <K extends keyof ConnParams>(key: K, value: ConnParams[K]) =>
+    setParams((prev) => ({ ...prev, [key]: value }));
+
+  const switchMode = (next: InputMode) => {
+    if (next === mode) return;
+    setParseError(null);
+    if (next === "string") {
+      setRawString(buildConnectionString(engine, params));
+      setMode("string");
+      return;
+    }
+    const parsed = parseConnectionString(engine, rawString);
+    if (!parsed) {
+      setParseError("This connection string can't be split into fields without losing options. Edit it as text.");
+      return;
+    }
+    setParams(parsed);
+    setMode("params");
+  };
   const [displayName, setDisplayName] = useState(
     editingConnection?.display_name ?? ""
   );
@@ -140,8 +188,8 @@ export function ConnectionDialog({
   };
 
   return (
-    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50">
-      <div className="bg-bg-secondary border border-border rounded-lg w-[500px] p-6 shadow-2xl">
+    <div className="fixed inset-0 bg-black/50 backdrop-blur-[2px] flex items-center justify-center z-50">
+      <div className="bg-bg-secondary border border-border rounded-xl w-[520px] p-6 shadow-2xl">
         <h2 className="text-text-primary text-lg font-semibold mb-4">
           {editingConnection ? "Edit Connection" : "New Connection"}
         </h2>
@@ -156,10 +204,29 @@ export function ConnectionDialog({
                 onClick={() => {
                   if (!e.enabled) return;
                   const oldDefault = DEFAULT_CONN_STRINGS[engine];
+                  const oldParams = DEFAULT_PARAMS[engine];
+                  const newParams = DEFAULT_PARAMS[e.value];
                   setEngine(e.value);
-                  if (!editingConnection && (connectionString === oldDefault || connectionString === "")) {
-                    setConnectionString(DEFAULT_CONN_STRINGS[e.value]);
+                  setParseError(null);
+                  if (!editingConnection && (rawString === oldDefault || rawString === "")) {
+                    setRawString(DEFAULT_CONN_STRINGS[e.value]);
                   }
+                  setParams((prev) => {
+                    const untouched =
+                      prev.host === oldParams.host &&
+                      prev.port === oldParams.port &&
+                      prev.database === oldParams.database &&
+                      prev.user === oldParams.user &&
+                      !prev.password;
+                    if (untouched) return { ...newParams, extra: [] };
+                    return {
+                      ...prev,
+                      port: prev.port === oldParams.port ? newParams.port : prev.port,
+                      ssl: "",
+                      trustCert: newParams.trustCert,
+                      extra: [],
+                    };
+                  });
                 }}
                 disabled={!e.enabled}
                 className={`px-4 py-2 rounded text-sm border transition-colors cursor-pointer ${
@@ -184,23 +251,161 @@ export function ConnectionDialog({
             value={displayName}
             onChange={(e) => setDisplayName(e.target.value)}
             placeholder="My Database"
-            className="w-full px-3 py-2 bg-bg-primary border border-border rounded text-text-primary text-sm focus:border-accent focus:outline-none"
+            className="w-full px-3 py-2 bg-bg-primary border border-border rounded-md text-text-primary text-sm focus:border-accent focus:ring-2 focus:ring-accent/25 focus:outline-none"
           />
         </div>
 
-        {/* Connection string */}
+        {/* Connection: fields or raw string */}
         <div className="mb-4">
-          <label className="block text-text-secondary text-sm mb-1">Connection String</label>
-          <textarea
-            value={connectionString}
-            onChange={(e) => setConnectionString(e.target.value)}
-            rows={3}
-            className="w-full px-3 py-2 bg-bg-primary border border-border rounded text-text-primary text-sm font-mono focus:border-accent focus:outline-none resize-none"
-            placeholder={DEFAULT_CONN_STRINGS[engine]}
-          />
-          <p className="text-text-muted text-xs mt-1">
-            {CONNECTION_HINTS[engine]}
-          </p>
+          <div className="flex items-center justify-between mb-2">
+            <label className="text-text-secondary text-sm">Connection</label>
+            <div className="flex p-0.5 rounded-md bg-bg-primary border border-border text-xs">
+              {(["params", "string"] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => switchMode(m)}
+                  className={`px-2.5 py-1 rounded cursor-pointer transition-colors ${
+                    mode === m
+                      ? "bg-bg-elevated text-text-primary font-medium"
+                      : "text-text-muted hover:text-text-primary"
+                  }`}
+                >
+                  {m === "params" ? "Parameters" : "Connection string"}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {mode === "params" ? (
+            <div className="space-y-3">
+              <div className="flex gap-3">
+                <div className="flex-1">
+                  <label className="block text-text-secondary text-xs mb-1">
+                    {engine === "mssql" ? "Server" : "Host"}
+                  </label>
+                  <input
+                    type="text"
+                    value={params.host}
+                    onChange={(e) => setParam("host", e.target.value)}
+                    placeholder="localhost"
+                    className={INPUT_CLASS}
+                  />
+                </div>
+                <div className="w-24">
+                  <label className="block text-text-secondary text-xs mb-1">Port</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={params.port}
+                    onChange={(e) => setParam("port", e.target.value.replace(/[^0-9]/g, ""))}
+                    placeholder={DEFAULT_PARAMS[engine].port}
+                    className={INPUT_CLASS}
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-text-secondary text-xs mb-1">Database</label>
+                <input
+                  type="text"
+                  value={params.database}
+                  onChange={(e) => setParam("database", e.target.value)}
+                  placeholder={DEFAULT_PARAMS[engine].database}
+                  className={INPUT_CLASS}
+                />
+              </div>
+              <div className="flex gap-3">
+                <div className="flex-1">
+                  <label className="block text-text-secondary text-xs mb-1">User</label>
+                  <input
+                    type="text"
+                    value={params.user}
+                    onChange={(e) => setParam("user", e.target.value)}
+                    placeholder={DEFAULT_PARAMS[engine].user}
+                    autoComplete="off"
+                    className={INPUT_CLASS}
+                  />
+                </div>
+                <div className="flex-1">
+                  <label className="block text-text-secondary text-xs mb-1">Password</label>
+                  <div className="relative">
+                    <input
+                      type={showPassword ? "text" : "password"}
+                      value={params.password}
+                      onChange={(e) => setParam("password", e.target.value)}
+                      autoComplete="off"
+                      className={`${INPUT_CLASS} pr-9`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      className={`absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded cursor-pointer ${
+                        showPassword ? "text-accent" : "text-text-muted hover:text-text-primary"
+                      }`}
+                      title={showPassword ? "Hide password" : "Show password"}
+                    >
+                      <ViewIcon size={15} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div className="flex gap-3 items-end">
+                <div className="flex-1">
+                  <label className="block text-text-secondary text-xs mb-1">{SSL_LABEL[engine]}</label>
+                  <select
+                    value={params.ssl}
+                    onChange={(e) => setParam("ssl", e.target.value)}
+                    className={`${INPUT_CLASS} cursor-pointer`}
+                  >
+                    {SSL_OPTIONS[engine].map((o) => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                    {!SSL_OPTIONS[engine].some((o) => o.value === params.ssl) && (
+                      <option value={params.ssl}>{params.ssl}</option>
+                    )}
+                  </select>
+                </div>
+                {engine === "mssql" && (
+                  <label className="flex-1 flex items-center gap-2 h-[34px] text-sm text-text-secondary cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={params.trustCert}
+                      onChange={(e) => setParam("trustCert", e.target.checked)}
+                      className="accent-[var(--color-accent)] w-3.5 h-3.5 cursor-pointer"
+                    />
+                    Trust server certificate
+                  </label>
+                )}
+              </div>
+              {params.extra.length > 0 && (
+                <p className="text-text-muted text-xs">
+                  Other options kept:{" "}
+                  <span className="font-mono">{params.extra.map(([k, v]) => `${k}=${v}`).join(", ")}</span>
+                  {" "}(edit them as connection string)
+                </p>
+              )}
+              <p className="text-text-muted text-[11px] font-mono truncate" title="Generated connection string">
+                {buildConnectionString(engine, { ...params, password: params.password ? "••••" : "" })}
+              </p>
+            </div>
+          ) : (
+            <>
+              <textarea
+                value={rawString}
+                onChange={(e) => {
+                  setRawString(e.target.value);
+                  setParseError(null);
+                }}
+                rows={3}
+                className="w-full px-3 py-2 bg-bg-primary border border-border rounded-md text-text-primary text-sm font-mono focus:border-accent focus:ring-2 focus:ring-accent/25 focus:outline-none resize-none"
+                placeholder={DEFAULT_CONN_STRINGS[engine]}
+              />
+              <p className="text-text-muted text-xs mt-1">
+                {CONNECTION_HINTS[engine]}
+              </p>
+            </>
+          )}
+          {parseError && <p className="text-warning text-xs mt-1">{parseError}</p>}
         </div>
 
         {/* SSH Tunnel */}
@@ -224,7 +429,7 @@ export function ConnectionDialog({
                     value={sshHost}
                     onChange={(e) => setSshHost(e.target.value)}
                     placeholder="ssh.example.com"
-                    className="w-full px-3 py-1.5 bg-bg-primary border border-border rounded text-text-primary text-sm focus:border-accent focus:outline-none"
+                    className="w-full px-3 py-1.5 bg-bg-primary border border-border rounded-md text-text-primary text-sm focus:border-accent focus:ring-2 focus:ring-accent/25 focus:outline-none"
                   />
                 </div>
                 <div className="w-24">
@@ -233,7 +438,7 @@ export function ConnectionDialog({
                     type="number"
                     value={sshPort}
                     onChange={(e) => setSshPort(Number(e.target.value) || 22)}
-                    className="w-full px-3 py-1.5 bg-bg-primary border border-border rounded text-text-primary text-sm focus:border-accent focus:outline-none"
+                    className="w-full px-3 py-1.5 bg-bg-primary border border-border rounded-md text-text-primary text-sm focus:border-accent focus:ring-2 focus:ring-accent/25 focus:outline-none"
                   />
                 </div>
               </div>
@@ -245,7 +450,7 @@ export function ConnectionDialog({
                   value={sshUsername}
                   onChange={(e) => setSshUsername(e.target.value)}
                   placeholder="root"
-                  className="w-full px-3 py-1.5 bg-bg-primary border border-border rounded text-text-primary text-sm focus:border-accent focus:outline-none"
+                  className="w-full px-3 py-1.5 bg-bg-primary border border-border rounded-md text-text-primary text-sm focus:border-accent focus:ring-2 focus:ring-accent/25 focus:outline-none"
                 />
               </div>
 
@@ -282,7 +487,7 @@ export function ConnectionDialog({
                     value={sshPassword}
                     onChange={(e) => setSshPassword(e.target.value)}
                     placeholder="SSH password"
-                    className="w-full px-3 py-1.5 bg-bg-primary border border-border rounded text-text-primary text-sm focus:border-accent focus:outline-none"
+                    className="w-full px-3 py-1.5 bg-bg-primary border border-border rounded-md text-text-primary text-sm focus:border-accent focus:ring-2 focus:ring-accent/25 focus:outline-none"
                   />
                 ) : (
                   <div className="space-y-2">
@@ -292,7 +497,7 @@ export function ConnectionDialog({
                         value={sshKeyPath}
                         onChange={(e) => setSshKeyPath(e.target.value)}
                         placeholder="Path to private key (e.g. ~/.ssh/id_ed25519)"
-                        className="flex-1 px-3 py-1.5 bg-bg-primary border border-border rounded text-text-primary text-sm font-mono focus:border-accent focus:outline-none"
+                        className="flex-1 px-3 py-1.5 bg-bg-primary border border-border rounded-md text-text-primary text-sm font-mono focus:border-accent focus:ring-2 focus:ring-accent/25 focus:outline-none"
                       />
                       <button
                         type="button"
@@ -312,7 +517,7 @@ export function ConnectionDialog({
                       value={sshPassphrase}
                       onChange={(e) => setSshPassphrase(e.target.value)}
                       placeholder="Key passphrase (optional)"
-                      className="w-full px-3 py-1.5 bg-bg-primary border border-border rounded text-text-primary text-sm focus:border-accent focus:outline-none"
+                      className="w-full px-3 py-1.5 bg-bg-primary border border-border rounded-md text-text-primary text-sm focus:border-accent focus:ring-2 focus:ring-accent/25 focus:outline-none"
                     />
                   </div>
                 )}
@@ -366,7 +571,7 @@ export function ConnectionDialog({
           <button
             onClick={handleSaveAndConnect}
             disabled={connecting || !connectionString}
-            className="px-4 py-2 text-sm bg-accent text-bg-primary rounded hover:bg-accent-hover disabled:opacity-50 transition-colors cursor-pointer"
+            className="px-4 py-2 text-sm bg-accent text-on-accent font-medium rounded-md hover:bg-accent-hover disabled:opacity-50 transition-colors cursor-pointer"
           >
             {connecting ? "Connecting..." : "Save & Connect"}
           </button>
