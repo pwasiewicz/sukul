@@ -64,9 +64,33 @@ function formatContent(cell: unknown, lang: "json" | "xml"): string {
 
 const ROW_HEIGHT = 25;
 const OVERSCAN = 20;
+/** startIndex zmienia sie skokowo co SCROLL_STEP wierszy — re-render co ~10 wierszy scrolla, nie co piksel */
+const SCROLL_STEP = 10;
 const DEFAULT_COL_WIDTH = 150;
 const ROW_NUM_WIDTH = 60;
 const MIN_COL_WIDTH = 40;
+
+function cellText(cell: unknown): string {
+  return cell === null ? "NULL" : typeof cell === "object" ? JSON.stringify(cell) : String(cell);
+}
+
+const CELL_CLASS =
+  "px-2 py-1 border-r border-border/20 whitespace-nowrap overflow-hidden text-ellipsis text-text-primary font-mono text-xs cursor-default";
+
+/** Wiersz memo: przy scrollu montuja sie tylko nowe wiersze, reszta to cache hit (tablica wiersza ma stala tozsamosc).
+ *  Zdarzenia komorek obsluguje delegacja na <tbody> (data-r / data-c) — zero closure per komorka. */
+const GridRow = memo(function GridRow({ row, rowIdx }: { row: unknown[]; rowIdx: number }) {
+  return (
+    <tr data-r={rowIdx} className="hover:bg-bg-elevated/50 border-b border-border/30">
+      <td className="px-2 py-1 border-r border-border/20 text-text-muted text-xs">{rowIdx + 1}</td>
+      {row.map((cell, colIdx) => (
+        <td key={colIdx} data-c={colIdx} className={CELL_CLASS}>
+          {cell === null ? <span className="text-text-muted italic">NULL</span> : cellText(cell)}
+        </td>
+      ))}
+    </tr>
+  );
+});
 
 export const ResultsGrid = memo(function ResultsGrid({
   result,
@@ -121,7 +145,7 @@ export const ResultsGrid = memo(function ResultsGrid({
     [columnWidths]
   );
 
-  const handleCellClick = useCallback((e: React.MouseEvent<HTMLTableCellElement>, cell: unknown, colName: string) => {
+  const handleCellClick = useCallback((td: HTMLTableCellElement, cell: unknown, colName: string) => {
     if (clickTimerRef.current) {
       clearTimeout(clickTimerRef.current);
       clickTimerRef.current = null;
@@ -137,7 +161,6 @@ export const ResultsGrid = memo(function ResultsGrid({
       return;
     }
 
-    const td = e.currentTarget;
     if (td.scrollWidth <= td.clientWidth) {
       setCellPeek(null);
       return;
@@ -158,8 +181,7 @@ export const ResultsGrid = memo(function ResultsGrid({
     }
     setCellPeek(null);
     setContentViewer(null);
-    const text = cell === null ? "NULL" : typeof cell === "object" ? JSON.stringify(cell) : String(cell);
-    navigator.clipboard.writeText(text);
+    navigator.clipboard.writeText(cellText(cell));
   }, []);
 
   const handleColumnResizeStart = useCallback((e: React.MouseEvent, colIndex: number) => {
@@ -211,7 +233,8 @@ export const ResultsGrid = memo(function ResultsGrid({
       rafRef.current = null;
       const container = containerRef.current;
       if (!container) return;
-      const newStart = Math.max(0, Math.floor(container.scrollTop / ROW_HEIGHT) - OVERSCAN);
+      const raw = Math.max(0, Math.floor(container.scrollTop / ROW_HEIGHT) - OVERSCAN);
+      const newStart = raw - (raw % SCROLL_STEP);
       setStartIndex((prev) => (prev !== newStart ? newStart : prev));
     });
   }, []);
@@ -237,6 +260,30 @@ export const ResultsGrid = memo(function ResultsGrid({
       window.removeEventListener("mousedown", onClick);
     };
   }, [cellPeek]);
+
+  const cellFromEvent = (e: React.MouseEvent): { td: HTMLTableCellElement; cell: unknown; colIdx: number } | null => {
+    if (!result) return null;
+    const td = (e.target as HTMLElement).closest<HTMLTableCellElement>("td[data-c]");
+    const tr = td?.parentElement as HTMLTableRowElement | undefined;
+    if (!td || !tr?.dataset.r) return null;
+    const colIdx = Number(td.dataset.c);
+    const row = result.rows[Number(tr.dataset.r)];
+    if (!row) return null;
+    return { td, cell: row[colIdx], colIdx };
+  };
+
+  const onBodyClick = (e: React.MouseEvent) => {
+    const hit = cellFromEvent(e);
+    if (hit && result) handleCellClick(hit.td, hit.cell, result.columns[hit.colIdx].name);
+  };
+  const onBodyDoubleClick = (e: React.MouseEvent) => {
+    const hit = cellFromEvent(e);
+    if (hit) handleCellDoubleClick(hit.cell);
+  };
+  const onBodyContextMenu = (e: React.MouseEvent) => {
+    const hit = cellFromEvent(e);
+    if (hit) handleCellContextMenu(e, hit.cell);
+  };
 
   const handleContextMenu = useCallback(
     (e: React.MouseEvent) => {
@@ -390,9 +437,13 @@ export const ResultsGrid = memo(function ResultsGrid({
         {(() => {
           const totalRows = result.rows.length;
           const containerHeight = containerRef.current?.clientHeight ?? 600;
-          const visibleCount = Math.ceil(containerHeight / ROW_HEIGHT) + 2 * OVERSCAN;
+          const visibleCount = Math.ceil(containerHeight / ROW_HEIGHT) + 2 * OVERSCAN + SCROLL_STEP;
           const endIndex = Math.min(startIndex + visibleCount, totalRows);
           const colCount = result.columns.length + 1;
+          const visibleRows: React.ReactNode[] = [];
+          for (let r = startIndex; r < endIndex; r++) {
+            visibleRows.push(<GridRow key={r} row={result.rows[r]} rowIdx={r} />);
+          }
 
           return (
             <table className="border-collapse text-sm" style={{ tableLayout: "fixed", width: totalTableWidth }}>
@@ -409,7 +460,7 @@ export const ResultsGrid = memo(function ResultsGrid({
                   </th>
                   {result.columns.map((col, colIdx) => (
                     <th
-                      key={col.name}
+                      key={colIdx}
                       className="bg-bg-secondary border-b border-r border-border px-2 py-1 text-left text-text-secondary font-medium text-xs whitespace-nowrap relative group"
                     >
                       <div className="flex flex-col overflow-hidden text-ellipsis">
@@ -425,39 +476,13 @@ export const ResultsGrid = memo(function ResultsGrid({
                   ))}
                 </tr>
               </thead>
-              <tbody>
+              <tbody onClick={onBodyClick} onDoubleClick={onBodyDoubleClick} onContextMenu={onBodyContextMenu}>
                 {startIndex > 0 && (
                   <tr style={{ height: startIndex * ROW_HEIGHT }}>
                     <td colSpan={colCount} />
                   </tr>
                 )}
-                {result.rows.slice(startIndex, endIndex).map((row, i) => {
-                  const rowIdx = startIndex + i;
-                  return (
-                    <tr key={rowIdx} className="hover:bg-bg-elevated/50 border-b border-border/30">
-                      <td className="px-2 py-1 border-r border-border/20 text-text-muted text-xs">
-                        {rowIdx + 1}
-                      </td>
-                      {row.map((cell, colIdx) => (
-                        <td
-                          key={colIdx}
-                          onClick={(e) => handleCellClick(e, cell, result.columns[colIdx].name)}
-                          onDoubleClick={() => handleCellDoubleClick(cell)}
-                          onContextMenu={(e) => handleCellContextMenu(e, cell)}
-                          className="px-2 py-1 border-r border-border/20 whitespace-nowrap overflow-hidden text-ellipsis text-text-primary font-mono text-xs cursor-default"
-                        >
-                          {cell === null ? (
-                            <span className="text-text-muted italic">NULL</span>
-                          ) : typeof cell === "object" ? (
-                            JSON.stringify(cell)
-                          ) : (
-                            String(cell)
-                          )}
-                        </td>
-                      ))}
-                    </tr>
-                  );
-                })}
+                {visibleRows}
                 {endIndex < totalRows && (
                   <tr style={{ height: (totalRows - endIndex) * ROW_HEIGHT }}>
                     <td colSpan={colCount} />
@@ -562,9 +587,7 @@ export const ResultsGrid = memo(function ResultsGrid({
               onClick={(e) => {
                 e.stopPropagation();
                 setContextMenu(null);
-                const val = contextMenu.cellValue;
-                const text = val === null ? "NULL" : typeof val === "object" ? JSON.stringify(val) : String(val);
-                navigator.clipboard.writeText(text);
+                navigator.clipboard.writeText(cellText(contextMenu.cellValue));
               }}
               className="w-full text-left px-3 py-1.5 text-xs text-text-primary hover:bg-accent/20 cursor-pointer"
             >
@@ -578,7 +601,7 @@ export const ResultsGrid = memo(function ResultsGrid({
               if (!result) return;
               const header = result.columns.map((c) => c.name).join("\t");
               const rows = result.rows.map((row) =>
-                row.map((cell) => cell === null ? "NULL" : typeof cell === "object" ? JSON.stringify(cell) : String(cell)).join("\t")
+                row.map(cellText).join("\t")
               ).join("\n");
               navigator.clipboard.writeText(header + "\n" + rows);
             }}

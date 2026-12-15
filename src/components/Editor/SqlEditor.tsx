@@ -2,7 +2,6 @@ import { useRef, useState, useCallback, useEffect, memo, forwardRef, useImperati
 import Editor, { type OnMount } from "@monaco-editor/react";
 import type { editor } from "monaco-editor";
 import type * as monacoNs from "monaco-editor";
-import { format as formatSql } from "sql-formatter";
 import type { ExplainResult, DbError, DatabaseEngine, ColumnInfo } from "../../types/database";
 import type { TauriCommandKey } from "../../constants/tauriCommands";
 import { normalizeError } from "../../utils/errors";
@@ -20,6 +19,8 @@ import { registerCustomThemes } from "../../themes/monacoThemes";
 
 export interface SqlEditorHandle {
   getContent: () => string;
+  /** Podmienia tresc z zewnatrz (np. SELECT z drzewa) z zachowaniem historii undo */
+  setContent?: (sql: string) => void;
   formatSql?: () => void;
 }
 
@@ -28,6 +29,27 @@ const SQL_DIALECT_MAP: Record<DatabaseEngine, string> = {
   mssql: "tsql",
   mysql: "mysql",
 };
+
+/** Formatuje caly dokument. sql-formatter ladowany leniwie (nie siedzi w bundlu startowym),
+ *  zmiana przez executeEdits — Ctrl+Z cofa formatowanie (setValue czysci historie). */
+async function formatEditorSql(ed: editor.ICodeEditor, engine: DatabaseEngine | undefined) {
+  const model = ed.getModel();
+  if (!model) return;
+  try {
+    const { format } = await import("sql-formatter");
+    const formatted = format(model.getValue(), {
+      language: (engine ? SQL_DIALECT_MAP[engine] : "sql") as "postgresql" | "tsql" | "mysql" | "sql",
+      tabWidth: 2,
+      keywordCase: "upper",
+    });
+    if (ed.getModel() !== model) return;
+    ed.pushUndoStop();
+    ed.executeEdits("format-sql", [{ range: model.getFullModelRange(), text: formatted }]);
+    ed.pushUndoStop();
+  } catch {
+    // Nieparsowalny SQL — zostaw bez zmian
+  }
+}
 
 const SQL_KEYWORDS = [
   "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "BETWEEN", "LIKE", "IS", "NULL",
@@ -138,26 +160,25 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   const { runSilent } = useTauriCommand();
   const { monacoTheme } = useTheme();
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null);
+  // Track value to distinguish external changes (tab switch) from user typing
+  const prevValueRef = useRef(value);
   const executeRef = useRef<() => void>(() => {});
   const engineRef = useRef(engine);
   engineRef.current = engine;
 
   useImperativeHandle(ref, () => ({
     getContent: () => editorRef.current?.getValue() ?? "",
-    formatSql: isLargeFile ? undefined : () => {
+    setContent: (sql: string) => {
       const ed = editorRef.current;
-      if (!ed) return;
-      try {
-        const dialect = engineRef.current ? SQL_DIALECT_MAP[engineRef.current] : "sql";
-        const formatted = formatSql(ed.getValue(), {
-          language: dialect as "postgresql" | "tsql" | "mysql" | "sql",
-          tabWidth: 2,
-          keywordCase: "upper",
-        });
-        ed.setValue(formatted);
-      } catch {
-        // silently ignore
-      }
+      const model = ed?.getModel();
+      if (!ed || !model) return;
+      prevValueRef.current = sql;
+      ed.pushUndoStop();
+      ed.executeEdits("set-content", [{ range: model.getFullModelRange(), text: sql }]);
+      ed.pushUndoStop();
+    },
+    formatSql: isLargeFile ? undefined : () => {
+      if (editorRef.current) void formatEditorSql(editorRef.current, engineRef.current);
     },
   }));
 
@@ -183,19 +204,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
         id: "format-sql",
         label: "Format SQL",
         keybindings: [monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF],
-        run: (ed) => {
-          try {
-            const dialect = engineRef.current ? SQL_DIALECT_MAP[engineRef.current] : "sql";
-            const formatted = formatSql(ed.getValue(), {
-              language: dialect as "postgresql" | "tsql" | "mysql" | "sql",
-              tabWidth: 2,
-              keywordCase: "upper",
-            });
-            ed.setValue(formatted);
-          } catch {
-            // Formatting failed (e.g. invalid SQL) — silently ignore
-          }
-        },
+        run: (ed) => formatEditorSql(ed, engineRef.current),
       });
 
       // Register CompletionItemProvider for SQL autocomplete
@@ -506,8 +515,6 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
 
   executeRef.current = handleExecute;
 
-  // Track value to distinguish external changes (tab switch) from user typing
-  const prevValueRef = useRef(value);
 
   // Called when user types in Monaco
   const handleEditorChange = useCallback(
@@ -596,7 +603,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
             renderLineHighlight: isLargeFile ? "none" : "line",
             quickSuggestions: isLargeFile ? false : undefined,
             suggestOnTriggerCharacters: !isLargeFile,
-            hover: { enabled: !isLargeFile },
+            hover: { enabled: isLargeFile ? "off" : "on" },
             largeFileOptimizations: isLargeFile,
             scrollbar: {
               verticalScrollbarSize: 8,

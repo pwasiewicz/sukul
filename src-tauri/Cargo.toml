@@ -25,7 +25,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-chrono-0_4", "with-uuid-1"] }
-deadpool-postgres = "0.14"
+deadpool-postgres = "0.15"
 postgres-types = { version = "0.2", features = ["derive"] }
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -39,23 +39,33 @@ postgres-native-tls = "0.5"
 native-tls = "0.2"
 
 # SQL Server
-tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "chrono"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "native-tls", "chrono"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 
 # MySQL
-mysql_async = { version = "0.34", features = ["native-tls-tls"] }
+mysql_async = { version = "0.37", features = ["native-tls-tls"] }
 
 # SSH Tunnel
-russh = "0.46"
-russh-keys = "0.46"
+russh = "0.66"
 
 # URL parsing & regex
 url = "2"
 regex-lite = "0.1"
 
 # DBeaver import (AES-128-CBC decryption)
-aes = "0.8"
-cbc = "0.1"
+aes = "0.9"
+cbc = "0.2"
 
 # Hasla w systemowym keyringu (Secret Service / Credential Manager / Keychain)
-keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+keyring = "4"
+
+[profile.release]
+codegen-units = 1 # wolniejszy build, szybszy i mniejszy binarny
+lto = true
+opt-level = 3
+strip = true
+
+# `tauri dev`: wlasny kod w debug (szybka rekompilacja), zaleznosci zoptymalizowane
+# (TLS, drivery DB, serde) — kompiluja sie raz i sa cache'owane
+[profile.dev.package."*"]
+opt-level = 2
