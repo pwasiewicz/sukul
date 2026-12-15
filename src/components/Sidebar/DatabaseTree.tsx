@@ -3,6 +3,7 @@ import { EngineBadge } from "../ui/EngineBadge";
 import { connectionColorHex } from "../../utils/connectionColors";
 import {
   ChevronRightIcon,
+  CloseIcon,
   ColumnIcon,
   DatabaseIcon,
   FolderIcon,
@@ -11,6 +12,7 @@ import {
   PlusIcon,
   ProcedureIcon,
   SchemaIcon,
+  SearchIcon,
   ServerIcon,
   TableIcon,
   ViewIcon,
@@ -74,6 +76,20 @@ interface DragState {
   isDragging: boolean; // true after moving 5px threshold
 }
 
+interface FlatRow {
+  node: DbTreeNode;
+  depth: number;
+  isOpen: boolean;
+}
+
+/** Wysokosc wiersza drzewa (h-[26px]) — wirtualizacja liczy na stalej wysokosci. */
+const ROW_H = 26;
+/** Okno renderowania przesuwa sie skokowo co tyle wierszy (mniej re-renderow przy scrollu). */
+const SCROLL_STEP = 20;
+const FILTER_DEBOUNCE_MS = 150;
+/** Kolumny dopasowujemy od 2 znakow — 1 znak rozwinalby prawie kazda tabele. */
+const COLUMN_MATCH_MIN_LEN = 2;
+
 export const DatabaseTree = memo(function DatabaseTree({
   workspace,
   activeConnections,
@@ -105,9 +121,27 @@ export const DatabaseTree = memo(function DatabaseTree({
   const [dropTargetId, setDropTargetId] = useState<string | null>(null); // folder id or "__root__"
   const dragRef = useRef<DragState | null>(null);
   const treeContainerRef = useRef<HTMLDivElement>(null);
+  // Stan rozwiniecia wezlow DB (folderow — w workspace). Poza wierszami, zeby przetrwal
+  // odmontowanie (filtr, wirtualizacja).
+  const [openNodes, setOpenNodes] = useState<Set<string>>(new Set());
+  // Filtr: `filter` = wartosc pola, `query` = zastosowana fraza (z opoznieniem)
+  const [filter, setFilter] = useState("");
+  const [query, setQuery] = useState("");
+  // Wezly wymuszenie rozwiniete przez filtr, ktore uzytkownik zwinal (tylko do zmiany frazy)
+  const [filterCollapsed, setFilterCollapsed] = useState<Set<string>>(new Set());
+  const filterInputRef = useRef<HTMLInputElement>(null);
+  const filterTimerRef = useRef<number | undefined>(undefined);
+  const [scrollBucket, setScrollBucket] = useState(0);
+  const [viewHeight, setViewHeight] = useState(600);
 
-  // Clear DB children when a connection is disconnected
+  // Clear DB children (and their expansion state) when a connection is disconnected
   useEffect(() => {
+    setOpenNodes((prev) => {
+      if (prev.size === 0) return prev;
+      const active = [...activeConnections.keys()];
+      const next = new Set([...prev].filter((id) => active.some((ws) => id.includes(ws))));
+      return next.size === prev.size ? prev : next;
+    });
     setDbChildren((prev) => {
       const next = new Map(prev);
       let changed = false;
@@ -154,6 +188,76 @@ export const DatabaseTree = memo(function DatabaseTree({
     }
     return buildNodes(workspace.items);
   }, [workspace.items, activeConnections, dbChildren]);
+
+  // Filtr drzewa: tylko zaladowane wezly (schematy/tabele laduja sie leniwie)
+  const filtered = useMemo(() => filterTree(treeData, query), [treeData, query]);
+  const filteredRef = useRef(filtered);
+  filteredRef.current = filtered;
+
+  const applyFilter = useCallback((value: string) => {
+    setFilter(value);
+    window.clearTimeout(filterTimerRef.current);
+    const q = value.trim().toLowerCase();
+    const commit = () => {
+      setQuery(q);
+      setFilterCollapsed(new Set());
+      if (treeContainerRef.current) treeContainerRef.current.scrollTop = 0;
+    };
+    if (!q) commit();
+    else filterTimerRef.current = window.setTimeout(commit, FILTER_DEBOUNCE_MS);
+  }, []);
+
+  useEffect(() => () => window.clearTimeout(filterTimerRef.current), []);
+
+  const folderExpanded = useMemo(() => {
+    const map = new Map<string, boolean>();
+    const walk = (items: WorkspaceItem[]) => {
+      for (const item of items) {
+        if (item.kind === "Folder") {
+          map.set(item.id, item.expanded);
+          walk(item.children);
+        }
+      }
+    };
+    walk(workspace.items);
+    return map;
+  }, [workspace.items]);
+
+  // Drzewo splaszczone do widocznych wierszy (wirtualizacja)
+  const rows = useMemo(() => {
+    const out: FlatRow[] = [];
+    const isOpen = (n: DbTreeNode): boolean => {
+      if (filtered.forceOpen?.has(n.id)) return !filterCollapsed.has(n.id);
+      if (n.type === "folder") return folderExpanded.get(n.meta?.workspaceId ?? "") ?? false;
+      if (n.type === "server" && !n.meta?.isConnected) return false;
+      return openNodes.has(n.id);
+    };
+    const walk = (list: DbTreeNode[], depth: number) => {
+      for (const n of list) {
+        const open = isOpen(n);
+        out.push({ node: n, depth, isOpen: open });
+        if (open && n.children) walk(n.children, depth + 1);
+      }
+    };
+    walk(filtered.nodes, 0);
+    return out;
+  }, [filtered, filterCollapsed, folderExpanded, openNodes]);
+
+  useEffect(() => {
+    const el = treeContainerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setViewHeight(el.clientHeight));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const handleTreeScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const bucket = Math.floor(e.currentTarget.scrollTop / ROW_H / SCROLL_STEP) * SCROLL_STEP;
+    setScrollBucket((prev) => (prev === bucket ? prev : bucket));
+  }, []);
+
+  const startRow = Math.min(Math.max(0, scrollBucket - SCROLL_STEP), Math.max(0, rows.length - 1));
+  const endRow = Math.min(rows.length, scrollBucket + Math.ceil(viewHeight / ROW_H) + SCROLL_STEP * 2);
 
   // Close context menu on click
   useEffect(() => {
@@ -261,6 +365,7 @@ export const DatabaseTree = memo(function DatabaseTree({
               meta: { connectionId: connId, workspaceId: wsId, engine, database: db },
             }));
             setDbChildren((prev) => new Map(prev).set(wsId, children));
+            setOpenNodes((prev) => (prev.has(node.id) ? prev : new Set(prev).add(node.id)));
             return;
           }
           case "database": {
@@ -499,16 +604,32 @@ export const DatabaseTree = memo(function DatabaseTree({
     [selectFromTable, onServerClick, onConnect]
   );
 
-  const handleNodeClick = useCallback(
-    (node: DbTreeNode) => {
+  const handleRowClick = useCallback(
+    (node: DbTreeNode, isOpen: boolean) => {
       // Don't fire click if we just finished dragging
       if (dragRef.current?.isDragging) return;
 
-      if (node.meta?.workspaceId) {
-        onSelectedChange(node.meta.workspaceId);
+      if (node.meta?.workspaceId) onSelectedChange(node.meta.workspaceId);
+
+      if (node.type === "column" || node.type === "routine") return;
+      if (node.type === "server" && !node.meta?.isConnected) return;
+
+      // Wezel rozwiniety przez filtr: zwijanie tylko na czas filtra, bez zapisu stanu
+      if (filteredRef.current.forceOpen?.has(node.id)) {
+        setFilterCollapsed(toggleInSet(node.id));
+        return;
       }
+
+      if (node.type === "folder") {
+        onToggleFolder(node.meta!.workspaceId!);
+        return;
+      }
+
+      setOpenNodes(toggleInSet(node.id));
+      const hasLoadedChildren = !!node.children && node.children.length > 0;
+      if (!isOpen && node.type !== "category" && !hasLoadedChildren) loadChildren(node);
     },
-    [onSelectedChange]
+    [onSelectedChange, onToggleFolder, loadChildren]
   );
 
   // Context menu actions
@@ -727,11 +848,45 @@ export const DatabaseTree = memo(function DatabaseTree({
           <PlusIcon size={15} />
         </button>
       </div>
+      {treeData.length > 0 && (
+        <div className="px-2 pb-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 h-7 px-2 rounded-md bg-bg-app border border-border focus-within:border-accent">
+            <SearchIcon size={13} className="text-text-muted shrink-0" />
+            <input
+              ref={filterInputRef}
+              value={filter}
+              onChange={(e) => applyFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  applyFilter("");
+                  filterInputRef.current?.blur();
+                }
+              }}
+              placeholder="Filter (tables, views, columns...)"
+              spellCheck={false}
+              className="flex-1 min-w-0 bg-transparent outline-none text-[12px] text-text-primary placeholder:text-text-muted"
+            />
+            {filter && (
+              <button
+                onClick={() => {
+                  applyFilter("");
+                  filterInputRef.current?.focus();
+                }}
+                className="text-text-muted hover:text-text-primary cursor-pointer shrink-0"
+                title="Clear (Esc)"
+              >
+                <CloseIcon size={12} />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       <div
         ref={treeContainerRef}
         className={`flex-1 overflow-auto px-1.5 pb-2 ${dropTargetId === "__root__" ? "bg-accent/10" : ""}`}
+        onScroll={handleTreeScroll}
         onContextMenu={(e) => {
-          if (e.target === e.currentTarget) handleContextMenu(null, e);
+          if (!(e.target as HTMLElement).closest("[data-node-id]")) handleContextMenu(null, e);
         }}
       >
         {treeData.length === 0 ? (
@@ -749,24 +904,34 @@ export const DatabaseTree = memo(function DatabaseTree({
             </button>
             <span className="opacity-70">or right-click to add a folder</span>
           </div>
+        ) : rows.length === 0 ? (
+          <div className="px-3 py-4 text-text-muted text-xs text-center">
+            No matches for "{filter.trim()}".
+            <div className="mt-1 opacity-70">
+              Only expanded items are searched — expand a database or schema first.
+            </div>
+          </div>
         ) : (
-          treeData.map((node) => (
-            <TreeNode
-              key={node.id}
-              node={node}
-              depth={0}
-              selectedWorkspaceId={selectedWorkspaceId}
-              dropTargetId={dropTargetId}
-              loadingNodes={loadingNodes}
-              workspace={workspace}
-              onToggle={loadChildren}
-              onToggleFolder={onToggleFolder}
-              onClick={handleNodeClick}
-              onDoubleClick={handleNodeDoubleClick}
-              onContextMenu={handleContextMenu}
-              onMouseDown={handleMouseDown}
-            />
-          ))
+          <>
+            <div style={{ height: startRow * ROW_H }} />
+            {rows.slice(startRow, endRow).map(({ node, depth, isOpen }) => (
+              <TreeRow
+                key={node.id}
+                node={node}
+                depth={depth}
+                isOpen={isOpen}
+                isLoading={loadingNodes.has(node.id)}
+                isSelected={!!node.meta?.workspaceId && node.meta.workspaceId === selectedWorkspaceId}
+                isDropTarget={node.type === "folder" && dropTargetId === node.meta?.workspaceId}
+                query={query}
+                onClick={handleRowClick}
+                onDoubleClick={handleNodeDoubleClick}
+                onContextMenu={handleContextMenu}
+                onMouseDown={handleMouseDown}
+              />
+            ))}
+            <div style={{ height: (rows.length - endRow) * ROW_H }} />
+          </>
         )}
       </div>
 
@@ -807,172 +972,153 @@ function NodeIcon({ node }: { node: DbTreeNode }) {
 }
 
 /** Kolumny maja nazwe "col (type) PK NOT NULL" — typ i flagi wyszarzone. */
-function NodeLabel({ node }: { node: DbTreeNode }) {
-  if (node.type === "column") {
-    const idx = node.name.indexOf(" (");
-    if (idx > 0) {
-      return (
-        <span className="truncate">
-          {node.name.slice(0, idx)}
-          <span className="text-text-muted">{node.name.slice(idx)}</span>
-        </span>
-      );
-    }
-  }
-  return <span className="truncate">{node.name}</span>;
+function NodeLabel({ node, query }: { node: DbTreeNode; query: string }) {
+  const name = searchableName(node);
+  const rest = node.name.slice(name.length);
+  return (
+    <span className="truncate">
+      <Highlight text={name} query={node.type === "category" ? "" : query} />
+      {rest && <span className={node.type === "column" ? "text-text-muted" : ""}>{rest}</span>}
+    </span>
+  );
 }
 
-interface TreeNodeProps {
+function Highlight({ text, query }: { text: string; query: string }) {
+  if (!query) return <>{text}</>;
+  const idx = text.toLowerCase().indexOf(query);
+  if (idx < 0) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, idx)}
+      <mark className="bg-warning/30 text-inherit rounded-sm">{text.slice(idx, idx + query.length)}</mark>
+      {text.slice(idx + query.length)}
+    </>
+  );
+}
+
+/** Nazwa bez dopiskow: "col (type) PK" → "col", "fn -> type" → "fn". */
+function searchableName(node: DbTreeNode): string {
+  if (node.type === "column") {
+    const idx = node.name.indexOf(" (");
+    if (idx > 0) return node.name.slice(0, idx);
+  } else if (node.type === "routine") {
+    const idx = node.name.indexOf(" -> ");
+    if (idx > 0) return node.name.slice(0, idx);
+  }
+  return node.name;
+}
+
+/**
+ * Zostawia wezly pasujace do frazy i ich przodkow. Przodkowie trafien sa wymuszenie
+ * rozwinieci (`forceOpen`). Pasujacy wezel bez pasujacych potomkow zachowuje pelne
+ * dzieci (rozwiniecie tabeli pokaze wszystkie kolumny), ale nie jest rozwijany.
+ */
+function filterTree(
+  nodes: DbTreeNode[],
+  query: string
+): { nodes: DbTreeNode[]; forceOpen: Set<string> | null } {
+  if (!query) return { nodes, forceOpen: null };
+  const forceOpen = new Set<string>();
+  const walk = (list: DbTreeNode[]): DbTreeNode[] => {
+    const out: DbTreeNode[] = [];
+    for (const n of list) {
+      const kids = n.children?.length ? walk(n.children) : [];
+      if (kids.length > 0) {
+        forceOpen.add(n.id);
+        out.push({ ...n, children: kids });
+      } else if (
+        n.type !== "category" &&
+        (n.type !== "column" || query.length >= COLUMN_MATCH_MIN_LEN) &&
+        searchableName(n).toLowerCase().includes(query)
+      ) {
+        out.push(n);
+      }
+    }
+    return out;
+  };
+  return { nodes: walk(nodes), forceOpen };
+}
+
+interface TreeRowProps {
   node: DbTreeNode;
   depth: number;
-  selectedWorkspaceId: string | null;
-  dropTargetId: string | null;
-  loadingNodes: Set<string>;
-  workspace: Workspace;
-  onToggle: (node: DbTreeNode) => void;
-  onToggleFolder: (folderId: string) => void;
-  onClick: (node: DbTreeNode) => void;
+  isOpen: boolean;
+  isLoading: boolean;
+  isSelected: boolean;
+  isDropTarget: boolean;
+  query: string;
+  onClick: (node: DbTreeNode, isOpen: boolean) => void;
   onDoubleClick: (node: DbTreeNode) => void;
   onContextMenu: (node: DbTreeNode | null, e: React.MouseEvent) => void;
   onMouseDown: (e: React.MouseEvent, node: DbTreeNode) => void;
 }
 
-function TreeNode({
+const TreeRow = memo(function TreeRow({
   node,
   depth,
-  selectedWorkspaceId,
-  dropTargetId,
-  loadingNodes,
-  workspace,
-  onToggle,
-  onToggleFolder,
+  isOpen,
+  isLoading,
+  isSelected,
+  isDropTarget,
+  query,
   onClick,
   onDoubleClick,
   onContextMenu,
   onMouseDown,
-}: TreeNodeProps) {
+}: TreeRowProps) {
   const isLeaf = node.type === "column" || node.type === "routine";
-  const isFolder = node.type === "folder";
   const isCategory = node.type === "category";
   const isDisconnectedServer = node.type === "server" && !node.meta?.isConnected;
-  const isSelected = node.meta?.workspaceId === selectedWorkspaceId;
-  const isDragTarget = isFolder && dropTargetId === node.meta?.workspaceId;
-
-  // For folders, use workspace expanded state. For DB nodes, use local state.
-  const folderExpanded = useMemo(() => {
-    if (!isFolder || !node.meta?.workspaceId) return false;
-    function findExpanded(items: WorkspaceItem[]): boolean {
-      for (const item of items) {
-        if (item.kind === "Folder" && item.id === node.meta!.workspaceId) {
-          return item.expanded;
-        }
-        if (item.kind === "Folder") {
-          const found = findExpanded(item.children);
-          if (found) return true;
-        }
-      }
-      return false;
-    }
-    return findExpanded(workspace.items);
-  }, [isFolder, node.meta?.workspaceId, workspace.items]);
-
-  const [localOpen, setLocalOpen] = useState(false);
-  const hadChildrenRef = useRef(false);
-
-  const hasLoadedChildren = node.children && node.children.length > 0;
-
-  // Auto-expand server nodes when children first appear (after connect)
-  if (node.type === "server" && hasLoadedChildren && !hadChildrenRef.current) {
-    hadChildrenRef.current = true;
-    if (!localOpen) setLocalOpen(true);
-  }
-
-  const isOpen = isFolder ? folderExpanded : localOpen;
-
-  const handleClick = () => {
-    onClick(node);
-
-    if (isLeaf || isDisconnectedServer) return;
-
-    if (isFolder) {
-      onToggleFolder(node.meta!.workspaceId!);
-      return;
-    }
-
-    if (isCategory) {
-      setLocalOpen((prev) => !prev);
-      return;
-    }
-
-    const willOpen = !localOpen;
-    setLocalOpen(willOpen);
-    if (willOpen && !hasLoadedChildren) {
-      onToggle(node);
-    }
-  };
-
-  const handleDoubleClick = () => {
-    onDoubleClick(node);
-  };
 
   return (
-    <div>
-      <div
-        className={`flex items-center gap-1.5 h-[26px] pr-2 cursor-pointer text-[12.5px] select-none rounded-md
-          ${isDisconnectedServer ? "text-text-muted" : "text-text-primary"}
-          ${isSelected ? "bg-accent/20" : "hover:bg-text-primary/5"}
-          ${isDragTarget ? "bg-accent/20 outline outline-1 outline-accent" : ""}`}
-        style={{ paddingLeft: `${depth * 16 + 4}px` }}
-        data-ws-id={node.meta?.workspaceId}
-        data-node-type={node.type}
-        onClick={handleClick}
-        onDoubleClick={handleDoubleClick}
-        onContextMenu={(e) => onContextMenu(node, e)}
-        onMouseDown={(e) => onMouseDown(e, node)}
-      >
-        {isLeaf ? (
-          <span className="w-3.5 shrink-0" />
-        ) : loadingNodes.has(node.id) ? (
-          <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
-            <span className="w-2.5 h-2.5 border-[1.5px] border-accent border-t-transparent rounded-full animate-spin" />
-          </span>
-        ) : (
-          <ChevronRightIcon
-            size={14}
-            className={`shrink-0 text-text-muted transition-transform duration-100 ${isOpen ? "rotate-90" : ""}`}
-          />
-        )}
-        <NodeIcon node={node} />
-        <NodeLabel node={node} />
-        {node.type === "server" && connectionColorHex(node.meta?.color) && (
-          <span
-            className="w-2 h-2 rounded-full shrink-0"
-            style={{ backgroundColor: connectionColorHex(node.meta?.color), opacity: node.meta?.isConnected ? 1 : 0.5 }}
-          />
-        )}
-        {isCategory && node.children && node.children.length > 0 && (
-          <span className="ml-auto pl-2 text-[11px] text-text-muted">{node.children.length}</span>
-        )}
-      </div>
-      {isOpen && node.children && node.children.map((child) => (
-        <TreeNode
-          key={child.id}
-          node={child}
-          depth={depth + 1}
-          selectedWorkspaceId={selectedWorkspaceId}
-          dropTargetId={dropTargetId}
-          loadingNodes={loadingNodes}
-          workspace={workspace}
-          onToggle={onToggle}
-          onToggleFolder={onToggleFolder}
-          onClick={onClick}
-          onDoubleClick={onDoubleClick}
-          onContextMenu={onContextMenu}
-          onMouseDown={onMouseDown}
+    <div
+      className={`flex items-center gap-1.5 h-[26px] pr-2 cursor-pointer text-[12.5px] select-none rounded-md
+        ${isDisconnectedServer ? "text-text-muted" : "text-text-primary"}
+        ${isSelected ? "bg-accent/20" : "hover:bg-text-primary/5"}
+        ${isDropTarget ? "bg-accent/20 outline outline-1 outline-accent" : ""}`}
+      style={{ paddingLeft: `${depth * 16 + 4}px` }}
+      data-node-id={node.id}
+      data-ws-id={node.meta?.workspaceId}
+      data-node-type={node.type}
+      onClick={() => onClick(node, isOpen)}
+      onDoubleClick={() => onDoubleClick(node)}
+      onContextMenu={(e) => onContextMenu(node, e)}
+      onMouseDown={(e) => onMouseDown(e, node)}
+    >
+      {isLeaf ? (
+        <span className="w-3.5 shrink-0" />
+      ) : isLoading ? (
+        <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
+          <span className="w-2.5 h-2.5 border-[1.5px] border-accent border-t-transparent rounded-full animate-spin" />
+        </span>
+      ) : (
+        <ChevronRightIcon
+          size={14}
+          className={`shrink-0 text-text-muted transition-transform duration-100 ${isOpen ? "rotate-90" : ""}`}
         />
-      ))}
+      )}
+      <NodeIcon node={node} />
+      <NodeLabel node={node} query={query} />
+      {node.type === "server" && connectionColorHex(node.meta?.color) && (
+        <span
+          className="w-2 h-2 rounded-full shrink-0"
+          style={{ backgroundColor: connectionColorHex(node.meta?.color), opacity: node.meta?.isConnected ? 1 : 0.5 }}
+        />
+      )}
+      {isCategory && node.children && node.children.length > 0 && (
+        <span className="ml-auto pl-2 text-[11px] text-text-muted">{node.children.length}</span>
+      )}
     </div>
   );
+});
+
+function toggleInSet(id: string) {
+  return (prev: Set<string>): Set<string> => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    return next;
+  };
 }
 
 function updateNodeChildren(
