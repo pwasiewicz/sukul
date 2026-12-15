@@ -93,8 +93,6 @@ pub trait DatabaseBackend: Send + Sync {
         routine_name: &str,
     ) -> Result<String, DbError>;
 
-    fn engine(&self) -> DatabaseEngine;
-
     async fn explain_query(
         &self,
         sql: &str,

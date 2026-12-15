@@ -557,10 +557,6 @@ impl DatabaseBackend for MssqlBackend {
         })
     }
 
-    fn engine(&self) -> DatabaseEngine {
-        DatabaseEngine::Mssql
-    }
-
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
         format!("SELECT TOP {} * FROM {}.{};", limit, quote_ident(schema), quote_ident(table))
     }

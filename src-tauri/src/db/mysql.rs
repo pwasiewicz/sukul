@@ -376,10 +376,6 @@ impl DatabaseBackend for MysqlBackend {
         })
     }
 
-    fn engine(&self) -> DatabaseEngine {
-        DatabaseEngine::Mysql
-    }
-
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
         format!("SELECT * FROM {}.{} LIMIT {};", quote_ident(schema), quote_ident(table), limit)
     }

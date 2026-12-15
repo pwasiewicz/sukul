@@ -486,10 +486,6 @@ impl DatabaseBackend for PostgresBackend {
         })
     }
 
-    fn engine(&self) -> DatabaseEngine {
-        DatabaseEngine::Postgres
-    }
-
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
         format!("SELECT * FROM {}.{} LIMIT {};", quote_ident(schema), quote_ident(table), limit)
     }
