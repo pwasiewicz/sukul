@@ -19,7 +19,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - `sqlgen.rs` — SQL z wynikow (Copy as INSERT): `sql_literal()` wg silnika i typu kolumny (bool MSSQL=1/0, N'' w MSSQL, `\\` w MySQL, bytea/0x), niezalezne od polaczenia
 - `ssh_tunnel.rs` — local port forwarding via `russh`, weryfikacja klucza hosta (known_hosts, TOFU), `Drop` zamyka tunel, transparent rewrite connection string na `localhost:random_port`
 - `state.rs` — `AppState`: connections `HashMap<String, Arc<dyn DatabaseBackend>>` + tunnels `HashMap<String, SshTunnel>`
-- `commands/` — connection (z SSH, `open_tunnel()`), query (`execute_query` + `cancel_query` + `close_query_session`), schema (`get_routines`, `get_routine_definition`, `get_foreign_keys`, `build_select_query`), export (`write_file`, `read_file`, `read_file_raw`, `generate_insert_sql`, `export_xlsx` przez `rust_xlsxwriter`), workspace (load/save JSON), import (DBeaver, `type` prod/test → kolor)
+- `commands/` — connection (z SSH, `open_tunnel()`), query (`execute_query` + `cancel_query` + `close_query_session`), schema (`get_routines`, `get_routine_definition`, `get_foreign_keys`, `get_schema_columns` — kolumny calego schematu jednym zapytaniem dla autouzupelniania, `build_select_query`), export (`write_file`, `read_file`, `read_file_raw`, `generate_insert_sql`, `export_xlsx` przez `rust_xlsxwriter`), workspace (load/save JSON), import (DBeaver, `type` prod/test → kolor)
 
 ### Frontend (`src/`)
 - `AppLayout.tsx` — layout w stylu IDE: pasek glowny (`bg-header`: File, polaczenie karty, Run/Explain/Stop przez `SqlEditorHandle.execute/explain`), pionowy pasek narzedzi (Explorer Alt+1), "wyspy" (`.island`) na tle `bg-app`, pasek statusu; reczny resize, `useTabs`, screenshot (html-to-image)
@@ -101,6 +101,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 ## Gotchas — WebView2 / WebKitGTK / Tauri
 
 - **Monaco z bundla** (`src/monacoSetup.ts`: `loader.config({ monaco })` + workery `?worker`), NIE z CDN — dziala offline i pod CSP. Nowy jezyk z workerem → dodaj do `getWorker`.
+- **Monaco ladowany leniwie**: `monacoSetup` NIE jest w `main.tsx` — importuja go `SqlEditor.tsx` (lazy w `AppLayout`, preload 300 ms po starcie) i `Results/ReadOnlyCodeViewer.tsx` (lazy). Kazdy nowy komponent z `<Editor>` MUSI importowac `monacoSetup` i byc ladowany leniwie — bez tego loader siegnie po CDN (blokada CSP) i Monaco wroci do chunku startowego.
 - **Odchudzony Monaco** (`src/monacoSlim.ts`, alias `monaco-editor-esm` w `vite.config.ts` + `paths` w tsconfig): tylko sql/json/xml (pelny `monaco-editor` = +9 MB workerow TS/CSS/HTML). Nowy jezyk → import `languages/definitions/<lang>/register.js`. Po podbiciu monaco porownaj liste kontrybucji z `esm/vs/index.js`.
 - **CSP** w `tauri.conf.json` (`devCsp: null` dla HMR). Zewnetrzne zasoby (fonty, CDN) zostana zablokowane.
 - **Linux (WebKitGTK)**: `additionalBrowserArgs`/`WEBVIEW2_*` dzialaja tylko na Windows. Dialog plikow GTK: nie uzywac `extensions: ["*"]` (robi sie `*.*` i chowa pliki bez kropki, np. `id_ed25519`).

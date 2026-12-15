@@ -75,6 +75,10 @@ export const TAURI_COMMANDS = {
     logPrefix: "write_file",
     errorMessage: "Failed to write file",
   },
+  getSchemaColumns: {
+    logPrefix: "get_schema_columns",
+    errorMessage: "Failed to load columns",
+  },
   getForeignKeys: {
     logPrefix: "get_foreign_keys",
     errorMessage: "Failed to load foreign keys",

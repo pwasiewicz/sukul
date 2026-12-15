@@ -8,6 +8,7 @@ import type {
   RoutineInfo,
   SavedConnectionConfig,
   ForeignKeyInfo,
+  TableColumns,
   ColumnMeta,
   DatabaseEngine,
 } from "../types/database";
@@ -104,6 +105,15 @@ export async function getRoutines(
   schema: string
 ): Promise<RoutineInfo[]> {
   return invoke<RoutineInfo[]>("get_routines", { connectionId, database, schema });
+}
+
+/** Kolumny wszystkich tabel schematu jednym zapytaniem (autouzupelnianie). */
+export async function getSchemaColumns(
+  connectionId: string,
+  database: string,
+  schema: string
+): Promise<TableColumns[]> {
+  return invoke<TableColumns[]>("get_schema_columns", { connectionId, database, schema });
 }
 
 export async function getForeignKeys(

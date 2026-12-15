@@ -1,3 +1,6 @@
+// Konfiguracja Monaco (lokalny bundel, workery) — musi poprzedzic pierwszy <Editor>. Ten modul jest
+// ladowany leniwie (AppLayout), wiec Monaco nie spowalnia pierwszego renderu aplikacji.
+import "../../monacoSetup";
 import { useRef, useState, useCallback, useEffect, memo, forwardRef, useImperativeHandle } from "react";
 import Editor, { type OnMount } from "@monaco-editor/react";
 import type { editor } from "monaco-editor";
@@ -10,10 +13,10 @@ import { ChevronDownIcon, ChevronRightIcon, DatabaseIcon } from "../ui/Icons";
 import {
   executeQuery,
   explainQuery,
-  getColumns,
   getDatabases,
   getForeignKeys,
   getRoutines,
+  getSchemaColumns,
   getSchemas,
   getTables,
 } from "../../api/tauri";
@@ -67,7 +70,7 @@ async function formatEditorSql(ed: editor.ICodeEditor, engine: DatabaseEngine | 
 type RunFn = <T>(commandKey: TauriCommandKey, action: () => Promise<T>) => Promise<T>;
 
 /** Metadane do autouzupelniania. Cache jest wypelniany w miejscu (podpowiedzi dzialaja juz w trakcie
- *  ladowania): najpierw tabele, klucze obce i funkcje wszystkich schematow, potem kolumny tabela po tabeli. */
+ *  ladowania). Na schemat: tabele, kolumny (jednym zapytaniem), klucze obce, funkcje. */
 async function loadSchemaMetadata(
   connectionId: string,
   database: string,
@@ -81,14 +84,18 @@ async function loadSchemaMetadata(
     cache.schemas = schemas;
     // Sequential loading — MSSQL has no connection pool, so parallel Promise.all
     // would queue all commands on a single mutex and starve execute_query.
-    const tablesBySchema: [string, string[]][] = [];
     for (const schema of schemas) {
       const tables = await run("getTables", () => getTables(connectionId, database, schema));
       if (isCancelled()) return;
       for (const t of tables) {
         cache.tables.set(`${schema}.${t.name}`.toLowerCase(), { name: t.name, schema, columns: [] });
       }
-      tablesBySchema.push([schema, tables.map((t) => t.name)]);
+      const columns = await run("getSchemaColumns", () => getSchemaColumns(connectionId, database, schema));
+      if (isCancelled()) return;
+      for (const { table, columns: cols } of columns) {
+        const entry = cache.tables.get(`${schema}.${table}`.toLowerCase());
+        if (entry) entry.columns = cols;
+      }
       try {
         const fks = await run("getForeignKeys", () => getForeignKeys(connectionId, database, schema));
         cache.foreignKeys.push(...fks);
@@ -98,14 +105,6 @@ async function loadSchemaMetadata(
         // Brak uprawnien do katalogu — podpowiedzi bez FK/funkcji
       }
       if (isCancelled()) return;
-    }
-    for (const [schema, names] of tablesBySchema) {
-      for (const name of names) {
-        const columns = await run("getColumns", () => getColumns(connectionId, database, schema, name));
-        if (isCancelled()) return;
-        const entry = cache.tables.get(`${schema}.${name}`.toLowerCase());
-        if (entry) entry.columns = columns;
-      }
     }
   } catch {
     // Connection lost or error — keep whatever we have

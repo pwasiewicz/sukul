@@ -391,6 +391,53 @@ impl DatabaseBackend for MssqlBackend {
             .collect())
     }
 
+    async fn get_schema_columns(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Result<Vec<TableColumns>, DbError> {
+        let mut guard = self.meta_client().await?;
+        let client = guard.as_mut().expect("meta client");
+        let query = format!(
+            "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE, c.ORDINAL_POSITION, \
+             CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 1 ELSE 0 END AS is_pk \
+             FROM {db}.INFORMATION_SCHEMA.COLUMNS c \
+             LEFT JOIN ( \
+                 SELECT ku.TABLE_NAME, ku.COLUMN_NAME \
+                 FROM {db}.INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
+                 JOIN {db}.INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku \
+                     ON tc.CONSTRAINT_NAME = ku.CONSTRAINT_NAME \
+                     AND tc.TABLE_SCHEMA = ku.TABLE_SCHEMA \
+                     AND tc.TABLE_NAME = ku.TABLE_NAME \
+                 WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND tc.TABLE_SCHEMA = @P1 \
+             ) pk ON pk.TABLE_NAME = c.TABLE_NAME AND pk.COLUMN_NAME = c.COLUMN_NAME \
+             WHERE c.TABLE_SCHEMA = @P1 \
+             ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
+            db = quote_ident(database)
+        );
+        let schema_owned = schema.to_string();
+        let rows = client
+            .query(query, &[&schema_owned])
+            .await
+            .map_err(|e| self.meta_err(e))?
+            .into_first_result()
+            .await
+            .map_err(|e| self.meta_err(e))?;
+
+        Ok(super::group_table_columns(rows.iter().map(|r| {
+            (
+                r.get::<&str, _>(0).unwrap_or("").to_string(),
+                ColumnInfo {
+                    name: r.get::<&str, _>(1).unwrap_or("").to_string(),
+                    data_type: r.get::<&str, _>(2).unwrap_or("").to_string(),
+                    is_nullable: r.get::<&str, _>(3).unwrap_or("NO") == "YES",
+                    ordinal_position: r.get::<i32, _>(4).unwrap_or(0),
+                    is_primary_key: r.get::<i32, _>(5).unwrap_or(0) != 0,
+                },
+            )
+        })))
+    }
+
     async fn get_routines(
         &self,
         database: &str,

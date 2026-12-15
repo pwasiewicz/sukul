@@ -1,5 +1,5 @@
 import { DatabaseTree } from "../Sidebar/DatabaseTree";
-import { SqlEditor, type SqlEditorHandle } from "../Editor/SqlEditor";
+import type { SqlEditorHandle } from "../Editor/SqlEditor";
 import { PlainTextEditor } from "../Editor/PlainTextEditor";
 import { ResultsPanel } from "../Results/ResultsPanel";
 import { ConnectionDialog } from "../Sidebar/ConnectionDialog";
@@ -24,7 +24,7 @@ import {
   StopIcon,
 } from "../ui/Icons";
 import type { Workspace, SavedConnectionConfig, DbError, MultiQueryResult, QueryResult } from "../../types/database";
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useRef, lazy, Suspense } from "react";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { findWorkspaceItem } from "../../utils/workspace";
 import { connectionColorHex } from "../../utils/connectionColors";
@@ -42,6 +42,20 @@ import {
 } from "../../api/tauri";
 
 const MAX_EXECUTED_SQL = 100_000;
+
+// Edytor SQL (z Monaco, ~3 MB JS) w osobnym chunku: ekran startowy renderuje sie bez niego,
+// a chunk jest dociagany w tle zaraz po starcie, wiec pierwsza karta otwiera sie od razu.
+const loadSqlEditor = () => import("../Editor/SqlEditor");
+const SqlEditor = lazy(() => loadSqlEditor().then((m) => ({ default: m.SqlEditor })));
+
+function EditorFallback() {
+  return (
+    <div className="h-full flex items-center justify-center gap-2 text-text-muted text-xs">
+      <span className="w-3.5 h-3.5 border-[1.5px] border-accent border-t-transparent rounded-full animate-spin" />
+      Loading editor…
+    </div>
+  );
+}
 
 function formatDuration(ms: number): string {
   return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`;
@@ -124,6 +138,12 @@ export function AppLayout({
   const [editorHeight, setEditorHeight] = useState(40);
 
   const captureRef = useRef<HTMLDivElement>(null);
+
+  // Preload edytora zaraz po pierwszym renderze (WebKitGTK nie ma requestIdleCallback)
+  useEffect(() => {
+    const id = window.setTimeout(() => void loadSqlEditor(), 300);
+    return () => window.clearTimeout(id);
+  }, []);
 
   // --- Tab helpers ---
 
@@ -835,6 +855,7 @@ export function AppLayout({
                       engine={tabEngine}
                     />
                   ) : (
+                    <Suspense fallback={<EditorFallback />}>
                     <SqlEditor
                       ref={sqlEditorRef}
                       queryId={activeTab.id}
@@ -852,6 +873,7 @@ export function AppLayout({
                       initialDatabase={activeTab.initialDatabase}
                       color={tabColor}
                     />
+                    </Suspense>
                   )}
                 </div>
               </div>

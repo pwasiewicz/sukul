@@ -276,6 +276,38 @@ impl DatabaseBackend for MysqlBackend {
             .collect())
     }
 
+    async fn get_schema_columns(
+        &self,
+        _database: &str,
+        schema: &str,
+    ) -> Result<Vec<TableColumns>, DbError> {
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let rows: Vec<mysql_async::Row> = conn
+            .exec(
+                "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, ORDINAL_POSITION, \
+                 CASE WHEN COLUMN_KEY = 'PRI' THEN 1 ELSE 0 END AS is_pk \
+                 FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE TABLE_SCHEMA = ? \
+                 ORDER BY TABLE_NAME, ORDINAL_POSITION",
+                (schema,),
+            )
+            .await
+            .map_err(map_mysql_error)?;
+
+        Ok(super::group_table_columns(rows.iter().map(|r| {
+            (
+                r.get::<String, _>(0).unwrap_or_default(),
+                ColumnInfo {
+                    name: r.get::<String, _>(1).unwrap_or_default(),
+                    data_type: r.get::<String, _>(2).unwrap_or_default(),
+                    is_nullable: r.get::<String, _>(3).unwrap_or_default() == "YES",
+                    ordinal_position: r.get::<i32, _>(4).unwrap_or(0),
+                    is_primary_key: r.get::<i32, _>(5).unwrap_or(0) != 0,
+                },
+            )
+        })))
+    }
+
     async fn get_routines(
         &self,
         _database: &str,

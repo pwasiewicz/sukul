@@ -369,6 +369,47 @@ impl DatabaseBackend for PostgresBackend {
             .collect())
     }
 
+    async fn get_schema_columns(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Result<Vec<TableColumns>, DbError> {
+        let client = self.client_for_db(database).await?;
+        let rows = client
+            .query(
+                "SELECT c.table_name::text, c.column_name::text, c.data_type::text, c.is_nullable::text, \
+                        c.ordinal_position::int4, (pk.column_name IS NOT NULL) AS is_pk \
+                 FROM information_schema.columns c \
+                 LEFT JOIN ( \
+                     SELECT ku.table_name, ku.column_name \
+                     FROM information_schema.table_constraints tc \
+                     JOIN information_schema.key_column_usage ku \
+                         ON tc.constraint_name = ku.constraint_name \
+                         AND tc.table_schema = ku.table_schema \
+                         AND tc.table_name = ku.table_name \
+                     WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = $1 \
+                 ) pk ON pk.table_name = c.table_name AND pk.column_name = c.column_name \
+                 WHERE c.table_schema = $1 \
+                 ORDER BY c.table_name, c.ordinal_position",
+                &[&schema],
+            )
+            .await
+            .map_err(map_query_error)?;
+
+        Ok(super::group_table_columns(rows.iter().map(|r| {
+            (
+                r.get::<_, String>(0),
+                ColumnInfo {
+                    name: r.get(1),
+                    data_type: r.get(2),
+                    is_nullable: r.get::<_, String>(3) == "YES",
+                    ordinal_position: r.get(4),
+                    is_primary_key: r.get(5),
+                },
+            )
+        })))
+    }
+
     async fn get_routines(
         &self,
         database: &str,

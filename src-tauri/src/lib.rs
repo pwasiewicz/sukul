@@ -36,6 +36,7 @@ pub fn run() {
             commands::schema::get_routines,
             commands::schema::get_routine_definition,
             commands::schema::get_foreign_keys,
+            commands::schema::get_schema_columns,
             commands::schema::build_select_query,
             commands::workspace::load_workspace,
             commands::workspace::save_workspace,

@@ -144,3 +144,20 @@ pub async fn get_foreign_keys(
     };
     backend.get_foreign_keys(&database, &schema).await
 }
+
+#[tauri::command]
+pub async fn get_schema_columns(
+    connection_id: String,
+    database: String,
+    schema: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<TableColumns>, DbError> {
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    backend.get_schema_columns(&database, &schema).await
+}

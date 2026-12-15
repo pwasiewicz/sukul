@@ -68,6 +68,13 @@ pub struct ForeignKeyInfo {
     pub ref_columns: Vec<String>,
 }
 
+/// Kolumny jednej tabeli — wynik zbiorczego `get_schema_columns`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableColumns {
+    pub table: String,
+    pub columns: Vec<ColumnInfo>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutineInfo {
     pub name: String,

@@ -32,6 +32,18 @@ pub(crate) fn group_foreign_keys(
     out
 }
 
+/// Sklada wiersze (tabela, kolumna) posortowane po tabeli w liste tabel z kolumnami.
+pub(crate) fn group_table_columns(rows: impl IntoIterator<Item = (String, ColumnInfo)>) -> Vec<TableColumns> {
+    let mut out: Vec<TableColumns> = Vec::new();
+    for (table, column) in rows {
+        match out.last_mut() {
+            Some(last) if last.table == table => last.columns.push(column),
+            _ => out.push(TableColumns { table, columns: vec![column] }),
+        }
+    }
+    out
+}
+
 #[async_trait]
 pub trait DatabaseBackend: Send + Sync {
     async fn test_connection(connection_string: &str) -> Result<(), DbError>
@@ -72,6 +84,14 @@ pub trait DatabaseBackend: Send + Sync {
         schema: &str,
         table: &str,
     ) -> Result<Vec<ColumnInfo>, DbError>;
+
+    /// Kolumny wszystkich tabel i widokow schematu jednym zapytaniem (autouzupelnianie;
+    /// `get_columns` per tabela to N zapytan). Posortowane po tabeli i pozycji kolumny.
+    async fn get_schema_columns(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Result<Vec<TableColumns>, DbError>;
 
     async fn get_routines(
         &self,

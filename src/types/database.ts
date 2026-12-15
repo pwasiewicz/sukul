@@ -30,6 +30,11 @@ export interface ColumnInfo {
   ordinal_position: number;
 }
 
+export interface TableColumns {
+  table: string;
+  columns: ColumnInfo[];
+}
+
 export interface ForeignKeyInfo {
   name: string;
   schema: string;

@@ -1,15 +1,14 @@
-import { memo, useState, useEffect, useCallback, useRef, useMemo } from "react";
+import { memo, useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
-import Editor from "@monaco-editor/react";
-import type * as monacoNs from "monaco-editor";
 import type { DatabaseEngine, QueryResult } from "../../types/database";
 import { exportXlsx, generateInsertSql, writeFile } from "../../api/tauri";
 import { useToast } from "../ToastHost";
 import { formatError, normalizeError } from "../../utils/errors";
 import { escapeCsvCell, toCsv, toCsvRows, toJson, toMarkdown, toTsv, type ResultSlice } from "../../utils/resultFormat";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
-import { useTheme } from "../../hooks/useTheme";
-import { registerCustomThemes } from "../../themes/monacoThemes";
+
+// Monaco tylko dla podgladu JSON/XML — osobny chunk
+const ReadOnlyCodeViewer = lazy(() => import("./ReadOnlyCodeViewer"));
 
 interface ResultsGridProps {
   result: QueryResult | null;
@@ -139,7 +138,6 @@ export const ResultsGrid = memo(function ResultsGrid({
 }: ResultsGridProps) {
   const { runSilent } = useTauriCommand();
   const { showToast } = useToast();
-  const { monacoTheme } = useTheme();
   const [selection, setSelection] = useState<GridSelection | null>(null);
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
@@ -159,9 +157,6 @@ export const ResultsGrid = memo(function ResultsGrid({
   const columnWidthsRef = useRef<number[]>([]);
   columnWidthsRef.current = columnWidths;
 
-  const handleBeforeMount = useCallback((monaco: typeof monacoNs) => {
-    registerCustomThemes(monaco);
-  }, []);
 
   // Close content viewer on Escape
   useEffect(() => {
@@ -863,23 +858,9 @@ export const ResultsGrid = memo(function ResultsGrid({
               </div>
             </div>
             <div className="flex-1 overflow-hidden">
-              <Editor
-                defaultValue={contentViewer.content}
-                language={contentViewer.language}
-                theme={monacoTheme}
-                beforeMount={handleBeforeMount}
-                options={{
-                  readOnly: true,
-                  minimap: { enabled: false },
-                  fontSize: 13,
-                  folding: true,
-                  automaticLayout: true,
-                  scrollBeyondLastLine: false,
-                  lineNumbers: "on",
-                  renderWhitespace: "selection",
-                  wordWrap: "on",
-                }}
-              />
+              <Suspense fallback={null}>
+                <ReadOnlyCodeViewer content={contentViewer.content} language={contentViewer.language} />
+              </Suspense>
             </div>
           </div>
         </div>
