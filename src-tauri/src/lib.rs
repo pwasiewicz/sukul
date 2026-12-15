@@ -1,5 +1,6 @@
 mod commands;
 mod db;
+mod sqlgen;
 mod ssh_tunnel;
 mod state;
 
@@ -34,6 +35,7 @@ pub fn run() {
             commands::schema::get_columns,
             commands::schema::get_routines,
             commands::schema::get_routine_definition,
+            commands::schema::get_foreign_keys,
             commands::schema::build_select_query,
             commands::workspace::load_workspace,
             commands::workspace::save_workspace,
@@ -41,6 +43,8 @@ pub fn run() {
             commands::export::read_file,
             commands::export::read_file_raw,
             commands::export::file_size,
+            commands::export::generate_insert_sql,
+            commands::export::export_xlsx,
             commands::import::import_dbeaver,
         ])
         .run(tauri::generate_context!())

@@ -2,7 +2,7 @@ import { useRef, useState, useCallback, useEffect, memo, forwardRef, useImperati
 import Editor, { type OnMount } from "@monaco-editor/react";
 import type { editor } from "monaco-editor";
 import type * as monacoNs from "monaco-editor";
-import type { ExplainResult, DbError, DatabaseEngine, ColumnInfo } from "../../types/database";
+import type { ExplainResult, DbError, DatabaseEngine, MultiQueryResult } from "../../types/database";
 import type { TauriCommandKey } from "../../constants/tauriCommands";
 import { normalizeError } from "../../utils/errors";
 import { EngineBadge } from "../ui/EngineBadge";
@@ -12,9 +12,15 @@ import {
   explainQuery,
   getColumns,
   getDatabases,
+  getForeignKeys,
+  getRoutines,
   getSchemas,
   getTables,
 } from "../../api/tauri";
+import { emptySchemaCache, provideSqlCompletions, type SchemaCache } from "./sqlCompletion";
+import { findParams, lexSql, splitStatements, statementAt, substituteParams } from "../../utils/sqlLexer";
+import { getBlankLineSeparates, getParamsEnabled, loadParamValues, saveParamValues } from "../../utils/querySettings";
+import { connectionColorHex } from "../../utils/connectionColors";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
 import { useTheme } from "../../hooks/useTheme";
 import { registerCustomThemes } from "../../themes/monacoThemes";
@@ -24,8 +30,10 @@ export interface SqlEditorHandle {
   /** Podmienia tresc z zewnatrz (np. SELECT z drzewa) z zachowaniem historii undo */
   setContent?: (sql: string) => void;
   formatSql?: () => void;
-  /** Uruchomienie z zewnatrz (pasek glowny) — to samo co Ctrl+Enter */
+  /** Uruchomienie z zewnatrz (pasek glowny) — to samo co Ctrl+Enter: zaznaczenie albo zapytanie pod kursorem */
   execute?: () => void;
+  /** Caly skrypt (albo zaznaczenie) — F5 / Ctrl+Shift+Enter */
+  executeAll?: () => void;
   explain?: () => void;
 }
 
@@ -56,80 +64,56 @@ async function formatEditorSql(ed: editor.ICodeEditor, engine: DatabaseEngine | 
   }
 }
 
-const SQL_KEYWORDS = [
-  "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "BETWEEN", "LIKE", "IS", "NULL",
-  "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE", "ALTER", "DROP",
-  "TABLE", "INDEX", "VIEW", "DATABASE", "SCHEMA", "COLUMN", "CONSTRAINT",
-  "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "UNIQUE", "CHECK", "DEFAULT",
-  "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "ON",
-  "GROUP", "BY", "ORDER", "HAVING", "LIMIT", "OFFSET", "TOP", "DISTINCT",
-  "AS", "CASE", "WHEN", "THEN", "ELSE", "END", "CAST", "CONVERT",
-  "COUNT", "SUM", "AVG", "MIN", "MAX", "EXISTS", "UNION", "ALL", "ANY",
-  "ASC", "DESC", "NULLS", "FIRST", "LAST", "WITH", "RECURSIVE",
-  "BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION", "TRUNCATE", "EXPLAIN", "ANALYZE",
-  "GRANT", "REVOKE", "EXEC", "EXECUTE", "DECLARE", "FETCH", "CURSOR",
-  "COALESCE", "ISNULL", "IFNULL", "NVL", "OVER", "PARTITION", "ROW_NUMBER", "RANK",
-  "DENSE_RANK", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE",
-];
-
-const SQL_KEYWORDS_SET = new Set(SQL_KEYWORDS);
-
-/** Extract table aliases from SQL: FROM/JOIN table [AS] alias */
-function extractAliases(sql: string): Map<string, string> {
-  const aliases = new Map<string, string>();
-  const re = /\b(?:FROM|JOIN)\s+([\w]+(?:\.[\w]+)?)\s+(?:AS\s+)?([\w]+)/gi;
-  let m;
-  while ((m = re.exec(sql)) !== null) {
-    const tableName = m[1];
-    const alias = m[2];
-    if (!SQL_KEYWORDS_SET.has(alias.toUpperCase())) {
-      aliases.set(alias.toLowerCase(), tableName);
-    }
-  }
-  return aliases;
-}
-
-interface CachedTable {
-  name: string;
-  schema: string;
-  columns: ColumnInfo[];
-}
-
-interface SchemaCache {
-  // key = "schema.table_name" (lowercase)
-  tables: Map<string, CachedTable>;
-  schemas: string[];
-}
-
 type RunFn = <T>(commandKey: TauriCommandKey, action: () => Promise<T>) => Promise<T>;
 
+/** Metadane do autouzupelniania. Cache jest wypelniany w miejscu (podpowiedzi dzialaja juz w trakcie
+ *  ladowania): najpierw tabele, klucze obce i funkcje wszystkich schematow, potem kolumny tabela po tabeli. */
 async function loadSchemaMetadata(
   connectionId: string,
   database: string,
-  run: RunFn
-): Promise<SchemaCache> {
-  const cache: SchemaCache = { tables: new Map(), schemas: [] };
+  run: RunFn,
+  cache: SchemaCache,
+  isCancelled: () => boolean
+): Promise<void> {
   try {
     const schemas = await run("getSchemas", () => getSchemas(connectionId, database));
+    if (isCancelled()) return;
     cache.schemas = schemas;
     // Sequential loading — MSSQL has no connection pool, so parallel Promise.all
     // would queue all commands on a single mutex and starve execute_query.
+    const tablesBySchema: [string, string[]][] = [];
     for (const schema of schemas) {
       const tables = await run("getTables", () => getTables(connectionId, database, schema));
+      if (isCancelled()) return;
       for (const t of tables) {
-        const columns = await run(
-          "getColumns",
-          () => getColumns(connectionId, database, schema, t.name)
-        );
-        const key = `${schema}.${t.name}`.toLowerCase();
-        cache.tables.set(key, { name: t.name, schema, columns });
+        cache.tables.set(`${schema}.${t.name}`.toLowerCase(), { name: t.name, schema, columns: [] });
+      }
+      tablesBySchema.push([schema, tables.map((t) => t.name)]);
+      try {
+        const fks = await run("getForeignKeys", () => getForeignKeys(connectionId, database, schema));
+        cache.foreignKeys.push(...fks);
+        const routines = await run("getRoutines", () => getRoutines(connectionId, database, schema));
+        cache.routines.push(...routines.map((r) => ({ ...r, schema })));
+      } catch {
+        // Brak uprawnien do katalogu — podpowiedzi bez FK/funkcji
+      }
+      if (isCancelled()) return;
+    }
+    for (const [schema, names] of tablesBySchema) {
+      for (const name of names) {
+        const columns = await run("getColumns", () => getColumns(connectionId, database, schema, name));
+        if (isCancelled()) return;
+        const entry = cache.tables.get(`${schema}.${name}`.toLowerCase());
+        if (entry) entry.columns = columns;
       }
     }
   } catch {
-    // Connection lost or error — return whatever we have
+    // Connection lost or error — keep whatever we have
   }
-  return cache;
 }
+
+/** Wartosci parametrow :name wpisane w oknie przed uruchomieniem (null = anulowano). */
+type ParamPrompt = { names: string[]; values: Record<string, string>; resolve: (v: Record<string, string> | null) => void };
 
 interface SqlEditorProps {
   queryId: string;
@@ -137,7 +121,7 @@ interface SqlEditorProps {
   onChange: (value: string) => void;
   connectionId: string | null;
   connectionName: string;
-  onQueryResult: (result: import("../../types/database").MultiQueryResult | null) => void;
+  onQueryResult: (result: MultiQueryResult | null, executedSql?: string) => void;
   onQueryError: (error: DbError | null) => void;
   onExecutingChange: (executing: boolean) => void;
   onExplainResult: (result: ExplainResult | null) => void;
@@ -145,6 +129,8 @@ interface SqlEditorProps {
   isLargeFile?: boolean;
   engine?: DatabaseEngine;
   initialDatabase?: string;
+  /** Kolor polaczenia (nazwa z palety) — pasek nad edytorem */
+  color?: string;
 }
 
 export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor({
@@ -161,6 +147,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   isLargeFile = false,
   engine,
   initialDatabase,
+  color,
 }, ref) {
   const { runSilent } = useTauriCommand();
   const { monacoTheme } = useTheme();
@@ -168,7 +155,10 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   // Track value to distinguish external changes (tab switch) from user typing
   const prevValueRef = useRef(value);
   const executeRef = useRef<() => void>(() => {});
+  const executeAllRef = useRef<() => void>(() => {});
   const explainRef = useRef<() => void>(() => {});
+  const [paramPrompt, setParamPrompt] = useState<ParamPrompt | null>(null);
+  const paramPromptOpenRef = useRef(false);
   const engineRef = useRef(engine);
   engineRef.current = engine;
 
@@ -187,6 +177,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       if (editorRef.current) void formatEditorSql(editorRef.current, engineRef.current);
     },
     execute: () => executeRef.current(),
+    executeAll: () => executeAllRef.current(),
     explain: () => explainRef.current(),
   }));
 
@@ -202,9 +193,15 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
 
     editor.addAction({
       id: "execute-query",
-      label: "Execute Query",
+      label: "Execute Statement",
       keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter],
       run: () => executeRef.current(),
+    });
+    editor.addAction({
+      id: "execute-script",
+      label: "Execute Script",
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.Enter],
+      run: () => executeAllRef.current(),
     });
 
     if (!isLargeFile) {
@@ -224,171 +221,18 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
           if (editorRef.current && model !== editorRef.current.getModel()) {
             return { suggestions: [] };
           }
-
-          const textUntilPosition = model.getValueInRange({
-            startLineNumber: position.lineNumber,
-            startColumn: 1,
-            endLineNumber: position.lineNumber,
-            endColumn: position.column,
-          });
-          const wordMatch = textUntilPosition.match(/[\w.]*$/);
-          const wordLength = wordMatch?.[0]?.length ?? 0;
-          const range = {
-            startLineNumber: position.lineNumber,
-            endLineNumber: position.lineNumber,
-            startColumn: position.column - wordLength,
-            endColumn: position.column,
-          };
-
-          const cache = schemaCacheRef.current;
-          const suggestions: monacoNs.languages.CompletionItem[] = [];
-
-          // Helper: find table by bare name or schema.name
-          const findTable = (token: string): CachedTable | undefined => {
-            const lower = token.toLowerCase();
-            // Exact match "schema.table"
-            const exact = cache.tables.get(lower);
-            if (exact) return exact;
-            // Bare table name — find first match
-            for (const [, info] of cache.tables) {
-              if (info.name.toLowerCase() === lower) return info;
-            }
-            return undefined;
-          };
-
-          // After a dot: could be schema.table or table.column
-          const dotMatch = textUntilPosition.match(/([\w.]+)\.(\w*)$/);
-          if (dotMatch) {
-            const prefix = dotMatch[1];
-
-            // schema.table. → columns
-            const twoDotMatch = prefix.match(/^(\w+)\.(\w+)$/);
-            if (twoDotMatch) {
-              const key = `${twoDotMatch[1]}.${twoDotMatch[2]}`.toLowerCase();
-              const cached = cache.tables.get(key);
-              if (cached) {
-                for (const col of cached.columns) {
-                  suggestions.push({
-                    label: col.name,
-                    kind: monaco.languages.CompletionItemKind.Field,
-                    detail: `${col.data_type}${col.is_primary_key ? " (PK)" : ""}${col.is_nullable ? " NULL" : ""}`,
-                    insertText: col.name,
-                    range,
-                    sortText: String(col.ordinal_position).padStart(4, "0"),
-                  });
-                }
-                return { suggestions };
-              }
-            }
-
-            // table. → columns (bare table name lookup)
-            const cachedByName = findTable(prefix);
-            if (cachedByName) {
-              for (const col of cachedByName.columns) {
-                suggestions.push({
-                  label: col.name,
-                  kind: monaco.languages.CompletionItemKind.Field,
-                  detail: `${col.data_type}${col.is_primary_key ? " (PK)" : ""}${col.is_nullable ? " NULL" : ""}`,
-                  insertText: col.name,
-                  range,
-                  sortText: String(col.ordinal_position).padStart(4, "0"),
-                });
-              }
-              return { suggestions };
-            }
-
-            // schema. → tables in that schema
-            const schemaName = prefix.toLowerCase();
-            if (cache.schemas.some((s) => s.toLowerCase() === schemaName)) {
-              for (const [, info] of cache.tables) {
-                if (info.schema.toLowerCase() === schemaName) {
-                  suggestions.push({
-                    label: info.name,
-                    kind: monaco.languages.CompletionItemKind.Class,
-                    detail: info.schema,
-                    insertText: info.name,
-                    range,
-                  });
-                }
-              }
-              return { suggestions };
-            }
-
-            // alias. → columns of aliased table (e.g. FROM users u → u.)
-            const aliases = extractAliases(model.getValue());
-            const aliasedTable = aliases.get(prefix.toLowerCase());
-            if (aliasedTable) {
-              const cachedByAlias = findTable(aliasedTable);
-              if (cachedByAlias) {
-                for (const col of cachedByAlias.columns) {
-                  suggestions.push({
-                    label: col.name,
-                    kind: monaco.languages.CompletionItemKind.Field,
-                    detail: `${col.data_type}${col.is_primary_key ? " (PK)" : ""}${col.is_nullable ? " NULL" : ""}`,
-                    insertText: col.name,
-                    range,
-                    sortText: String(col.ordinal_position).padStart(4, "0"),
-                  });
-                }
-                return { suggestions };
-              }
-            }
-          }
-
-          // After FROM/JOIN/INTO/UPDATE — suggest schema.table
-          const afterFromJoin = /\b(?:FROM|JOIN|INTO|UPDATE)\s+[\w.]*$/i.test(textUntilPosition);
-          if (afterFromJoin) {
-            for (const [, info] of cache.tables) {
-              const qualified = `${info.schema}.${info.name}`;
-              suggestions.push({
-                label: qualified,
-                kind: monaco.languages.CompletionItemKind.Class,
-                detail: info.schema,
-                insertText: qualified,
-                range,
-              });
-            }
-            return { suggestions };
-          }
-
-          // Default: schema.tables + schemas + keywords
-          for (const [, info] of cache.tables) {
-            const qualified = `${info.schema}.${info.name}`;
-            suggestions.push({
-              label: qualified,
-              kind: monaco.languages.CompletionItemKind.Class,
-              detail: info.schema,
-              insertText: qualified,
-              range,
-              sortText: "0_" + qualified,
-            });
-          }
-          for (const schema of cache.schemas) {
-            suggestions.push({
-              label: schema,
-              kind: monaco.languages.CompletionItemKind.Module,
-              insertText: schema,
-              range,
-              sortText: "1_" + schema,
-            });
-          }
-          for (const kw of SQL_KEYWORDS) {
-            suggestions.push({
-              label: kw,
-              kind: monaco.languages.CompletionItemKind.Keyword,
-              insertText: kw,
-              range,
-              sortText: "2_" + kw,
-            });
-          }
-          return { suggestions };
+          return provideSqlCompletions(
+            { monaco, cache: schemaCacheRef.current, engine: engineRef.current },
+            model,
+            position
+          );
         },
       });
     }
   }, [isLargeFile]);
 
   // --- Autocomplete: database selector + schema metadata loading ---
-  const schemaCacheRef = useRef<SchemaCache>({ tables: new Map(), schemas: [] });
+  const schemaCacheRef = useRef<SchemaCache>(emptySchemaCache());
   const completionDisposableRef = useRef<monacoNs.IDisposable | null>(null);
   const monacoRef = useRef<typeof monacoNs | null>(null);
 
@@ -398,7 +242,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   // Load database list when connectionId changes
   useEffect(() => {
     // Immediately clear stale cache from previous connection
-    schemaCacheRef.current = { tables: new Map(), schemas: [] };
+    schemaCacheRef.current = emptySchemaCache();
 
     if (!connectionId || isLargeFile) {
       setDatabases([]);
@@ -428,15 +272,14 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   // Load schema metadata when selectedDb changes
   useEffect(() => {
     // Immediately clear so stale suggestions don't linger during async load
-    schemaCacheRef.current = { tables: new Map(), schemas: [] };
+    const cache = emptySchemaCache();
+    schemaCacheRef.current = cache;
 
     if (!connectionId || !selectedDb || isLargeFile) {
       return;
     }
     let cancelled = false;
-    loadSchemaMetadata(connectionId, selectedDb, runSilent).then((cache) => {
-      if (!cancelled) schemaCacheRef.current = cache;
-    });
+    void loadSchemaMetadata(connectionId, selectedDb, runSilent, cache, () => cancelled);
     return () => { cancelled = true; };
   }, [connectionId, selectedDb, isLargeFile, runSilent]);
 
@@ -451,21 +294,71 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   const selectedDbRef = useRef(selectedDb);
   selectedDbRef.current = selectedDb;
 
-  const handleExecute = useCallback(async () => {
+  /** SQL do uruchomienia: zaznaczenie > (tryb "statement") zapytanie pod kursorem > caly dokument.
+   *  Uruchamiany fragment jest na chwile podswietlany. Parametry :name — okno z wartosciami. */
+  const resolveQuery = useCallback(async (mode: "statement" | "all"): Promise<string | null> => {
+    const editor = editorRef.current;
+    const model = editor?.getModel();
+    if (!editor || !model) return null;
+
+    const selection = editor.getSelection();
+    let text: string;
+    let range: monacoNs.IRange | null = null;
+    if (selection && !selection.isEmpty()) {
+      text = model.getValueInRange(selection);
+      range = selection;
+    } else if (mode === "all" || isLargeFile) {
+      text = model.getValue();
+    } else {
+      const full = model.getValue();
+      const statements = splitStatements(full, engineRef.current, { blankLineSeparates: getBlankLineSeparates() });
+      const st = statementAt(statements, model.getOffsetAt(editor.getPosition() ?? { lineNumber: 1, column: 1 }));
+      if (!st) return null;
+      text = full.slice(st.start, st.sendEnd);
+      const a = model.getPositionAt(st.start);
+      const b = model.getPositionAt(st.sendEnd);
+      range = { startLineNumber: a.lineNumber, startColumn: a.column, endLineNumber: b.lineNumber, endColumn: b.column };
+    }
+    if (!text.trim()) return null;
+
+    if (range) {
+      const deco = editor.createDecorationsCollection([
+        { range, options: { className: "executed-range-flash" } },
+      ]);
+      window.setTimeout(() => deco.clear(), 700);
+    }
+
+    if (getParamsEnabled() && !isLargeFile) {
+      const tokens = lexSql(text, engineRef.current);
+      const names = findParams(text, tokens);
+      if (names.length > 0) {
+        if (paramPromptOpenRef.current) return null; // okno juz otwarte (np. drugi klik Run)
+        paramPromptOpenRef.current = true;
+        const remembered = loadParamValues();
+        const values = await new Promise<Record<string, string> | null>((resolve) => {
+          setParamPrompt({
+            names,
+            values: Object.fromEntries(names.map((n) => [n, remembered[n] ?? ""])),
+            resolve,
+          });
+        });
+        setParamPrompt(null);
+        paramPromptOpenRef.current = false;
+        editor.focus();
+        if (!values) return null;
+        saveParamValues(values);
+        text = substituteParams(text, tokens, values);
+      }
+    }
+    return text.trim();
+  }, [isLargeFile]);
+
+  const runQuery = useCallback(async (mode: "statement" | "all") => {
     if (!connectionId) {
       onRequestConnect();
       return;
     }
-
-    const editor = editorRef.current;
-    if (!editor) return;
-
-    const selection = editor.getSelection();
-    const selectedText = selection && !selection.isEmpty()
-      ? editor.getModel()?.getValueInRange(selection)?.trim()
-      : undefined;
-    const queryText = selectedText || editor.getValue().trim();
-
+    const queryText = await resolveQuery(mode);
     if (!queryText) return;
 
     onExecutingChange(true);
@@ -478,29 +371,23 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
         "executeQuery",
         () => executeQuery(connectionId, queryId, queryText, selectedDbRef.current ?? null)
       );
-      onQueryResult(result);
+      onQueryResult(result, queryText);
     } catch (e) {
       onQueryError(normalizeError(e, "Query failed"));
     } finally {
       onExecutingChange(false);
     }
-  }, [connectionId, queryId, onQueryResult, onQueryError, onExplainResult, onExecutingChange, runSilent]);
+  }, [connectionId, queryId, resolveQuery, onQueryResult, onQueryError, onExplainResult, onExecutingChange, onRequestConnect, runSilent]);
+
+  const handleExecute = useCallback(() => runQuery("statement"), [runQuery]);
+  const handleExecuteAll = useCallback(() => runQuery("all"), [runQuery]);
 
   const handleExplain = useCallback(async () => {
     if (!connectionId) {
       onRequestConnect();
       return;
     }
-
-    const editor = editorRef.current;
-    if (!editor) return;
-
-    const selection = editor.getSelection();
-    const selectedText = selection && !selection.isEmpty()
-      ? editor.getModel()?.getValueInRange(selection)?.trim()
-      : undefined;
-    const queryText = selectedText || editor.getValue().trim();
-
+    const queryText = await resolveQuery("statement");
     if (!queryText) return;
 
     onExecutingChange(true);
@@ -519,9 +406,10 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
     } finally {
       onExecutingChange(false);
     }
-  }, [connectionId, onQueryResult, onQueryError, onExplainResult, onExecutingChange, onRequestConnect, runSilent]);
+  }, [connectionId, resolveQuery, onQueryResult, onQueryError, onExplainResult, onExecutingChange, onRequestConnect, runSilent]);
 
   executeRef.current = handleExecute;
+  executeAllRef.current = handleExecuteAll;
   explainRef.current = handleExplain;
 
 
@@ -546,13 +434,18 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "F5") {
       e.preventDefault();
-      handleExecute();
+      handleExecuteAll();
     }
   };
 
+  const colorHex = connectionColorHex(color);
+
   return (
-    <div className="h-full flex flex-col bg-bg-primary" onKeyDown={handleKeyDown}>
-      <div className="h-9 flex items-center px-3 border-b border-border shrink-0 gap-1.5 text-xs select-none">
+    <div className="h-full flex flex-col bg-bg-primary relative" onKeyDown={handleKeyDown}>
+      <div
+        className="h-9 flex items-center px-3 border-b border-border shrink-0 gap-1.5 text-xs select-none"
+        style={colorHex ? { boxShadow: `inset 0 2px 0 ${colorHex}`, background: `color-mix(in srgb, ${colorHex} 7%, transparent)` } : undefined}
+      >
         <EngineBadge engine={engine} size={16} dimmed={!connectionId} />
         <span className={connectionId ? "text-text-primary font-medium" : "text-text-muted"}>
           {connectionName}
@@ -587,9 +480,9 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
             </span>
           )}
           <span>
-            <kbd className="font-sans text-text-secondary">Ctrl+Enter</kbd> run
+            <kbd className="font-sans text-text-secondary">Ctrl+Enter</kbd> statement
             <span className="mx-1.5 opacity-50">·</span>
-            selection runs partially
+            <kbd className="font-sans text-text-secondary">F5</kbd> script
           </span>
         </span>
       </div>
@@ -635,6 +528,53 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
           }}
         />
       </div>
+
+      {paramPrompt && <ParamsDialog prompt={paramPrompt} />}
     </div>
   );
 }));
+
+/** Okno wartosci parametrow :name. Wartosc wstawiana do SQL 1:1 — tekst w apostrofach, liczby bez. */
+function ParamsDialog({ prompt }: { prompt: ParamPrompt }) {
+  const [values, setValues] = useState(prompt.values);
+  const submit = () => prompt.resolve(values);
+  const cancel = () => prompt.resolve(null);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/40 flex items-start justify-center pt-[15vh]"
+      onMouseDown={(e) => { if (e.target === e.currentTarget) cancel(); }}
+      onKeyDown={(e) => {
+        e.stopPropagation(); // F5 itp. nie dociera do edytora
+        if (e.key === "Escape") { e.preventDefault(); cancel(); }
+        // Enter w polu = Run; na przyciskach zostaje domyslna akcja przycisku
+        if (e.key === "Enter" && e.target instanceof HTMLInputElement) { e.preventDefault(); submit(); }
+      }}
+    >
+      <div role="dialog" aria-modal="true" aria-labelledby="params-title" className="bg-bg-secondary border border-border rounded-xl shadow-2xl w-[440px] p-5">
+        <h2 id="params-title" className="text-sm font-semibold text-text-primary">Query parameters</h2>
+        <p className="text-[11px] text-text-muted mt-1 mb-4">
+          Values are inserted into SQL as typed — quote text yourself: <code className="font-mono">'abc'</code>, <code className="font-mono">42</code>, <code className="font-mono">NULL</code>.
+        </p>
+        <div className="space-y-2.5 max-h-[50vh] overflow-y-auto">
+          {prompt.names.map((name, i) => (
+            <label key={name} className="flex items-center gap-3">
+              <span className="w-32 shrink-0 font-mono text-xs text-text-secondary truncate" title={`:${name}`}>:{name}</span>
+              <input
+                autoFocus={i === 0}
+                value={values[name] ?? ""}
+                onChange={(e) => setValues((v) => ({ ...v, [name]: e.target.value }))}
+                onFocus={(e) => e.currentTarget.select()}
+                className="flex-1 px-2.5 py-1.5 bg-bg-primary border border-border rounded-md text-text-primary text-xs font-mono focus:border-accent focus:outline-none"
+              />
+            </label>
+          ))}
+        </div>
+        <div className="flex justify-end gap-2 mt-5">
+          <button onClick={cancel} className="px-3 py-1.5 text-xs rounded-md text-text-secondary hover:bg-bg-elevated cursor-pointer">Cancel</button>
+          <button onClick={submit} className="px-3 py-1.5 text-xs rounded-md bg-accent text-on-accent hover:bg-accent-hover cursor-pointer">Run</button>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -56,6 +56,18 @@ pub struct ColumnInfo {
     pub ordinal_position: i32,
 }
 
+/// Klucz obcy: `schema.table(columns)` -> `ref_schema.ref_table(ref_columns)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForeignKeyInfo {
+    pub name: String,
+    pub schema: String,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub ref_schema: String,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutineInfo {
     pub name: String,
@@ -120,6 +132,9 @@ pub struct SavedConnectionConfig {
     pub connection_string: String,
     pub display_name: String,
     pub ssh_tunnel: Option<SshTunnelConfig>,
+    /// Kolor polaczenia (np. "red" dla produkcji) — nazwa z palety frontendu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     /// Tylko w pliku workspace.json: hasla sa w systemowym keyringu, a
     /// `connection_string`/`ssh_tunnel` w pliku maja je wyciete.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -1,7 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { useTheme, type ThemeName } from "../../hooks/useTheme";
 import { MONACO_THEMES } from "../../themes/monacoThemes";
-import { MAX_ROWS_OPTIONS, formatRowLimit, getMaxRows, setMaxRows } from "../../utils/querySettings";
+import {
+  MAX_ROWS_OPTIONS,
+  formatRowLimit,
+  getBlankLineSeparates,
+  getMaxRows,
+  getParamsEnabled,
+  setBlankLineSeparates,
+  setMaxRows,
+  setParamsEnabled,
+} from "../../utils/querySettings";
+import { SnippetsModal } from "./SnippetsModal";
 
 interface SettingsModalProps {
   onClose: () => void;
@@ -17,16 +27,20 @@ const UI_THEMES: { id: ThemeName; label: string; swatch: string }[] = [
 export function SettingsModal({ onClose }: SettingsModalProps) {
   const { theme, setTheme, monacoTheme, setMonacoTheme } = useTheme();
   const [maxRows, setMaxRowsState] = useState(getMaxRows);
+  const [blankLine, setBlankLine] = useState(getBlankLineSeparates);
+  const [paramsOn, setParamsOn] = useState(getParamsEnabled);
+  const [showSnippets, setShowSnippets] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   const titleId = "settings-modal-title";
 
   useEffect(() => {
+    if (showSnippets) return; // Esc zamyka najpierw okno snippetow
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, showSnippets]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -60,6 +74,7 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
   }, []);
 
   return (
+    <>
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[2px]"
       onClick={(e) => {
@@ -156,8 +171,47 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
               Larger results are cut off. Unlimited can freeze the app on huge tables.
             </p>
           </div>
+
+          {/* Editor behaviour */}
+          <div>
+            <label className="block text-text-secondary text-xs font-medium mb-2">Query editor</label>
+            <div className="space-y-2.5">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 accent-[var(--color-accent)] cursor-pointer"
+                  checked={blankLine}
+                  onChange={(e) => { setBlankLine(e.target.checked); setBlankLineSeparates(e.target.checked); }}
+                />
+                <span>
+                  <span className="block text-xs text-text-primary">Blank line separates statements</span>
+                  <span className="block text-[11px] text-text-muted">Ctrl+Enter runs the statement at the cursor, delimited by <code className="font-mono">;</code>, GO and blank lines.</span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 accent-[var(--color-accent)] cursor-pointer"
+                  checked={paramsOn}
+                  onChange={(e) => { setParamsOn(e.target.checked); setParamsEnabled(e.target.checked); }}
+                />
+                <span>
+                  <span className="block text-xs text-text-primary">Ask for <code className="font-mono">:name</code> parameters</span>
+                  <span className="block text-[11px] text-text-muted">Before running, prompt for values of <code className="font-mono">:param</code> placeholders.</span>
+                </span>
+              </label>
+              <button
+                onClick={() => setShowSnippets(true)}
+                className="px-3 py-1.5 text-xs rounded-md border border-border bg-bg-primary text-text-secondary hover:border-text-muted cursor-pointer"
+              >
+                Manage snippets…
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
+    {showSnippets && <SnippetsModal onClose={() => setShowSnippets(false)} />}
+    </>
   );
 }

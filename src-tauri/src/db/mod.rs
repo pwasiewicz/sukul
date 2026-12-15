@@ -6,6 +6,32 @@ pub mod types;
 use async_trait::async_trait;
 use types::*;
 
+/// Sklada wiersze "jedna para kolumn na wiersz" (posortowane po kluczu) w klucze obce.
+/// Krotka: (constraint, schema, table, column, ref_schema, ref_table, ref_column).
+pub(crate) fn group_foreign_keys(
+    rows: impl IntoIterator<Item = (String, String, String, String, String, String, String)>,
+) -> Vec<ForeignKeyInfo> {
+    let mut out: Vec<ForeignKeyInfo> = Vec::new();
+    for (name, schema, table, col, ref_schema, ref_table, ref_col) in rows {
+        match out.last_mut() {
+            Some(last) if last.name == name && last.schema == schema && last.table == table => {
+                last.columns.push(col);
+                last.ref_columns.push(ref_col);
+            }
+            _ => out.push(ForeignKeyInfo {
+                name,
+                schema,
+                table,
+                columns: vec![col],
+                ref_schema,
+                ref_table,
+                ref_columns: vec![ref_col],
+            }),
+        }
+    }
+    out
+}
+
 #[async_trait]
 pub trait DatabaseBackend: Send + Sync {
     async fn test_connection(connection_string: &str) -> Result<(), DbError>
@@ -52,6 +78,13 @@ pub trait DatabaseBackend: Send + Sync {
         database: &str,
         schema: &str,
     ) -> Result<Vec<RoutineInfo>, DbError>;
+
+    /// Klucze obce tabel w schemacie (do podpowiedzi JOIN ... ON).
+    async fn get_foreign_keys(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Result<Vec<ForeignKeyInfo>, DbError>;
 
     async fn get_routine_definition(
         &self,

@@ -424,6 +424,42 @@ impl DatabaseBackend for MssqlBackend {
             .collect())
     }
 
+    async fn get_foreign_keys(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Result<Vec<ForeignKeyInfo>, DbError> {
+        let mut guard = self.meta_client().await?;
+        let client = guard.as_mut().expect("meta client");
+        let query = format!(
+            "SELECT fk.name, s.name, t.name, c.name, rs.name, rt.name, rc.name \
+             FROM {db}.sys.foreign_keys fk \
+             JOIN {db}.sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
+             JOIN {db}.sys.tables t ON t.object_id = fk.parent_object_id \
+             JOIN {db}.sys.schemas s ON s.schema_id = t.schema_id \
+             JOIN {db}.sys.columns c ON c.object_id = fkc.parent_object_id AND c.column_id = fkc.parent_column_id \
+             JOIN {db}.sys.tables rt ON rt.object_id = fk.referenced_object_id \
+             JOIN {db}.sys.schemas rs ON rs.schema_id = rt.schema_id \
+             JOIN {db}.sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id \
+             WHERE s.name = @P1 \
+             ORDER BY t.name, fk.name, fkc.constraint_column_id",
+            db = quote_ident(database)
+        );
+        let schema_owned = schema.to_string();
+        let rows = client
+            .query(query, &[&schema_owned])
+            .await
+            .map_err(|e| self.meta_err(e))?
+            .into_first_result()
+            .await
+            .map_err(|e| self.meta_err(e))?;
+
+        let s = |r: &tiberius::Row, i: usize| r.get::<&str, _>(i).unwrap_or("").to_string();
+        Ok(super::group_foreign_keys(rows.iter().map(|r| {
+            (s(r, 0), s(r, 1), s(r, 2), s(r, 3), s(r, 4), s(r, 5), s(r, 6))
+        })))
+    }
+
     async fn get_routine_definition(
         &self,
         database: &str,

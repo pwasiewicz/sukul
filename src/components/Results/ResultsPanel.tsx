@@ -1,4 +1,5 @@
-import { memo, useState, useEffect, useRef, lazy, Suspense, type ReactNode } from "react";
+import { memo, useState, useEffect, useMemo, useRef, lazy, Suspense, type ReactNode } from "react";
+import { guessSourceTables } from "../../utils/sqlLexer";
 import { ListIcon, MessageIcon, PlanIcon, ChevronRightIcon } from "../ui/Icons";
 import type { QueryResult, DbError, ExplainResult, DatabaseEngine } from "../../types/database";
 import { ResultsGrid } from "./ResultsGrid";
@@ -14,6 +15,8 @@ interface ResultsPanelProps {
   totalExecutionTimeMs: number;
   error: DbError | null;
   explainResult?: ExplainResult | null;
+  /** Uruchomiony SQL — do zgadniecia tabeli przy Copy as INSERT */
+  executedSql?: string;
   engine?: DatabaseEngine;
   isLoading: boolean;
   onCancel?: () => void;
@@ -27,11 +30,16 @@ export const ResultsPanel = memo(function ResultsPanel({
   totalExecutionTimeMs,
   error,
   explainResult,
+  executedSql,
   engine,
   isLoading,
   onCancel,
   isCancelling = false,
 }: ResultsPanelProps) {
+  const sourceTables = useMemo(
+    () => (results && executedSql ? guessSourceTables(executedSql, engine, results.length) : []),
+    [results, executedSql, engine]
+  );
   const [activeTab, setActiveTab] = useState<BottomTab>("results");
   const [collapsedSections, setCollapsedSections] = useState<Set<number>>(new Set());
 
@@ -92,6 +100,8 @@ export const ResultsPanel = memo(function ResultsPanel({
           results && hasMultipleResults ? (
             <StackedResults
               results={results}
+              sourceTables={sourceTables}
+              engine={engine}
               collapsedSections={collapsedSections}
               onToggleSection={toggleSection}
               isLoading={isLoading}
@@ -101,6 +111,8 @@ export const ResultsPanel = memo(function ResultsPanel({
           ) : (
             <ResultsGrid
               result={results?.[0] ?? null}
+              engine={engine}
+              sourceTable={sourceTables[0] ?? null}
               isLoading={isLoading}
               onCancel={onCancel}
               isCancelling={isCancelling}
@@ -159,6 +171,8 @@ function PanelTab({
 
 interface StackedResultsProps {
   results: QueryResult[];
+  sourceTables: (string | null)[];
+  engine?: DatabaseEngine;
   collapsedSections: Set<number>;
   onToggleSection: (index: number) => void;
   isLoading: boolean;
@@ -168,6 +182,8 @@ interface StackedResultsProps {
 
 function StackedResults({
   results,
+  sourceTables,
+  engine,
   collapsedSections,
   onToggleSection,
   isLoading,
@@ -210,6 +226,8 @@ function StackedResults({
                 ) : (
                   <ResultsGrid
                     result={result}
+                    engine={engine}
+                    sourceTable={sourceTables[i] ?? null}
                     isLoading={i === 0 && isLoading}
                     onCancel={i === 0 ? onCancel : undefined}
                     isCancelling={i === 0 ? isCancelling : false}

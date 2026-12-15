@@ -28,6 +28,14 @@ export const PlayIcon = (p: IconProps) => (
   </Svg>
 );
 
+/** Uruchom caly skrypt: dwa trojkaty */
+export const PlayAllIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3.5 5v14l9-7z" fill="currentColor" stroke="none" />
+    <path d="M12 5v14l9-7z" fill="currentColor" stroke="none" />
+  </Svg>
+);
+
 export const StopIcon = (p: IconProps) => (
   <Svg {...p}>
     <rect x="5.5" y="5.5" width="13" height="13" rx="2" fill="currentColor" stroke="none" />

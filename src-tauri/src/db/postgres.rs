@@ -397,6 +397,36 @@ impl DatabaseBackend for PostgresBackend {
             .collect())
     }
 
+    async fn get_foreign_keys(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Result<Vec<ForeignKeyInfo>, DbError> {
+        let client = self.client_for_db(database).await?;
+        let rows = client
+            .query(
+                "SELECT con.conname::text, ns.nspname::text, cl.relname::text, a.attname::text, \
+                        fns.nspname::text, fcl.relname::text, fa.attname::text \
+                 FROM pg_constraint con \
+                 JOIN pg_class cl ON cl.oid = con.conrelid \
+                 JOIN pg_namespace ns ON ns.oid = cl.relnamespace \
+                 JOIN pg_class fcl ON fcl.oid = con.confrelid \
+                 JOIN pg_namespace fns ON fns.oid = fcl.relnamespace \
+                 CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(col, fcol, ord) \
+                 JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.col \
+                 JOIN pg_attribute fa ON fa.attrelid = con.confrelid AND fa.attnum = k.fcol \
+                 WHERE con.contype = 'f' AND ns.nspname = $1 \
+                 ORDER BY cl.relname, con.conname, k.ord",
+                &[&schema],
+            )
+            .await
+            .map_err(map_query_error)?;
+
+        Ok(super::group_foreign_keys(rows.iter().map(|r| {
+            (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6))
+        })))
+    }
+
     async fn get_routine_definition(
         &self,
         database: &str,

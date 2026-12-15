@@ -303,6 +303,30 @@ impl DatabaseBackend for MysqlBackend {
             .collect())
     }
 
+    async fn get_foreign_keys(
+        &self,
+        _database: &str,
+        schema: &str,
+    ) -> Result<Vec<ForeignKeyInfo>, DbError> {
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let rows: Vec<mysql_async::Row> = conn
+            .exec(
+                "SELECT CONSTRAINT_NAME, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, \
+                 REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+                 FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE \
+                 WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
+                 ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+                (schema,),
+            )
+            .await
+            .map_err(map_mysql_error)?;
+
+        let s = |r: &mysql_async::Row, i: usize| r.get::<String, _>(i).unwrap_or_default();
+        Ok(super::group_foreign_keys(rows.iter().map(|r| {
+            (s(r, 0), s(r, 1), s(r, 2), s(r, 3), s(r, 4), s(r, 5), s(r, 6))
+        })))
+    }
+
     async fn get_routine_definition(
         &self,
         _database: &str,

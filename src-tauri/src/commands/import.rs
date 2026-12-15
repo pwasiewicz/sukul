@@ -235,6 +235,13 @@ pub async fn import_dbeaver(
             continue;
         }
 
+        // Typ polaczenia DBeavera (prod/test/dev) -> kolor
+        let color = match config.get("type").and_then(|v| v.as_str()) {
+            Some("prod") => Some("red".to_string()),
+            Some("test") => Some("orange".to_string()),
+            _ => None,
+        };
+
         // Get display name
         let display_name = conn
             .get("name")
@@ -258,6 +265,7 @@ pub async fn import_dbeaver(
             connection_string,
             display_name,
             ssh_tunnel: None,
+            color,
             secrets_in_keyring: false,
         });
     }

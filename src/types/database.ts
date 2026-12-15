@@ -30,6 +30,16 @@ export interface ColumnInfo {
   ordinal_position: number;
 }
 
+export interface ForeignKeyInfo {
+  name: string;
+  schema: string;
+  table: string;
+  columns: string[];
+  ref_schema: string;
+  ref_table: string;
+  ref_columns: string[];
+}
+
 export type DatabaseEngine = "postgres" | "mssql" | "mysql";
 
 export interface SshTunnelConfig {
@@ -55,6 +65,8 @@ export interface SavedConnectionConfig {
   connection_string: string;
   display_name: string;
   ssh_tunnel?: SshTunnelConfig;
+  /** Nazwa koloru z palety (utils/connectionColors.ts), np. "red" dla produkcji. */
+  color?: string;
 }
 
 export interface WorkspaceFolder {
@@ -101,6 +113,8 @@ export interface EditorTab {
   filePath?: string;
   initialDatabase?: string;
   sqlContent: string;
+  /** SQL ostatnio uruchomiony w karcie (do zgadniecia tabeli przy Copy as INSERT). */
+  executedSql?: string;
   queryResults: QueryResult[] | null;
   queryError: DbError | null;
   explainResult: ExplainResult | null;
@@ -136,5 +150,6 @@ export interface DbTreeNode {
     isPrimaryKey?: boolean;
     isConnected?: boolean;
     routineType?: string;
+    color?: string;
   };
 }

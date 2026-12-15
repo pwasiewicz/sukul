@@ -7,6 +7,9 @@ import type {
   ColumnInfo,
   RoutineInfo,
   SavedConnectionConfig,
+  ForeignKeyInfo,
+  ColumnMeta,
+  DatabaseEngine,
 } from "../types/database";
 import { getMaxRows } from "../utils/querySettings";
 
@@ -103,6 +106,14 @@ export async function getRoutines(
   return invoke<RoutineInfo[]>("get_routines", { connectionId, database, schema });
 }
 
+export async function getForeignKeys(
+  connectionId: string,
+  database: string,
+  schema: string
+): Promise<ForeignKeyInfo[]> {
+  return invoke<ForeignKeyInfo[]>("get_foreign_keys", { connectionId, database, schema });
+}
+
 export async function getRoutineDefinition(
   connectionId: string,
   database: string,
@@ -135,4 +146,17 @@ export async function fileSize(path: string): Promise<number> {
 
 export async function importDbeaver(dataSourcesPath: string): Promise<SavedConnectionConfig[]> {
   return invoke<SavedConnectionConfig[]>("import_dbeaver", { dataSourcesPath });
+}
+
+export async function generateInsertSql(
+  engine: DatabaseEngine,
+  table: string,
+  columns: ColumnMeta[],
+  rows: unknown[][]
+): Promise<string> {
+  return invoke<string>("generate_insert_sql", { engine, table, columns, rows });
+}
+
+export async function exportXlsx(path: string, columns: ColumnMeta[], rows: unknown[][]): Promise<void> {
+  await invoke("export_xlsx", { path, columns, rows });
 }

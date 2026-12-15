@@ -286,3 +286,13 @@ body {
 .toast-exit {
   animation: toastOut 180ms ease-in forwards;
 }
+
+/* Fragment uruchomiony przez Ctrl+Enter — krotkie podswietlenie w Monaco */
+.executed-range-flash {
+  background-color: color-mix(in srgb, var(--color-accent) 22%, transparent);
+  animation: executed-range-fade 0.7s ease-out forwards;
+}
+@keyframes executed-range-fade {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}

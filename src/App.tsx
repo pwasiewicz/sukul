@@ -167,12 +167,20 @@ function AppInner() {
 
   const handleEditConnection = useCallback(
     async (workspaceId: string, config: SavedConnectionConfig) => {
+      const prevItem = workspace ? findWorkspaceItem(workspace.items, workspaceId) : null;
+      const prevConfig = prevItem?.kind === "Connection" ? prevItem.config : null;
+      // Zmiana tylko nazwy/koloru nie wymaga ponownego polaczenia
+      const sessionUnchanged =
+        !!prevConfig &&
+        prevConfig.engine === config.engine &&
+        prevConfig.connection_string === config.connection_string &&
+        JSON.stringify(prevConfig.ssh_tunnel ?? null) === JSON.stringify(config.ssh_tunnel ?? null);
       setWorkspace((prev) =>
         prev ? updateConnectionConfig(prev, workspaceId, config) : prev
       );
       // Disconnect active connection — config changed, stale session
       const runtimeId = activeConnections.get(workspaceId);
-      if (runtimeId) {
+      if (runtimeId && !sessionUnchanged) {
         try {
           await run("disconnect", () => disconnect(runtimeId));
         } catch (e) {
@@ -186,7 +194,7 @@ function AppInner() {
         setActiveConnectionId((prev) => (prev === runtimeId ? null : prev));
       }
     },
-    [activeConnections, run]
+    [activeConnections, run, workspace]
   );
 
   const handleAddFolder = useCallback(

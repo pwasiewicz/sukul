@@ -15,6 +15,7 @@ import {
   type ConnParams,
 } from "../../utils/connectionParams";
 import { ViewIcon } from "../ui/Icons";
+import { CONNECTION_COLORS } from "../../utils/connectionColors";
 
 type InputMode = "params" | "string";
 
@@ -98,6 +99,7 @@ export function ConnectionDialog({
   const [displayName, setDisplayName] = useState(
     editingConnection?.display_name ?? ""
   );
+  const [color, setColor] = useState<string | undefined>(editingConnection?.color);
   const [testing, setTesting] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -166,6 +168,7 @@ export function ConnectionDialog({
     connection_string: connectionString,
     display_name: displayName || `${engine}@${extractHost(connectionString)}`,
     ssh_tunnel: buildSshConfig(),
+    color,
   });
 
   const handleSave = () => {
@@ -243,16 +246,46 @@ export function ConnectionDialog({
           </div>
         </div>
 
-        {/* Display name */}
-        <div className="mb-4">
-          <label className="block text-text-secondary text-sm mb-1">Display Name (optional)</label>
-          <input
-            type="text"
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-            placeholder="My Database"
-            className="w-full px-3 py-2 bg-bg-primary border border-border rounded-md text-text-primary text-sm focus:border-accent focus:ring-2 focus:ring-accent/25 focus:outline-none"
-          />
+        {/* Display name + color */}
+        <div className="mb-4 flex gap-3 items-end">
+          <div className="flex-1 min-w-0">
+            <label className="block text-text-secondary text-sm mb-1">Display Name (optional)</label>
+            <input
+              type="text"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              placeholder="My Database"
+              className="w-full px-3 py-2 bg-bg-primary border border-border rounded-md text-text-primary text-sm focus:border-accent focus:ring-2 focus:ring-accent/25 focus:outline-none"
+            />
+          </div>
+          <div className="shrink-0">
+            <label className="block text-text-secondary text-sm mb-1">Color</label>
+            <div className="h-[38px] flex items-center gap-1.5" role="radiogroup" aria-label="Connection color">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!color}
+                title="No color"
+                onClick={() => setColor(undefined)}
+                className={`w-5 h-5 rounded-full border border-border bg-bg-primary cursor-pointer relative
+                  ${!color ? "ring-2 ring-offset-2 ring-offset-bg-secondary ring-text-muted" : ""}`}
+              >
+                <span className="absolute inset-0 m-auto w-[1.5px] h-4 bg-text-muted rotate-45" />
+              </button>
+              {CONNECTION_COLORS.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={color === c.id}
+                  title={c.label}
+                  onClick={() => setColor(c.id)}
+                  className={`w-5 h-5 rounded-full cursor-pointer ${color === c.id ? "ring-2 ring-offset-2 ring-offset-bg-secondary" : ""}`}
+                  style={{ backgroundColor: c.hex, ["--tw-ring-color" as string]: c.hex }}
+                />
+              ))}
+            </div>
+          </div>
         </div>
 
         {/* Connection: fields or raw string */}

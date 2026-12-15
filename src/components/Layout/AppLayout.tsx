@@ -15,6 +15,7 @@ import {
   FileIcon,
   FilePlusIcon,
   PlanIcon,
+  PlayAllIcon,
   PlayIcon,
   PlugIcon,
   PlusIcon,
@@ -26,6 +27,7 @@ import type { Workspace, SavedConnectionConfig, DbError, MultiQueryResult, Query
 import { useState, useCallback, useEffect, useRef } from "react";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { findWorkspaceItem } from "../../utils/workspace";
+import { connectionColorHex } from "../../utils/connectionColors";
 import { formatError, normalizeError } from "../../utils/errors";
 import { useToast } from "../ToastHost";
 import { useTabs } from "../../hooks/useTabs";
@@ -38,6 +40,8 @@ import {
   readFileRaw,
   writeFile,
 } from "../../api/tauri";
+
+const MAX_EXECUTED_SQL = 100_000;
 
 function formatDuration(ms: number): string {
   return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`;
@@ -152,12 +156,14 @@ export function AppLayout({
   const handleEditorChange = useCallback((_sql: string) => {}, []);
 
   const handleQueryResult = useCallback(
-    (result: MultiQueryResult | null) => {
-      console.log("[Sukul] handleQueryResult:", result?.results?.length ?? 0, "result set(s)", result);
+    (result: MultiQueryResult | null, executedSql?: string) => {
       const id = activeTabIdRef.current;
       if (id) updateTab(id, {
         queryResults: result?.results ?? null,
         totalExecutionTimeMs: result?.total_execution_time_ms ?? 0,
+        // Tylko krotki SQL — sluzy do zgadniecia tabeli (Copy as INSERT); skrypt z pliku nie bedzie
+        // trzymany drugi raz w stanie ani leksowany przy kazdej zmianie wynikow
+        executedSql: executedSql && executedSql.length <= MAX_EXECUTED_SQL ? executedSql : undefined,
       });
     },
     [updateTab]
@@ -266,7 +272,7 @@ export function AppLayout({
           () => executeQuery(connId, tabId, sql, database ?? null),
           { toastOnError: false }
         );
-        updateTab(tabId, { queryResults: result.results, totalExecutionTimeMs: result.total_execution_time_ms, isExecuting: false });
+        updateTab(tabId, { queryResults: result.results, totalExecutionTimeMs: result.total_execution_time_ms, isExecuting: false, executedSql: sql });
       } catch (e) {
         updateTab(tabId, { queryError: normalizeError(e, "Query failed"), isExecuting: false });
       }
@@ -583,6 +589,12 @@ export function AppLayout({
     const item = findWorkspaceItem(workspace.items, workspaceId);
     return item?.kind === "Connection" ? item.config.engine : undefined;
   };
+  const colorFor = (workspaceId: string) => {
+    const item = findWorkspaceItem(workspace.items, workspaceId);
+    return item?.kind === "Connection" ? item.config.color : undefined;
+  };
+  const tabColor = activeTab ? colorFor(activeTab.workspaceId) : undefined;
+  const tabColorHex = connectionColorHex(tabColor);
 
   const isExecuting = !!activeTab?.isExecuting;
 
@@ -608,7 +620,10 @@ export function AppLayout({
         {activeTab && (
           <>
             <div className="w-px h-5 bg-text-primary/10 mx-1.5" />
-            <div className="flex items-center gap-2 h-7 px-2 rounded-md text-[13px] min-w-0">
+            <div
+              className="flex items-center gap-2 h-7 px-2 rounded-md text-[13px] min-w-0"
+              style={tabColorHex ? { background: `color-mix(in srgb, ${tabColorHex} 22%, transparent)`, boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${tabColorHex} 55%, transparent)` } : undefined}
+            >
               <EngineBadge engine={tabEngine} size={18} dimmed={!tabConnectionId} />
               <span className="font-medium truncate max-w-[260px]">{tabConnectionName}</span>
               <span
@@ -626,10 +641,19 @@ export function AppLayout({
                 className="tool-btn pr-2.5"
                 onClick={() => sqlEditorRef.current?.execute?.()}
                 disabled={isExecuting}
-                title="Execute (Ctrl+Enter / F5)"
+                title="Run statement at cursor or selection (Ctrl+Enter)"
               >
                 <PlayIcon size={16} className="text-success" />
                 <span className="text-[13px]">Run</span>
+              </button>
+              <button
+                className="tool-btn pr-2.5"
+                onClick={() => (sqlEditorRef.current?.executeAll ?? sqlEditorRef.current?.execute)?.()}
+                disabled={isExecuting}
+                title="Run whole script (F5 / Ctrl+Shift+Enter)"
+              >
+                <PlayAllIcon size={16} className="text-success" />
+                <span className="text-[13px]">Script</span>
               </button>
               <button
                 className="tool-btn"
@@ -740,6 +764,7 @@ export function AppLayout({
                   {tabs.map((tab) => {
                     const isActive = tab.id === activeTabId;
                     const isConnected = activeConnections.has(tab.workspaceId);
+                    const colorHex = connectionColorHex(colorFor(tab.workspaceId));
                     return (
                       <div
                         key={tab.id}
@@ -753,6 +778,7 @@ export function AppLayout({
                           }
                         }}
                         title={tab.filePath ?? tab.title}
+                        style={colorHex ? { boxShadow: `inset 2px 0 0 ${colorHex}` } : undefined}
                       >
                         {tab.isExecuting ? (
                           <span className="w-3.5 h-3.5 flex items-center justify-center">
@@ -824,6 +850,7 @@ export function AppLayout({
                       isLargeFile={activeTab.isLargeFile}
                       engine={tabEngine}
                       initialDatabase={activeTab.initialDatabase}
+                      color={tabColor}
                     />
                   )}
                 </div>
@@ -839,6 +866,7 @@ export function AppLayout({
                   totalExecutionTimeMs={activeTab.totalExecutionTimeMs}
                   error={activeTab.queryError}
                   explainResult={activeTab.explainResult}
+                  executedSql={activeTab.executedSql}
                   engine={tabEngine}
                   isLoading={activeTab.isExecuting}
                   onCancel={tabConnectionId && activeTab.isExecuting ? handleCancelQuery : undefined}
@@ -911,6 +939,7 @@ export function AppLayout({
           </div>
         )}
         <div className="ml-auto flex items-center gap-4">
+          {tabColorHex && <span className="w-2 h-2 rounded-full" style={{ backgroundColor: tabColorHex }} />}
           {tabEngine && <span>{engineName(tabEngine)}</span>}
           <span className="flex items-center gap-1.5">
             <span className={`w-1.5 h-1.5 rounded-full ${activeConnections.size > 0 ? "bg-success" : "bg-text-muted"}`} />

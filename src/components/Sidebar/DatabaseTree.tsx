@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EngineBadge } from "../ui/EngineBadge";
+import { connectionColorHex } from "../../utils/connectionColors";
 import {
   ChevronRightIcon,
   ColumnIcon,
@@ -146,6 +147,7 @@ export const DatabaseTree = memo(function DatabaseTree({
             connectionId: runtimeId,
             engine: item.config.engine,
             isConnected,
+            color: item.config.color,
           },
         };
       });
@@ -942,6 +944,12 @@ function TreeNode({
         )}
         <NodeIcon node={node} />
         <NodeLabel node={node} />
+        {node.type === "server" && connectionColorHex(node.meta?.color) && (
+          <span
+            className="w-2 h-2 rounded-full shrink-0"
+            style={{ backgroundColor: connectionColorHex(node.meta?.color), opacity: node.meta?.isConnected ? 1 : 0.5 }}
+          />
+        )}
         {isCategory && node.children && node.children.length > 0 && (
           <span className="ml-auto pl-2 text-[11px] text-text-muted">{node.children.length}</span>
         )}

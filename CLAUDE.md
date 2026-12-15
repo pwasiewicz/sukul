@@ -16,21 +16,25 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - `db/postgres.rs` — `PostgresBackend`: `sessions` (dedykowany `Client` per karta), pula tylko na metadane/EXPLAIN + per-database pool cache (`client_for_db`), `parse_pg_config()` (sslmode/sslrootcert → TLS), `normalize_connection_string()` (.NET→PG), `parse_pg_kv`/`format_pg_kv`, `pg_value_to_json()`, `EwkbReader` (PostGIS EWKB→WKT), `running` (CancelToken per karta)
 - `db/mssql.rs` — `MssqlBackend`: tiberius, `sessions` (polaczenie per karta, `needs_reconnect`), `meta` (jedno cache'owane polaczenie na metadane), `fresh_client()` (KILL, EXPLAIN), natywne ADO.NET parsing
 - `db/mysql.rs` — `MysqlBackend`: mysql_async Pool, `sessions` (Conn per karta), URL i key-value (+ `SslMode`), database=schema, `running_connection_ids` (cancel tracking)
+- `sqlgen.rs` — SQL z wynikow (Copy as INSERT): `sql_literal()` wg silnika i typu kolumny (bool MSSQL=1/0, N'' w MSSQL, `\\` w MySQL, bytea/0x), niezalezne od polaczenia
 - `ssh_tunnel.rs` — local port forwarding via `russh`, weryfikacja klucza hosta (known_hosts, TOFU), `Drop` zamyka tunel, transparent rewrite connection string na `localhost:random_port`
 - `state.rs` — `AppState`: connections `HashMap<String, Arc<dyn DatabaseBackend>>` + tunnels `HashMap<String, SshTunnel>`
-- `commands/` — connection (z SSH, `open_tunnel()`), query (`execute_query` + `cancel_query` + `close_query_session`), schema (`get_routines`, `get_routine_definition`, `build_select_query`), export (`write_file`, `read_file`, `read_file_raw`), workspace (load/save JSON), import (DBeaver)
+- `commands/` — connection (z SSH, `open_tunnel()`), query (`execute_query` + `cancel_query` + `close_query_session`), schema (`get_routines`, `get_routine_definition`, `get_foreign_keys`, `build_select_query`), export (`write_file`, `read_file`, `read_file_raw`, `generate_insert_sql`, `export_xlsx` przez `rust_xlsxwriter`), workspace (load/save JSON), import (DBeaver, `type` prod/test → kolor)
 
 ### Frontend (`src/`)
 - `AppLayout.tsx` — layout w stylu IDE: pasek glowny (`bg-header`: File, polaczenie karty, Run/Explain/Stop przez `SqlEditorHandle.execute/explain`), pionowy pasek narzedzi (Explorer Alt+1), "wyspy" (`.island`) na tle `bg-app`, pasek statusu; reczny resize, `useTabs`, screenshot (html-to-image)
 - `ui/Icons.tsx` (ikony SVG, bez zaleznosci), `ui/EngineBadge.tsx` (plakietka PG/MS/MY + logo)
 - `TopMenu.tsx` — File menu: Open/Save/SaveAs/Format/Screenshot
-- `SqlEditor.tsx` — Monaco (uncontrolled, `forwardRef` → `SqlEditorHandle { getContent(), setContent?(), formatSql?(), execute?(), explain?() }`), autocomplete (CompletionItemProvider), pasek-breadcrumb z selektorem bazy
+- `SqlEditor.tsx` — Monaco (uncontrolled, `forwardRef` → `SqlEditorHandle { getContent(), setContent?(), formatSql?(), execute?(), executeAll?(), explain?() }`), `resolveQuery()` (zaznaczenie / zapytanie pod kursorem / calosc + okno parametrow `:name`), pasek-breadcrumb z selektorem bazy i kolorem polaczenia
+- `Editor/sqlCompletion.ts` — `provideSqlCompletions()`: kontekst z zapytania pod kursorem (aliasy, tabele z FROM/JOIN), kolumny, JOIN ... ON z kluczy obcych, funkcje (uzytkownika + wbudowane per silnik), snippety, slowa kluczowe per silnik. Tokeny cache'owane per `model.getVersionId()`; dokument >200 KB — analizowane okno ±50 KB wokol kursora
+- `utils/sqlLexer.ts` — wspolny lekser (stringi, komentarze, `$$`, `[x]`, `` `x` ``, `#` MySQL, GO, DELIMITER), `splitStatements()` (`;` poza BEGIN..END/CASE..END, GO, DELIMITER, opcjonalnie pusta linia), `statementAt()`, `findParams`/`substituteParams` (`:name`, nie `::`/`:=`), `guessSourceTable()`
+- `utils/snippets.ts` (snippety + zapamietane wartosci parametrow, localStorage), `utils/sqlKeywords.ts`, `utils/resultFormat.ts` (TSV/CSV/JSON/Markdown), `utils/connectionColors.ts` (paleta; w configu zapisywana nazwa koloru)
 - `PlainTextEditor.tsx` — virtual scrolling viewer dla plikow >50MB (read-only, offset-based)
-- `ResultsGrid.tsx` — plain `<table>`, `table-layout: fixed`, virtual scroll (spacer rows, `startIndex` skokowo co `SCROLL_STEP`), wiersze `GridRow` memo, zdarzenia komorek przez delegacje na `<tbody>` (`data-r`/`data-c`), resizable kolumny, cell interactions (double-click=copy, single-click=peek/JSON viewer, PPM=context menu)
+- `ResultsGrid.tsx` — plain `<table>`, `table-layout: fixed`, virtual scroll (spacer rows, `startIndex` skokowo co `SCROLL_STEP`), wiersze `GridRow` memo (zaznaczenie jako prymitywy `selFrom`/`selTo`), zdarzenia komorek przez delegacje na `<tbody>` (`data-r`/`data-c`/`data-rn`), resizable kolumny, zaznaczenie prostokatne (przeciaganie, Shift, naglowki, numery wierszy, strzalki), Copy as TSV/CSV/JSON/Markdown/INSERT, eksport CSV/JSON/XLSX, cell interactions (double-click=copy, single-click=peek/JSON viewer, PPM=context menu)
 - `ResultsPanel.tsx` — taby Results/Messages/Plan, stacked SSMS-style dla multi-result
 - `DatabaseTree.tsx` — workspace tree + schema browser (Tables/Views/Functions/Procedures), custom mouse DnD, context menu
 - `ConnectionDialog.tsx` — modal z SSH Tunnel sekcja; tryb "Parameters" (pola host/port/db/user/haslo/SSL) albo "Connection string". Pola skladane do stringa w `utils/connectionParams.ts` (PG: libpq key=value, a przy `;` w wartosci URL — backend bierze kazdy string PG z `;` za .NET; MSSQL: ADO.NET z '...'; MySQL: URL). Nieznane opcje → `extra` (bez strat); string nierozbieralny bez strat = zostaje tryb tekstowy. Zapisywany jest tylko connection string
-- `SettingsModal.tsx` — motyw UI (4) + motyw Monaco (11)
+- `SettingsModal.tsx` — motyw UI (4) + motyw Monaco (11), limit wierszy, przelaczniki edytora (pusta linia = separator, parametry `:name`), `SnippetsModal.tsx`
 - `hooks/` — `useTabs`, `useTauriCommand` (standaryzowane logi/bledy), `useTheme` (ThemeProvider + localStorage)
 - `constants/tauriCommands.ts` — centralny slownik `logPrefix`/`errorMessage`
 
@@ -110,6 +114,11 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - **IPC duze pliki**: `tauri::ipc::Response` (raw bytes) zamiast JSON — ~50% mniej peak memory
 - **Tresc karty zyje w edytorze** (wszystkie karty, nie tylko duze pliki): `onChange` NIE robi `setTabs` (re-render calego layoutu na kazdy klawisz). Do stanu przy `switchTab`, odczyt `sqlEditorRef.getContent()`, zapis z zewnatrz `setContent()` (executeEdits — zachowuje undo).
 
+## Gotchas — repo
+
+- **Mieszane konce linii**: czesc plikow ma CRLF (np. `src/App.tsx`, `commands/schema.rs`, `commands/export.rs`). Edycja skryptem (Python `open()` w trybie tekstowym) po cichu zamienia na LF i diff obejmuje caly plik — uzywac `newline=''`.
+- **Tauri: komendy bez `async` dzialaja w watku glownym** — ciezsza praca (generowanie SQL, eksport) jako `async`/`spawn_blocking`.
+
 ## Gotchas — tokio-postgres
 
 - NIE implementuje `FromSql<String>` dla UUID, TIMESTAMP, DATE, TIME, NUMERIC, BYTEA — kazdy typ wymaga explicit konwersji (`uuid::Uuid`, `chrono::*`, `rust_decimal::Decimal`, `Vec<u8>`)
@@ -158,7 +167,10 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 
 | Skrot | Akcja |
 |-------|-------|
-| Ctrl+Enter / F5 | Execute query |
+| Ctrl+Enter | Uruchom zaznaczenie albo zapytanie pod kursorem |
+| F5 / Ctrl+Shift+Enter | Uruchom caly skrypt (albo zaznaczenie) |
+| Ctrl+C / Ctrl+Shift+C (siatka) | Kopiuj zaznaczenie (TSV) / z naglowkami |
+| Ctrl+A (siatka) | Zaznacz caly wynik |
 | Ctrl+O | Otworz SQL |
 | Ctrl+S / Ctrl+Shift+S | Zapisz / Zapisz jako |
 | Shift+Alt+F | Formatuj SQL |
