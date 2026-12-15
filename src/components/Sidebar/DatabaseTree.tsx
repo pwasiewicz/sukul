@@ -1126,13 +1126,22 @@ function updateNodeChildren(
   id: string,
   children: DbTreeNode[]
 ): DbTreeNode[] {
-  return nodes.map((node) => {
+  // Kopiujemy tylko sciezke do zmienionego wezla — reszta zachowuje tozsamosc,
+  // dzieki czemu memo TreeRow nie przerysowuje calego poddrzewa po kazdym ladowaniu.
+  let changed = false;
+  const out = nodes.map((node) => {
     if (node.id === id) {
+      changed = true;
       return { ...node, children };
     }
     if (node.children) {
-      return { ...node, children: updateNodeChildren(node.children, id, children) };
+      const next = updateNodeChildren(node.children, id, children);
+      if (next !== node.children) {
+        changed = true;
+        return { ...node, children: next };
+      }
     }
     return node;
   });
+  return changed ? out : nodes;
 }

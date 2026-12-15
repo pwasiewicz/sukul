@@ -734,7 +734,7 @@ function NodeDetail({ node, totalCost }: { node: PlanNode; totalCost: number }) 
 
 // ==================== Insights strip ====================
 
-function Insights({
+const Insights = memo(function Insights({
   plan,
   hotspots,
   totalCost,
@@ -786,7 +786,7 @@ function Insights({
       ))}
     </div>
   );
-}
+});
 
 // ==================== Main component ====================
 
@@ -801,6 +801,8 @@ export const PlanViewer = memo(function PlanViewer({
   const [stmtIdx, setStmtIdx] = useState(0);
   const [showRaw, setShowRaw] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const plans = useMemo(() => {
@@ -873,6 +875,7 @@ export const PlanViewer = memo(function PlanViewer({
       if (!el || !ln) return;
       // Po wyrenderowaniu panelu szczegolow wysokosc kontenera sie zmienia
       requestAnimationFrame(() => {
+        const zoom = zoomRef.current;
         el.scrollTo({
           left: (ln.x + NODE_W / 2) * zoom - el.clientWidth / 2,
           top: (ln.y + NODE_H / 2) * zoom - el.clientHeight / 2,
@@ -880,7 +883,7 @@ export const PlanViewer = memo(function PlanViewer({
         });
       });
     },
-    [graph, zoom],
+    [graph],
   );
 
   if (isLoading) {
