@@ -133,6 +133,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 
 - `ColumnType::DatetimeOffsetn` (z `n`!), nie `DatetimeOffset`
 - `Config::from_ado_string()` — natywne parsowanie ADO.NET
+- **Windows auth** (`Integrated Security=true`): feature `winauth` tylko dla `cfg(windows)` (SSPI, biezace konto). Poza Windows `parse_mssql_config` odrzuca to z czytelnym bledem (tiberius po cichu zrobilby logowanie SQL z pustym loginem). Formularz: pole Authentication; `Trusted_Connection` parsowane jako integrated, skladane jako `Integrated Security=true`
 - `client.query()` wymaga `&mut self` → `Arc<Mutex<Client>>`
 - **SET nie persystuje** miedzy oddzielnymi `execute()`/`query()` — laczyc w jednym batchu
 - **MSSQL explain**: `SET STATISTICS XML ON` (nie SHOWPLAN_XML), w tym samym batchu. XML namespace → `element.localName` zamiast CSS selectors

@@ -227,6 +227,7 @@ export function ConnectionDialog({
                       port: prev.port === oldParams.port ? newParams.port : prev.port,
                       ssl: "",
                       trustCert: newParams.trustCert,
+                      integrated: false,
                       extra: [],
                     };
                   });
@@ -347,6 +348,20 @@ export function ConnectionDialog({
                   className={INPUT_CLASS}
                 />
               </div>
+              {engine === "mssql" && (
+                <div>
+                  <label className="block text-text-secondary text-xs mb-1">Authentication</label>
+                  <select
+                    value={params.integrated ? "windows" : "sql"}
+                    onChange={(e) => setParam("integrated", e.target.value === "windows")}
+                    className={`${INPUT_CLASS} cursor-pointer`}
+                  >
+                    <option value="sql">SQL Server authentication</option>
+                    <option value="windows">Windows authentication (current user)</option>
+                  </select>
+                </div>
+              )}
+              {!(engine === "mssql" && params.integrated) && (
               <div className="flex gap-3">
                 <div className="flex-1">
                   <label className="block text-text-secondary text-xs mb-1">User</label>
@@ -382,6 +397,7 @@ export function ConnectionDialog({
                   </div>
                 </div>
               </div>
+              )}
               <div className="flex gap-3 items-end">
                 <div className="flex-1">
                   <label className="block text-text-secondary text-xs mb-1">{SSL_LABEL[engine]}</label>

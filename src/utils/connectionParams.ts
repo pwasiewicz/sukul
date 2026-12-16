@@ -18,13 +18,15 @@ export interface ConnParams {
   ssl: string;
   /** Tylko MSSQL: TrustServerCertificate */
   trustCert: boolean;
+  /** Tylko MSSQL: Integrated Security (konto Windows, bez user/password) */
+  integrated: boolean;
   extra: [string, string][];
 }
 
 export const DEFAULT_PARAMS: Record<DatabaseEngine, ConnParams> = {
-  postgres: { host: "localhost", port: "5432", database: "postgres", user: "postgres", password: "", ssl: "", trustCert: false, extra: [] },
-  mssql: { host: "localhost", port: "1433", database: "master", user: "sa", password: "", ssl: "", trustCert: true, extra: [] },
-  mysql: { host: "localhost", port: "3306", database: "mysql", user: "root", password: "", ssl: "", trustCert: false, extra: [] },
+  postgres: { host: "localhost", port: "5432", database: "postgres", user: "postgres", password: "", ssl: "", trustCert: false, integrated: false, extra: [] },
+  mssql: { host: "localhost", port: "1433", database: "master", user: "sa", password: "", ssl: "", trustCert: true, integrated: false, extra: [] },
+  mysql: { host: "localhost", port: "3306", database: "mysql", user: "root", password: "", ssl: "", trustCert: false, integrated: false, extra: [] },
 };
 
 export const SSL_LABEL: Record<DatabaseEngine, string> = {
@@ -104,8 +106,12 @@ export function buildConnectionString(engine: DatabaseEngine, p: ConnParams): st
     const parts: string[] = [];
     if (host) parts.push(`Server=tcp:${adoQuote(port ? `${host},${port}` : host)}`);
     if (database) parts.push(`Database=${adoQuote(database)}`);
-    if (user) parts.push(`User Id=${adoQuote(user)}`);
-    if (p.password) parts.push(`Password=${adoQuote(p.password)}`);
+    if (p.integrated) {
+      parts.push("Integrated Security=true");
+    } else {
+      if (user) parts.push(`User Id=${adoQuote(user)}`);
+      if (p.password) parts.push(`Password=${adoQuote(p.password)}`);
+    }
     if (p.ssl) parts.push(`Encrypt=${p.ssl}`);
     if (p.trustCert) parts.push("TrustServerCertificate=true");
     for (const [k, v] of p.extra) parts.push(`${k}=${adoQuote(v)}`);
@@ -216,7 +222,7 @@ function parseAdo(s: string): [string, string][] | null {
 }
 
 function emptyParams(): ConnParams {
-  return { host: "", port: "", database: "", user: "", password: "", ssl: "", trustCert: false, extra: [] };
+  return { host: "", port: "", database: "", user: "", password: "", ssl: "", trustCert: false, integrated: false, extra: [] };
 }
 
 function parsePostgres(s: string): ConnParams | null {
@@ -303,9 +309,12 @@ function parseMssql(s: string): ConnParams | null {
       case "password": case "pwd": p.password = v; break;
       case "encrypt": p.ssl = v.toLowerCase(); break;
       case "trustservercertificate": p.trustCert = /^(true|yes)$/i.test(v); break;
+      case "integratedsecurity": case "trustedconnection": p.integrated = /^(true|yes|sspi)$/i.test(v); break;
       default: p.extra.push([k, v]);
     }
   }
+  // Integrated + jawne konto (logowanie jako inny uzytkownik Windows) - formularz tego nie ma
+  if (p.integrated && (p.user || p.password)) return null;
   return p;
 }
 
