@@ -339,6 +339,33 @@ impl DatabaseBackend for MysqlBackend {
             .collect())
     }
 
+    async fn get_object_index(&self, database: &str) -> Result<Vec<ObjectInfo>, DbError> {
+        // database = schema
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let rows: Vec<mysql_async::Row> = conn
+            .exec(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, \
+                        CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN 'table' ELSE 'view' END \
+                 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? \
+                 UNION ALL \
+                 SELECT ROUTINE_SCHEMA, ROUTINE_NAME, \
+                        CASE WHEN ROUTINE_TYPE = 'PROCEDURE' THEN 'procedure' ELSE 'function' END \
+                 FROM INFORMATION_SCHEMA.ROUTINES WHERE ROUTINE_SCHEMA = ?",
+                (database, database),
+            )
+            .await
+            .map_err(map_mysql_error)?;
+
+        Ok(rows
+            .iter()
+            .map(|r| ObjectInfo {
+                schema: r.get::<String, _>(0).unwrap_or_default(),
+                name: r.get::<String, _>(1).unwrap_or_default(),
+                kind: r.get::<String, _>(2).unwrap_or_default(),
+            })
+            .collect())
+    }
+
     async fn get_foreign_keys(
         &self,
         _database: &str,

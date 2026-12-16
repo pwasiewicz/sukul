@@ -89,6 +89,22 @@ pub async fn get_routines(
 }
 
 #[tauri::command]
+pub async fn get_object_index(
+    connection_id: String,
+    database: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<ObjectInfo>, DbError> {
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    backend.get_object_index(&database).await
+}
+
+#[tauri::command]
 pub async fn get_routine_definition(
     connection_id: String,
     database: String,

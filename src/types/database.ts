@@ -30,6 +30,13 @@ export interface ColumnInfo {
   ordinal_position: number;
 }
 
+/** Obiekt bazy w indeksie wyszukiwarki (Ctrl+T). */
+export interface ObjectInfo {
+  schema: string;
+  name: string;
+  kind: "table" | "view" | "function" | "procedure";
+}
+
 export interface TableColumns {
   table: string;
   columns: ColumnInfo[];

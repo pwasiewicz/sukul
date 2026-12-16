@@ -33,13 +33,16 @@ import { useToast } from "../ToastHost";
 import { useTabs } from "../../hooks/useTabs";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
 import {
+  buildSelectQuery,
   cancelQuery,
   closeQuerySession,
   executeQuery,
   fileSize,
+  getRoutineDefinition,
   readFileRaw,
   writeFile,
 } from "../../api/tauri";
+import type { SearchItem, SearchPickMode } from "../Search/ObjectSearch";
 
 const MAX_EXECUTED_SQL = 100_000;
 
@@ -47,6 +50,8 @@ const MAX_EXECUTED_SQL = 100_000;
 // a chunk jest dociagany w tle zaraz po starcie, wiec pierwsza karta otwiera sie od razu.
 const loadSqlEditor = () => import("../Editor/SqlEditor");
 const SqlEditor = lazy(() => loadSqlEditor().then((m) => ({ default: m.SqlEditor })));
+// Wyszukiwarka obiektow (Ctrl+T) — ladowana dopiero przy pierwszym otwarciu
+const ObjectSearch = lazy(() => import("../Search/ObjectSearch").then((m) => ({ default: m.ObjectSearch })));
 
 function EditorFallback() {
   return (
@@ -128,6 +133,7 @@ export function AppLayout({
   const [connectionTargetFolderId, setConnectionTargetFolderId] = useState<string | null>(null);
   const [editingWorkspaceId, setEditingWorkspaceId] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [showObjectSearch, setShowObjectSearch] = useState(false);
   const settingsTriggerRef = useRef<HTMLElement | null>(null);
 
   const [isOpeningFile, setIsOpeningFile] = useState(false);
@@ -298,6 +304,43 @@ export function AppLayout({
       }
     },
     [activeConnections, workspace.items, onActiveConnectionChange, updateTab, createTab, run]
+  );
+
+  // --- Wyszukiwarka obiektow (Ctrl+T) ---
+
+  const closeObjectSearch = useCallback(() => setShowObjectSearch(false), []);
+
+  const handleSearchPick = useCallback(
+    async (item: SearchItem, mode: SearchPickMode, insertText: string) => {
+      if (mode === "insert") {
+        const editor = activeTabRef.current ? sqlEditorRef.current : null;
+        if (editor?.insertText) {
+          editor.insertText(insertText);
+        } else {
+          await navigator.clipboard.writeText(insertText).catch(() => {});
+          showToast(`Copied "${insertText}" to clipboard`, "success", 2000);
+        }
+        return;
+      }
+      try {
+        if (item.kind === "database") {
+          createTab(item.workspaceId, { initialDatabase: item.database });
+        } else if (item.kind === "table" || item.kind === "view") {
+          const sql = await runSilent("buildSelectQuery", () =>
+            buildSelectQuery(item.connectionId, item.schema, item.name, 100)
+          );
+          await executeDirectQuery(sql, item.connectionId, item.database);
+        } else {
+          const sql = await runSilent("getRoutineDefinition", () =>
+            getRoutineDefinition(item.connectionId, item.database, item.schema, item.name)
+          );
+          createTab(item.workspaceId, { sql, title: item.name, initialDatabase: item.database });
+        }
+      } catch (e) {
+        showToast(formatError(normalizeError(e, `Failed to open ${item.name}`)), "error", 3500);
+      }
+    },
+    [createTab, executeDirectQuery, runSilent, showToast]
   );
 
   // Auto-create tab when a new connection is established
@@ -475,7 +518,7 @@ export function AppLayout({
     [tabs, activeConnections, runSilent, closeTab]
   );
 
-  // --- Keyboard shortcuts: Ctrl+W (close tab), Ctrl+T (new tab same connection), Ctrl+O (open SQL), Ctrl+S (save), Ctrl+Shift+S (save as), Ctrl+Shift+X (screenshot) ---
+  // --- Keyboard shortcuts: Ctrl+W (close tab), Ctrl+T (go to object), Ctrl+N (new tab same connection), Ctrl+O (open SQL), Ctrl+S (save), Ctrl+Shift+S (save as), Ctrl+Shift+X (screenshot) ---
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -483,7 +526,11 @@ export function AppLayout({
         e.preventDefault();
         if (activeTabId) void closeTabWithCleanup(activeTabId);
       }
-      if (e.ctrlKey && e.key === "t") {
+      if (e.ctrlKey && !e.shiftKey && e.key === "t") {
+        e.preventDefault();
+        setShowObjectSearch((v) => !v);
+      }
+      if (e.ctrlKey && !e.shiftKey && e.key === "n") {
         e.preventDefault();
         handleNewSql();
       }
@@ -716,7 +763,7 @@ export function AppLayout({
           >
             <DatabaseIcon size={17} />
           </button>
-          <button className="tool-btn h-8 w-8" onClick={handleNewSql} title="New SQL (Ctrl+T)">
+          <button className="tool-btn h-8 w-8" onClick={handleNewSql} title="New SQL (Ctrl+N)">
             <FilePlusIcon size={17} />
           </button>
           <button className="tool-btn h-8 w-8" onClick={openNewConnection} title="New connection">
@@ -832,7 +879,7 @@ export function AppLayout({
                   <button
                     className="tool-btn h-7 min-w-7 ml-0.5"
                     onClick={handleNewSql}
-                    title="New SQL (Ctrl+T)"
+                    title="New SQL (Ctrl+N)"
                   >
                     <PlusIcon size={14} />
                   </button>
@@ -910,7 +957,7 @@ export function AppLayout({
                   </button>
                   <button className="menu-item" onClick={handleNewSql}>
                     <span className="flex items-center gap-2"><FilePlusIcon size={14} />New SQL</span>
-                    <span className="menu-shortcut">Ctrl+T</span>
+                    <span className="menu-shortcut">Ctrl+N</span>
                   </button>
                   <button className="menu-item" onClick={handleOpenSql}>
                     <span className="flex items-center gap-2"><FileIcon size={14} />Open SQL file</span>
@@ -973,6 +1020,20 @@ export function AppLayout({
 
       {/* Settings modal */}
       {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
+
+      {/* Go to object (Ctrl+T) */}
+      {showObjectSearch && (
+        <Suspense fallback={null}>
+          <ObjectSearch
+            workspace={workspace}
+            activeConnections={activeConnections}
+            activeWorkspaceId={activeTab?.workspaceId ?? null}
+            activeDatabase={activeTab?.initialDatabase}
+            onPick={handleSearchPick}
+            onClose={closeObjectSearch}
+          />
+        </Suspense>
+      )}
 
       {/* Connection dialog */}
           {showConnectionDialog && (

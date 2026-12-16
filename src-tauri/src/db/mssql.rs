@@ -496,6 +496,40 @@ impl DatabaseBackend for MssqlBackend {
             .collect())
     }
 
+    async fn get_object_index(&self, database: &str) -> Result<Vec<ObjectInfo>, DbError> {
+        let mut guard = self.meta_client().await?;
+        let client = guard.as_mut().expect("meta client");
+        // Schematy systemowe jak w get_schemas (sys/INFORMATION_SCHEMA i role db_*)
+        let query = format!(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, \
+                    CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN 'table' ELSE 'view' END \
+             FROM {db}.INFORMATION_SCHEMA.TABLES \
+             WHERE TABLE_SCHEMA NOT IN ('sys', 'INFORMATION_SCHEMA') \
+             UNION ALL \
+             SELECT ROUTINE_SCHEMA, ROUTINE_NAME, \
+                    CASE WHEN ROUTINE_TYPE = 'PROCEDURE' THEN 'procedure' ELSE 'function' END \
+             FROM {db}.INFORMATION_SCHEMA.ROUTINES \
+             WHERE ROUTINE_SCHEMA NOT IN ('sys', 'INFORMATION_SCHEMA')",
+            db = quote_ident(database)
+        );
+        let rows = client
+            .query(query, &[])
+            .await
+            .map_err(|e| self.meta_err(e))?
+            .into_first_result()
+            .await
+            .map_err(|e| self.meta_err(e))?;
+
+        Ok(rows
+            .iter()
+            .map(|r| ObjectInfo {
+                schema: r.get::<&str, _>(0).unwrap_or("").to_string(),
+                name: r.get::<&str, _>(1).unwrap_or("").to_string(),
+                kind: r.get::<&str, _>(2).unwrap_or("").to_string(),
+            })
+            .collect())
+    }
+
     async fn get_foreign_keys(
         &self,
         database: &str,

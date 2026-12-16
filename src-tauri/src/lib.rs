@@ -34,6 +34,7 @@ pub fn run() {
             commands::schema::get_tables,
             commands::schema::get_columns,
             commands::schema::get_routines,
+            commands::schema::get_object_index,
             commands::schema::get_routine_definition,
             commands::schema::get_foreign_keys,
             commands::schema::get_schema_columns,

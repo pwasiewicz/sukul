@@ -32,6 +32,8 @@ export interface SqlEditorHandle {
   getContent: () => string;
   /** Podmienia tresc z zewnatrz (np. SELECT z drzewa) z zachowaniem historii undo */
   setContent?: (sql: string) => void;
+  /** Wstawia tekst w miejscu kursora/zaznaczenia (np. nazwa obiektu z wyszukiwarki) i ustawia fokus */
+  insertText?: (text: string) => void;
   formatSql?: () => void;
   /** Uruchomienie z zewnatrz (pasek glowny) — to samo co Ctrl+Enter: zaznaczenie albo zapytanie pod kursorem */
   execute?: () => void;
@@ -171,6 +173,15 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       ed.pushUndoStop();
       ed.executeEdits("set-content", [{ range: model.getFullModelRange(), text: sql }]);
       ed.pushUndoStop();
+    },
+    insertText: (text: string) => {
+      const ed = editorRef.current;
+      const sel = ed?.getSelection();
+      if (!ed || !sel) return;
+      ed.pushUndoStop();
+      ed.executeEdits("insert-text", [{ range: sel, text, forceMoveMarkers: true }]);
+      ed.pushUndoStop();
+      ed.focus();
     },
     formatSql: isLargeFile ? undefined : () => {
       if (editorRef.current) void formatEditorSql(editorRef.current, engineRef.current);

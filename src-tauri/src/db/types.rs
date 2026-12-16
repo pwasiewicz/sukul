@@ -82,6 +82,14 @@ pub struct RoutineInfo {
     pub data_type: Option<String>,
 }
 
+/// Obiekt bazy w indeksie wyszukiwarki (Ctrl+T). `kind`: table | view | function | procedure.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectInfo {
+    pub schema: String,
+    pub name: String,
+    pub kind: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum DatabaseEngine {

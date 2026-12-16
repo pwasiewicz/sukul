@@ -19,7 +19,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - `sqlgen.rs` — SQL z wynikow (Copy as INSERT): `sql_literal()` wg silnika i typu kolumny (bool MSSQL=1/0, N'' w MSSQL, `\\` w MySQL, bytea/0x), niezalezne od polaczenia
 - `ssh_tunnel.rs` — local port forwarding via `russh`, weryfikacja klucza hosta (known_hosts, TOFU), `Drop` zamyka tunel, transparent rewrite connection string na `localhost:random_port`
 - `state.rs` — `AppState`: connections `HashMap<String, Arc<dyn DatabaseBackend>>` + tunnels `HashMap<String, SshTunnel>`
-- `commands/` — connection (z SSH, `open_tunnel()`), query (`execute_query` + `cancel_query` + `close_query_session`), schema (`get_routines`, `get_routine_definition`, `get_foreign_keys`, `get_schema_columns` — kolumny calego schematu jednym zapytaniem dla autouzupelniania, `build_select_query`, `drop_database` — tryb normalny/wylaczny: PG `WITH (FORCE)` (<13 `pg_terminate_backend`) z bazy `postgres`/`template1`, MSSQL `SINGLE_USER WITH ROLLBACK IMMEDIATE` z `master`, MySQL `KILL` z PROCESSLIST + `lock_wait_timeout`), export (`write_file`, `read_file`, `read_file_raw`, `generate_insert_sql`, `export_xlsx` przez `rust_xlsxwriter`), workspace (load/save JSON), import (DBeaver, `type` prod/test → kolor)
+- `commands/` — connection (z SSH, `open_tunnel()`), query (`execute_query` + `cancel_query` + `close_query_session`), schema (`get_routines`, `get_routine_definition`, `get_foreign_keys`, `get_schema_columns` — kolumny calego schematu jednym zapytaniem dla autouzupelniania, `get_object_index` — wszystkie tabele/widoki/procedury bazy jednym zapytaniem dla Ctrl+T (PG: do baz bez puli jednorazowe polaczenie, zeby indeks klastra nie zostawial puli na kazda baze), `build_select_query`, `drop_database` — tryb normalny/wylaczny: PG `WITH (FORCE)` (<13 `pg_terminate_backend`) z bazy `postgres`/`template1`, MSSQL `SINGLE_USER WITH ROLLBACK IMMEDIATE` z `master`, MySQL `KILL` z PROCESSLIST + `lock_wait_timeout`), export (`write_file`, `read_file`, `read_file_raw`, `generate_insert_sql`, `export_xlsx` przez `rust_xlsxwriter`), workspace (load/save JSON), import (DBeaver, `type` prod/test → kolor)
 
 ### Frontend (`src/`)
 - `AppLayout.tsx` — layout w stylu IDE: pasek glowny (`bg-header`: File, polaczenie karty, Run/Explain/Stop przez `SqlEditorHandle.execute/explain`), pionowy pasek narzedzi (Explorer Alt+1), "wyspy" (`.island`) na tle `bg-app`, pasek statusu; reczny resize, `useTabs`, screenshot (html-to-image)
@@ -35,6 +35,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - `PlanViewer.tsx` — graficzny plan (PG JSON, MySQL JSON, MSSQL XML → `ParsedPlan[]`): koszt wlasny wezla (`finalize()` odejmuje koszt dzieci dla PG/MSSQL), % i hotspoty (top 3 ≥10%), wiersze faktyczne vs szacowane (MSSQL STATISTICS XML = plan rzeczywisty), ostrzezenia i Missing Index z MSSQL, wybor instrukcji, zoom (Ctrl+scroll/Fit), widok Raw
 - `DatabaseTree.tsx` — workspace tree + schema browser (Tables/Views/Functions/Procedures), custom mouse DnD, context menu. Drzewo splaszczone do `rows` i wirtualizowane (`ROW_H` 26px, okno skokowo co `SCROLL_STEP`), wiersze `TreeRow` memo. Stan rozwiniecia wezlow DB w `openNodes` (Set w DatabaseTree, przetrwa odmontowanie), folderow — w workspace. Filtr (debounce 150 ms, `filterTree()`): tylko zaladowane wezly, kolumny od 2 znakow, przodkowie trafien rozwinieci przez `forceOpen`; klik zwija ich tylko na czas filtra (`filterCollapsed`, bez zapisu do workspace)
 - `ConnectionDialog.tsx` — modal z SSH Tunnel sekcja; tryb "Parameters" (pola host/port/db/user/haslo/SSL) albo "Connection string". Pola skladane do stringa w `utils/connectionParams.ts` (PG: libpq key=value, a przy `;` w wartosci URL — backend bierze kazdy string PG z `;` za .NET; MSSQL: ADO.NET z '...'; MySQL: URL). Nieznane opcje → `extra` (bez strat); string nierozbieralny bez strat = zostaje tryb tekstowy. Zapisywany jest tylko connection string
+- `Search/ObjectSearch.tsx` — paleta Ctrl+T (lazy chunk): fuzzy (`utils/fuzzy.ts`) po nazwie, tokeny pasujace tez do serwera/bazy/schematu, `schemat.nazwa`. Indeks w `utils/objectIndex.ts`: modulowy cache per runtime `connectionId` (przetrwa zamkniecie palety, rozlaczone usuwane), bazy po kolei (najpierw baza aktywnej karty), kazda jednym `get_object_index`
 - `SettingsModal.tsx` — motyw UI (4) + motyw Monaco (11), limit wierszy, przelaczniki edytora (pusta linia = separator, parametry `:name`), `SnippetsModal.tsx`
 - `hooks/` — `useTabs`, `useTauriCommand` (standaryzowane logi/bledy), `useTheme` (ThemeProvider + localStorage)
 - `constants/tauriCommands.ts` — centralny slownik `logPrefix`/`errorMessage`
@@ -179,7 +180,8 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 | Shift+Alt+F | Formatuj SQL |
 | Ctrl+Shift+X | Screenshot do schowka |
 | Ctrl+W / Middle-click | Zamknij tab |
-| Ctrl+T | New SQL — nowa karta (polaczenie aktywnej karty → zaznaczone w drzewie → pierwsze aktywne) |
+| Ctrl+T | Go to object — wyszukiwarka tabel/widokow/funkcji/procedur/baz wszystkich polaczen (Enter = dane/definicja, Shift+Enter = wstaw nazwe, F5 = przeindeksuj) |
+| Ctrl+N | New SQL — nowa karta (polaczenie aktywnej karty → zaznaczone w drzewie → pierwsze aktywne) |
 | Alt+1 | Pokaz/ukryj Explorer |
 
 ## Polecenia

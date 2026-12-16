@@ -126,6 +126,21 @@ impl PostgresBackend {
     }
 }
 
+/// Indeks obiektow bazy (wyszukiwarka). information_schema jak w drzewie — te same
+/// uprawnienia i podzial tabela/widok. Przeciazone funkcje raz (DISTINCT).
+const PG_OBJECT_INDEX_SQL: &str = "\
+    SELECT table_schema::text, table_name::text, \
+           CASE WHEN table_type = 'BASE TABLE' THEN 'table' ELSE 'view' END \
+    FROM information_schema.tables \
+    WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+      AND table_schema NOT LIKE 'pg\\_toast%' AND table_schema NOT LIKE 'pg\\_temp\\_%' \
+    UNION ALL \
+    SELECT DISTINCT routine_schema::text, routine_name::text, \
+           CASE WHEN routine_type = 'PROCEDURE' THEN 'procedure' ELSE 'function' END \
+    FROM information_schema.routines \
+    WHERE routine_schema NOT IN ('pg_catalog', 'information_schema') \
+      AND routine_type IN ('FUNCTION', 'PROCEDURE')";
+
 const MAINTENANCE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn build_pool(config: tokio_postgres::Config, tls: MakeTlsConnector, max_size: usize) -> Result<Pool, DbError> {
@@ -470,6 +485,37 @@ impl DatabaseBackend for PostgresBackend {
                 name: r.get(0),
                 routine_type: r.get(1),
                 data_type: r.try_get::<_, Option<String>>(2).ok().flatten(),
+            })
+            .collect())
+    }
+
+    async fn get_object_index(&self, database: &str) -> Result<Vec<ObjectInfo>, DbError> {
+        // Baza domyslna albo juz przegladana: istniejaca pula. Inne: jednorazowe polaczenie
+        // zamykane po zapytaniu — indeksowanie calego klastra nie zostawia puli na kazda baze.
+        let pooled = self.base_config.get_dbname() == Some(database)
+            || self.db_pools.lock().await.contains_key(database);
+        let rows = if pooled {
+            let client = self.client_for_db(database).await?;
+            client.query(PG_OBJECT_INDEX_SQL, &[]).await.map_err(map_query_error)?
+        } else {
+            let mut config = self.base_config.clone();
+            config.dbname(database);
+            if config.get_connect_timeout().is_none() {
+                config.connect_timeout(MAINTENANCE_CONNECT_TIMEOUT);
+            }
+            let (client, connection) = config.connect(self.tls.clone()).await.map_err(map_query_error)?;
+            let conn_task = tokio::spawn(connection);
+            let rows = client.query(PG_OBJECT_INDEX_SQL, &[]).await.map_err(map_query_error);
+            drop(client);
+            let _ = conn_task.await;
+            rows?
+        };
+        Ok(rows
+            .iter()
+            .map(|r| ObjectInfo {
+                schema: r.get(0),
+                name: r.get(1),
+                kind: r.get(2),
             })
             .collect())
     }

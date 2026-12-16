@@ -99,6 +99,11 @@ pub trait DatabaseBackend: Send + Sync {
         schema: &str,
     ) -> Result<Vec<RoutineInfo>, DbError>;
 
+    /// Wszystkie tabele, widoki, funkcje i procedury bazy (bez schematow systemowych)
+    /// jednym zapytaniem — indeks wyszukiwarki obiektow. Nie zostawia otwartych polaczen
+    /// do baz, ktorych uzytkownik nie przegladal.
+    async fn get_object_index(&self, database: &str) -> Result<Vec<ObjectInfo>, DbError>;
+
     /// Klucze obce tabel w schemacie (do podpowiedzi JOIN ... ON).
     async fn get_foreign_keys(
         &self,

@@ -6,6 +6,7 @@ import type {
   TableInfo,
   ColumnInfo,
   RoutineInfo,
+  ObjectInfo,
   SavedConnectionConfig,
   ForeignKeyInfo,
   TableColumns,
@@ -110,6 +111,11 @@ export async function getRoutines(
   schema: string
 ): Promise<RoutineInfo[]> {
   return invoke<RoutineInfo[]>("get_routines", { connectionId, database, schema });
+}
+
+/** Tabele, widoki i procedury calej bazy jednym zapytaniem (wyszukiwarka Ctrl+T). */
+export async function getObjectIndex(connectionId: string, database: string): Promise<ObjectInfo[]> {
+  return invoke<ObjectInfo[]>("get_object_index", { connectionId, database });
 }
 
 /** Kolumny wszystkich tabel schematu jednym zapytaniem (autouzupelnianie). */

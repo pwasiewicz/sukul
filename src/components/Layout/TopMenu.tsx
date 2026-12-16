@@ -62,7 +62,7 @@ export function TopMenu({ onNewSql, onOpenSql, onSave, onSaveAs, onFormatSql, on
 
       {open && (
         <div className="popover absolute top-full left-0 mt-1.5 min-w-[240px] z-50">
-          {item("New SQL", "Ctrl+T", <FilePlusIcon size={14} />, onNewSql)}
+          {item("New SQL", "Ctrl+N", <FilePlusIcon size={14} />, onNewSql)}
           {item("Open SQL…", "Ctrl+O", <FileIcon size={14} />, onOpenSql)}
           <div className="menu-separator" />
           {item("Save", "Ctrl+S", <SaveIcon size={14} />, onSave)}
