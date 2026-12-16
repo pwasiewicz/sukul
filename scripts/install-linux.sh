@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Buduje Sukul i instaluje go dla biezacego uzytkownika (bez sudo):
 #   ~/.local/bin/sukul
+#   ~/.local/bin/sukul-update   (git pull + build + install z tego repo)
 #   ~/.local/share/applications/com.sukul.app.desktop
 #   ~/.local/share/icons/hicolor/*/apps/com.sukul.app.png
 #
@@ -8,10 +9,12 @@
 #   scripts/install-linux.sh             # build + install (albo update)
 #   scripts/install-linux.sh --pull      # najpierw git pull --ff-only
 #   scripts/install-linux.sh --uninstall # usuwa wszystko powyzej
+#   sukul-update                         # = scripts/install-linux.sh --pull
 set -euo pipefail
 
 APP_ID="com.sukul.app"
 BIN_NAME="sukul"
+UPDATE_NAME="sukul-update"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
@@ -33,7 +36,7 @@ refresh_caches() {
 
 uninstall() {
     log "Usuwam Sukul"
-    rm -f "$BIN_DIR/$BIN_NAME" "$DESKTOP_FILE"
+    rm -f "$BIN_DIR/$BIN_NAME" "$BIN_DIR/$UPDATE_NAME" "$DESKTOP_FILE"
     for entry in "${ICON_SIZES[@]}"; do
         rm -f "$ICONS_DIR/${entry%%:*}/apps/$APP_ID.png"
     done
@@ -75,6 +78,14 @@ install_files() {
     install -m755 "$src" "$tmp"
     mv -f "$tmp" "$BIN_DIR/$BIN_NAME"
 
+    log "Instaluje komende aktualizacji -> $BIN_DIR/$UPDATE_NAME"
+    cat >"$BIN_DIR/$UPDATE_NAME" <<EOF
+#!/usr/bin/env bash
+# Aktualizuje Sukul: git pull + build + install (repo: $REPO_DIR)
+exec "$REPO_DIR/scripts/install-linux.sh" --pull "\$@"
+EOF
+    chmod 755 "$BIN_DIR/$UPDATE_NAME"
+
     log "Instaluje ikony"
     for entry in "${ICON_SIZES[@]}"; do
         install -Dm644 "$REPO_DIR/src-tauri/icons/${entry#*:}" "$ICONS_DIR/${entry%%:*}/apps/$APP_ID.png"
@@ -99,14 +110,14 @@ EOF
     refresh_caches
     local commit
     commit="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo '?')"
-    log "Zainstalowano Sukul ($commit). Jesli dzialal, uruchom go ponownie."
+    log "Zainstalowano Sukul ($commit). Jesli dzialal, uruchom go ponownie. Aktualizacja: $UPDATE_NAME"
 }
 
 case "${1:-}" in
     --uninstall) uninstall; exit 0 ;;
     --pull) PULL=1 ;;
     "") ;;
-    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "nieznana opcja: $1 (--pull | --uninstall | --help)" ;;
 esac
 
