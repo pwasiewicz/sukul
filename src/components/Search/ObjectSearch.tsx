@@ -2,14 +2,14 @@
 // wszystkich polaczonych serwerow. Indeks w utils/objectIndex.ts (przetrwa zamkniecie).
 
 import { memo, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { DatabaseEngine, Workspace, WorkspaceItem } from "../../types/database";
+import type { DatabaseEngine, ObjectInfo, Workspace, WorkspaceItem } from "../../types/database";
 import {
   ensureObjectIndex,
   getConnectionIndex,
   objectIndexVersion,
   subscribeObjectIndex,
 } from "../../utils/objectIndex";
-import { fuzzyMatch } from "../../utils/fuzzy";
+import { fuzzyMatch, fuzzyScore } from "../../utils/fuzzy";
 import { connectionColorHex } from "../../utils/connectionColors";
 import { quoteIdentIfNeeded } from "../Editor/sqlCompletion";
 import { DatabaseIcon, FunctionIcon, ProcedureIcon, SearchIcon, TableIcon, ViewIcon } from "../ui/Icons";
@@ -27,6 +27,10 @@ export interface SearchItem {
   schema: string;
   name: string;
   kind: SearchKind;
+  /** Policzone raz przy budowie listy, nie przy kazdym klawiszu */
+  lowerName: string;
+  /** "serwer baza schemat" malymi literami */
+  lowerCtx: string;
 }
 
 /** open = Enter (dane tabeli / definicja / nowa karta na bazie), insert = Shift+Enter (nazwa do edytora) */
@@ -45,6 +49,8 @@ interface ObjectSearchProps {
 }
 
 const MAX_RESULTS = 200;
+/** Ile remisow na granicy MAX_RESULTS jeszcze dokladnie sortujemy */
+const MAX_TIE_SORT = 2000;
 const KIND_ORDER: Record<SearchKind, number> = { table: 0, view: 1, function: 2, procedure: 3, database: 4 };
 const ROUTINE_COLOR = "text-[#b480e0]";
 
@@ -52,6 +58,53 @@ interface Scored {
   item: SearchItem;
   score: number;
   positions: number[];
+}
+
+/** Ostatnie filtrowanie: kolejny znak dopisany na koncu zawęza tylko poprzednie trafienia. */
+interface LastFilter {
+  items: SearchItem[];
+  query: string;
+  matched: SearchItem[];
+}
+
+/** Elementy bazy cache'owane po tablicy obiektow z indeksu — w trakcie indeksowania
+ *  kazda nowa baza nie przebudowuje elementow wszystkich poprzednich. */
+const itemCache = new WeakMap<object, { key: string; items: SearchItem[] }>();
+
+function itemsForDatabase(
+  objects: ObjectInfo[],
+  base: Pick<SearchItem, "workspaceId" | "connectionId" | "connectionName" | "engine" | "color">,
+  db: string
+): SearchItem[] {
+  const key = `${base.workspaceId}|${base.connectionName}|${base.color ?? ""}|${db}`;
+  const cached = itemCache.get(objects);
+  if (cached?.key === key) return cached.items;
+  const connLower = base.connectionName.toLowerCase();
+  const dbLower = db.toLowerCase();
+  const items: SearchItem[] = [
+    { ...base, database: db, schema: "", name: db, kind: "database", lowerName: dbLower, lowerCtx: `${connLower} ${dbLower}` },
+  ];
+  for (const o of objects) {
+    items.push({
+      ...base,
+      database: db,
+      schema: o.schema,
+      name: o.name,
+      kind: o.kind,
+      lowerName: o.name.toLowerCase(),
+      lowerCtx: `${connLower} ${dbLower} ${o.schema.toLowerCase()}`,
+    });
+  }
+  itemCache.set(objects, { key, items });
+  return items;
+}
+
+/** Baza jeszcze bez obiektow (indeksuje sie albo blad) — sam wpis bazy. */
+const EMPTY_OBJECTS = new Map<string, ObjectInfo[]>();
+function emptyObjectsFor(key: string): ObjectInfo[] {
+  let arr = EMPTY_OBJECTS.get(key);
+  if (!arr) EMPTY_OBJECTS.set(key, (arr = []));
+  return arr;
 }
 
 interface ConnInfo {
@@ -121,10 +174,8 @@ export const ObjectSearch = memo(function ObjectSearch({
       if (!info || !idx?.databases) continue;
       const base = { workspaceId: wsId, connectionId: connId, connectionName: info.name, engine: info.engine, color: info.color };
       for (const db of idx.databases) {
-        out.push({ ...base, database: db, schema: "", name: db, kind: "database" });
-        for (const o of idx.objects.get(db) ?? []) {
-          out.push({ ...base, database: db, schema: o.schema, name: o.name, kind: o.kind });
-        }
+        const objects = idx.objects.get(db) ?? emptyObjectsFor(`${connId}|${db}`);
+        for (const item of itemsForDatabase(objects, base, db)) out.push(item);
       }
     }
     return out;
@@ -150,33 +201,69 @@ export const ObjectSearch = memo(function ObjectSearch({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [version, activeConnections, conns]);
 
+  const lastFilterRef = useRef<LastFilter | null>(null);
+
   const results = useMemo(() => {
-    const tokens = deferredQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) return [];
+    const normalized = deferredQuery.trim().toLowerCase().replace(/\s+/g, " ");
+    const tokens = normalized.split(" ").filter(Boolean);
+    if (tokens.length === 0) {
+      lastFilterRef.current = null;
+      return [];
+    }
+    // Dopisanie znakow na koncu tylko zaweza wynik (fuzzy i podciag kontekstu sa monotoniczne);
+    // nie dotyczy kropki — "sales" → "sales." zmienia znaczenie tokenu
+    const last = lastFilterRef.current;
+    const source =
+      last && last.items === items && normalized.startsWith(last.query) && !normalized.includes(".")
+        ? last.matched
+        : items;
+
     const scored: Scored[] = [];
-    for (const item of items) {
-      const m = matchItem(item, tokens);
-      if (!m) continue;
-      let score = m.score;
+    const matched: SearchItem[] = [];
+    for (const item of source) {
+      let score = matchScore(item, tokens);
+      if (score === null) continue;
+      matched.push(item);
       if (item.connectionId === activeConnectionId) {
         score += 10;
         if (item.database === activeDatabase) score += 10;
       }
-      scored.push({ item, score, positions: m.positions });
+      scored.push({ item, score, positions: [] });
     }
-    scored.sort(
+    lastFilterRef.current = { items, query: normalized, matched };
+
+    // Najpierw tani sort po wyniku, dokladny (z remisami) tylko dla czolowki
+    scored.sort((a, b) => b.score - a.score);
+    let end = Math.min(scored.length, MAX_RESULTS);
+    if (end > 0) {
+      const cutoff = scored[end - 1].score;
+      const limit = Math.min(scored.length, MAX_RESULTS + MAX_TIE_SORT);
+      while (end < limit && scored[end].score === cutoff) end++;
+    }
+    const top = scored.slice(0, end);
+    top.sort(
       (a, b) =>
         b.score - a.score ||
         KIND_ORDER[a.item.kind] - KIND_ORDER[b.item.kind] ||
         a.item.name.length - b.item.name.length ||
-        a.item.name.localeCompare(b.item.name)
+        (a.item.name < b.item.name ? -1 : a.item.name > b.item.name ? 1 : 0)
     );
-    return scored.slice(0, MAX_RESULTS);
+    const shown = top.slice(0, MAX_RESULTS);
+    // Pozycje do podswietlenia tylko dla wyswietlanych wierszy
+    for (const r of shown) r.positions = matchPositions(r.item, tokens);
+    return shown;
   }, [items, deferredQuery, activeConnectionId, activeDatabase]);
 
-  useEffect(() => setSelected(0), [deferredQuery]);
-
   useEffect(() => {
+    setSelected(0);
+    listRef.current?.scrollTo({ top: 0 });
+  }, [deferredQuery]);
+
+  // Przewijanie tylko przy nawigacji klawiatura — najechanie mysza na uciety wiersz nie przesuwa listy
+  const scrollToSelectedRef = useRef(false);
+  useEffect(() => {
+    if (!scrollToSelectedRef.current) return;
+    scrollToSelectedRef.current = false;
     const row = listRef.current?.querySelector<HTMLElement>(`[data-idx="${selected}"]`);
     row?.scrollIntoView({ block: "nearest" });
   }, [selected]);
@@ -192,6 +279,7 @@ export const ObjectSearch = memo(function ObjectSearch({
     const move = (delta: number) => {
       e.preventDefault();
       if (results.length === 0) return;
+      scrollToSelectedRef.current = true;
       setSelected((s) => Math.max(0, Math.min(results.length - 1, s + delta)));
     };
     switch (e.key) {
@@ -298,35 +386,41 @@ export const ObjectSearch = memo(function ObjectSearch({
 });
 
 /** Kazdy token musi pasowac do nazwy (fuzzy) albo kontekstu (serwer/baza/schemat).
- *  Token z kropka: `schemat.nazwa` / `baza.schemat.nazwa` (czesci przed kropka — podciag). */
-function matchItem(item: SearchItem, tokens: string[]): { score: number; positions: number[] } | null {
+ *  Token z kropka: `schemat.nazwa` / `baza.schemat.nazwa` (czesci przed kropka — podciag).
+ *  Zwraca wynik albo null; pozycje liczy osobno `matchPositions` (tylko dla wyswietlanych). */
+function matchScore(item: SearchItem, tokens: string[]): number | null {
   let score = 0;
-  const positions = new Set<number>();
   for (const token of tokens) {
     if (token.includes(".")) {
+      if (item.kind === "database") return null;
       const parts = token.split(".");
       const namePart = parts.pop()!;
-      const qualifiers = parts.filter(Boolean);
-      const scope = [item.database, item.schema].map((s) => s.toLowerCase());
-      if (!qualifiers.every((q) => scope.some((s) => s.includes(q)))) return null;
-      if (item.kind === "database") return null;
-      const m = fuzzyMatch(namePart, item.name);
-      if (!m) return null;
-      score += m.score + 20;
-      m.positions.forEach((p) => positions.add(p));
+      for (const q of parts) {
+        if (q && !item.database.toLowerCase().includes(q) && !item.schema.toLowerCase().includes(q)) return null;
+      }
+      const m = fuzzyScore(namePart, item.name, item.lowerName);
+      if (m === null) return null;
+      score += m + 20;
       continue;
     }
-    const m = fuzzyMatch(token, item.name);
-    if (m) {
-      score += m.score;
-      m.positions.forEach((p) => positions.add(p));
+    const m = fuzzyScore(token, item.name, item.lowerName);
+    if (m !== null) {
+      score += m;
       continue;
     }
-    const ctx = `${item.connectionName} ${item.database} ${item.schema}`.toLowerCase();
-    if (!ctx.includes(token)) return null;
+    if (!item.lowerCtx.includes(token)) return null;
     score += 5;
   }
-  return { score, positions: [...positions].sort((a, b) => a - b) };
+  return score;
+}
+
+function matchPositions(item: SearchItem, tokens: string[]): number[] {
+  const positions = new Set<number>();
+  for (const token of tokens) {
+    const namePart = token.includes(".") ? token.slice(token.lastIndexOf(".") + 1) : token;
+    fuzzyMatch(namePart, item.name, item.lowerName)?.positions.forEach((p) => positions.add(p));
+  }
+  return [...positions].sort((a, b) => a - b);
 }
 
 /** Schemat domyslny pomijany (public/dbo); MySQL: schemat = baza, sama nazwa. */
