@@ -161,3 +161,22 @@ pub async fn get_schema_columns(
     };
     backend.get_schema_columns(&database, &schema).await
 }
+
+/// Usuwa baze. `force` = tryb wylaczny (zamyka wszystkie polaczenia do bazy).
+#[tauri::command]
+pub async fn drop_database(
+    connection_id: String,
+    database: String,
+    force: bool,
+    state: State<'_, AppState>,
+) -> Result<(), DbError> {
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    log::info!("drop_database: {} (force: {})", database, force);
+    backend.drop_database(&database, force).await
+}

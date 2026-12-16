@@ -78,6 +78,11 @@ export async function getDatabases(connectionId: string): Promise<string[]> {
   return invoke<string[]>("get_databases", { connectionId });
 }
 
+/** `force` = tryb wylaczny: najpierw zamyka wszystkie polaczenia do bazy. */
+export async function dropDatabase(connectionId: string, database: string, force: boolean): Promise<void> {
+  return invoke<void>("drop_database", { connectionId, database, force });
+}
+
 export async function getSchemas(connectionId: string, database: string): Promise<string[]> {
   return invoke<string[]>("get_schemas", { connectionId, database });
 }

@@ -14,6 +14,8 @@ use super::DatabaseBackend;
 
 type MssqlClient = Client<Compat<TcpStream>>;
 
+const MAINTENANCE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Polaczenie jednej karty edytora (`USE`, `SET`, #temp i transakcje zostaja w karcie).
 struct SessionConn {
     client: MssqlClient,
@@ -41,6 +43,24 @@ impl MssqlBackend {
     /// Nowe, osobne polaczenie (KILL, EXPLAIN).
     async fn fresh_client(&self) -> Result<MssqlClient, DbError> {
         open_client(&self.connection_string).await
+    }
+
+    /// Nowe polaczenie w kontekscie `master` (DROP DATABASE), z limitem czasu laczenia -
+    /// niedostepny host nie moze zawiesic operacji na czas TCP.
+    async fn maintenance_client(&self) -> Result<MssqlClient, DbError> {
+        let mut client = tokio::time::timeout(MAINTENANCE_CONNECT_TIMEOUT, self.fresh_client())
+            .await
+            .map_err(|_| {
+                DbError::from(format!(
+                    "Connection timed out after {} s",
+                    MAINTENANCE_CONNECT_TIMEOUT.as_secs()
+                ))
+            })??;
+        client
+            .execute("USE [master]", &[])
+            .await
+            .map_err(map_tiberius_error)?;
+        Ok(client)
     }
 
     async fn meta_client(&self) -> Result<MutexGuard<'_, Option<MssqlClient>>, DbError> {
@@ -86,6 +106,11 @@ async fn open_client(connection_string: &str) -> Result<MssqlClient, DbError> {
 /// `[name]` z escapowaniem `]` -> `]]` (jak QUOTENAME).
 fn quote_ident(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
+}
+
+/// Literal `N'...'` z escapowaniem `'`.
+fn sql_string(value: &str) -> String {
+    format!("N'{}'", value.replace('\'', "''"))
 }
 
 fn is_connection_error(e: &tiberius::error::Error) -> bool {
@@ -606,6 +631,89 @@ impl DatabaseBackend for MssqlBackend {
 
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
         format!("SELECT TOP {} * FROM {}.{};", limit, quote_ident(schema), quote_ident(table))
+    }
+
+    async fn drop_database(&self, database: &str, force: bool) -> Result<(), DbError> {
+        // Polaczenie metadanych moze stac w tej bazie (Database= w connection stringu)
+        *self.meta.lock().await = None;
+
+        let mut client = self.maintenance_client().await?;
+        let quoted = quote_ident(database);
+
+        if !force {
+            client
+                .execute(format!("DROP DATABASE {}", quoted), &[])
+                .await
+                .map_err(map_tiberius_error)?;
+            return Ok(());
+        }
+
+        // SPID-y naszych kart w tej bazie - po udanym DROP beda rozlaczone, wiec karta
+        // polaczy od nowa zamiast zwracac blad zerwanego polaczenia.
+        // (sys.dm_exec_sessions wymaga VIEW SERVER STATE - bez tego pomijamy.)
+        let spids: Vec<i16> = match client
+            .query(
+                "SELECT CAST(session_id AS smallint) FROM sys.dm_exec_sessions \
+                 WHERE database_id = DB_ID(@P1)",
+                &[&database],
+            )
+            .await
+        {
+            Ok(stream) => stream
+                .into_first_result()
+                .await
+                .map(|rows| rows.iter().filter_map(|r| r.get::<i16, _>(0)).collect())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        // Jak SSMS "Close existing connections": SINGLE_USER wycofuje transakcje
+        // i rozlacza wszystkich; DROP w tym samym batchu, zanim ktos zajmie jedyne miejsce.
+        let result = client
+            .execute(
+                format!(
+                    "ALTER DATABASE {q} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {q};",
+                    q = quoted
+                ),
+                &[],
+            )
+            .await;
+
+        if let Err(e) = result {
+            // Nie zostawiamy bazy w SINGLE_USER, jesli DROP sie nie udal. Po zerwanym
+            // polaczeniu probujemy z nowego (jedyne miejsce zwolnilo sie razem z nim).
+            let restore = format!(
+                "IF DB_ID({lit}) IS NOT NULL ALTER DATABASE {q} SET MULTI_USER",
+                lit = sql_string(database),
+                q = quoted
+            );
+            let mut restored = !is_connection_error(&e)
+                && client.execute(restore.as_str(), &[]).await.is_ok();
+            if !restored {
+                if let Ok(mut retry) = self.maintenance_client().await {
+                    restored = retry.execute(restore.as_str(), &[]).await.is_ok();
+                }
+            }
+            let mut err = map_tiberius_error(e);
+            if !restored {
+                err.message.push_str(&format!(
+                    "\n\nThe database may have been left in SINGLE_USER mode. Restore it with:\nALTER DATABASE {} SET MULTI_USER",
+                    quoted
+                ));
+            }
+            return Err(err);
+        }
+
+        // Dopiero po sukcesie: nieudany DROP nie moze wycofac transakcji otwartych w kartach
+        for session in self.sessions.lock().await.values() {
+            // Zajeta = zapytanie w toku; samo oznaczy needs_reconnect po bledzie polaczenia
+            if let Ok(slot) = session.conn.try_lock() {
+                if slot.as_ref().and_then(|c| c.spid).is_some_and(|s| spids.contains(&s)) {
+                    session.needs_reconnect.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

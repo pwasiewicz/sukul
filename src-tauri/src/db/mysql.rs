@@ -27,6 +27,10 @@ impl MysqlBackend {
     }
 }
 
+const MAINTENANCE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Ile DROP DATABASE czeka na blokady metadanych otwartych transakcji.
+const DROP_LOCK_WAIT_SECS: u32 = 15;
+
 /// `` `name` `` z escapowaniem backticka.
 fn quote_ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
@@ -410,6 +414,75 @@ impl DatabaseBackend for MysqlBackend {
 
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
         format!("SELECT * FROM {}.{} LIMIT {};", quote_ident(schema), quote_ident(table), limit)
+    }
+
+    async fn drop_database(&self, database: &str, force: bool) -> Result<(), DbError> {
+        // Niedostepny serwer nie moze zawiesic operacji (i dialogu) na czas TCP
+        let mut conn = tokio::time::timeout(MAINTENANCE_CONNECT_TIMEOUT, self.pool.get_conn())
+            .await
+            .map_err(|_| {
+                DbError::from(format!(
+                    "Connection timed out after {} s",
+                    MAINTENANCE_CONNECT_TIMEOUT.as_secs()
+                ))
+            })?
+            .map_err(map_mysql_error)?;
+
+        // Polaczenia, ktorych nie dalo sie zabic (brak CONNECTION_ADMIN/SUPER dla cudzych)
+        let mut not_killed: Vec<u64> = Vec::new();
+        if force {
+            // Bez uprawnienia PROCESS lista zawiera tylko polaczenia tego uzytkownika
+            let ids: Vec<u64> = conn
+                .exec(
+                    "SELECT ID FROM information_schema.PROCESSLIST \
+                     WHERE DB = ? AND ID <> CONNECTION_ID()",
+                    (database,),
+                )
+                .await
+                .map_err(map_mysql_error)?;
+            for &id in &ids {
+                match conn.query_drop(format!("KILL {}", id)).await {
+                    Ok(()) => {}
+                    // 1094 = Unknown thread id (polaczenie zdazylo sie zakonczyc)
+                    Err(mysql_async::Error::Server(s)) if s.code == 1094 => {}
+                    // 1095 = not owner of thread: nie przerywamy - DROP nie wymaga braku
+                    // polaczen, przeszkadzaja mu tylko blokady otwartych transakcji
+                    Err(mysql_async::Error::Server(s)) if s.code == 1095 => not_killed.push(id),
+                    Err(e) => return Err(map_mysql_error(e)),
+                }
+            }
+            // Zabite sesje naszych kart: nastepne zapytanie wezmie nowe polaczenie z puli
+            for session in self.sessions.lock().await.values() {
+                if let Ok(mut slot) = session.try_lock() {
+                    let id = slot.as_ref().map(|c| c.id() as u64);
+                    if id.is_some_and(|id| ids.contains(&id) && !not_killed.contains(&id)) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+
+        // MySQL nie odmawia przy polaczeniach do bazy, ale czeka na blokady metadanych
+        // otwartych transakcji (domyslnie rok) - ograniczamy czekanie.
+        conn.query_drop(format!("SET SESSION lock_wait_timeout = {}", DROP_LOCK_WAIT_SECS))
+            .await
+            .map_err(map_mysql_error)?;
+        let result = conn
+            .query_drop(format!("DROP DATABASE {}", quote_ident(database)))
+            .await
+            .map_err(map_mysql_error);
+        let _ = conn.query_drop("SET SESSION lock_wait_timeout = DEFAULT").await;
+
+        result.map_err(|mut err| {
+            if !not_killed.is_empty() {
+                err.message.push_str(&format!(
+                    "\n\n{} connection(s) could not be killed (KILL requires CONNECTION_ADMIN or SUPER): {}",
+                    not_killed.len(),
+                    not_killed.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
+                ));
+            }
+            err
+        })
     }
 }
 

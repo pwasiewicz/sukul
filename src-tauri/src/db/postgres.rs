@@ -90,7 +90,43 @@ impl PostgresBackend {
         sessions.insert(query_id.to_string(), session.clone());
         Ok(session)
     }
+
+    /// Baza, do ktorej laczy sie connection string (bez `dbname` libpq bierze nazwe uzytkownika).
+    fn default_database(&self) -> Option<&str> {
+        self.base_config.get_dbname().or(self.base_config.get_user())
+    }
+
+    /// Osobne polaczenie do bazy innej niz `except` (PG nie pozwala usunac bazy,
+    /// do ktorej jest sie podlaczonym).
+    async fn maintenance_client(&self, except: &str) -> Result<Client, DbError> {
+        let mut last_err = None;
+        for db in ["postgres", "template1"] {
+            if db == except {
+                continue;
+            }
+            let mut config = self.base_config.clone();
+            config.dbname(db);
+            // Bez connect_timeout niedostepny host wieszalby DROP (i dialog) na czas TCP
+            if config.get_connect_timeout().is_none() {
+                config.connect_timeout(MAINTENANCE_CONNECT_TIMEOUT);
+            }
+            match config.connect(self.tls.clone()).await {
+                Ok((client, connection)) => {
+                    tokio::spawn(async move {
+                        if let Err(e) = connection.await {
+                            log::warn!("PG maintenance connection closed: {}", e);
+                        }
+                    });
+                    return Ok(client);
+                }
+                Err(e) => last_err = Some(map_query_error(e)),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| DbError::from("No maintenance database available".to_string())))
+    }
 }
+
+const MAINTENANCE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn build_pool(config: tokio_postgres::Config, tls: MakeTlsConnector, max_size: usize) -> Result<Pool, DbError> {
     let mgr_config = ManagerConfig {
@@ -527,8 +563,71 @@ impl DatabaseBackend for PostgresBackend {
         })
     }
 
+    async fn drop_database(&self, database: &str, force: bool) -> Result<(), DbError> {
+        let default_db = self.default_database().map(str::to_string);
+
+        // Wlasne polaczenia metadanych do tej bazy blokowalyby DROP
+        if let Some(pool) = self.db_pools.lock().await.remove(database) {
+            pool.close();
+        }
+        if default_db.as_deref() == Some(database) {
+            self.pool.retain(|_, _| false);
+        }
+
+        let result = self.drop_with_maintenance_client(database, force).await;
+
+        // Sesje kart w usunietej bazie sa juz martwe (WITH (FORCE) / pg_terminate_backend).
+        // Dopiero po sukcesie - nieudany DROP nie moze wycofac transakcji otwartych w kartach.
+        if result.is_ok() {
+            self.sessions.lock().await.retain(|_, s| {
+                s.database.as_deref().or(default_db.as_deref()) != Some(database)
+            });
+        }
+        result
+    }
+
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
         format!("SELECT * FROM {}.{} LIMIT {};", quote_ident(schema), quote_ident(table), limit)
+    }
+}
+
+impl PostgresBackend {
+    async fn drop_with_maintenance_client(&self, database: &str, force: bool) -> Result<(), DbError> {
+        let client = self.maintenance_client(database).await?;
+        let quoted = quote_ident(database);
+
+        if !force {
+            return client
+                .batch_execute(&format!("DROP DATABASE {}", quoted))
+                .await
+                .map_err(map_query_error);
+        }
+
+        let version: i32 = client
+            .query_one("SELECT current_setting('server_version_num')::int", &[])
+            .await
+            .map_err(map_query_error)?
+            .get(0);
+        if version >= 130000 {
+            client
+                .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", quoted))
+                .await
+                .map_err(map_query_error)
+        } else {
+            // < 13: bez WITH (FORCE) - konczymy backendy recznie i od razu DROP
+            client
+                .execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                     WHERE datname = $1 AND pid <> pg_backend_pid()",
+                    &[&database],
+                )
+                .await
+                .map_err(map_query_error)?;
+            client
+                .batch_execute(&format!("DROP DATABASE {}", quoted))
+                .await
+                .map_err(map_query_error)
+        }
     }
 }
 

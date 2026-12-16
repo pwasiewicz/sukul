@@ -38,6 +38,7 @@ pub fn run() {
             commands::schema::get_foreign_keys,
             commands::schema::get_schema_columns,
             commands::schema::build_select_query,
+            commands::schema::drop_database,
             commands::workspace::load_workspace,
             commands::workspace::save_workspace,
             commands::export::write_file,

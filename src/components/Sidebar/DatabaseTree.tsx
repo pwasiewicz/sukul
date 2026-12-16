@@ -29,6 +29,7 @@ import { formatError, normalizeError } from "../../utils/errors";
 import { useToast } from "../ToastHost";
 import {
   buildSelectQuery,
+  dropDatabase,
   getColumns,
   getDatabases,
   getRoutineDefinition,
@@ -38,6 +39,7 @@ import {
   importDbeaver,
 } from "../../api/tauri";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
+import { DropDatabaseDialog } from "./DropDatabaseDialog";
 
 interface DatabaseTreeProps {
   workspace: Workspace;
@@ -118,6 +120,9 @@ export const DatabaseTree = memo(function DatabaseTree({
   const [dbChildren, setDbChildren] = useState<Map<string, DbTreeNode[]>>(new Map());
   const [loadingNodes, setLoadingNodes] = useState<Set<string>>(new Set());
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [dropTarget, setDropTarget] = useState<DbTreeNode | null>(null);
+  // Ostatnio klikniety wiersz (podswietlenie + cel klawisza Delete)
+  const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null); // folder id or "__root__"
   const dragRef = useRef<DragState | null>(null);
   const treeContainerRef = useRef<HTMLDivElement>(null);
@@ -587,6 +592,7 @@ export const DatabaseTree = memo(function DatabaseTree({
   const handleContextMenu = useCallback((node: DbTreeNode | null, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    if (node) setActiveNodeId(node.id);
     setContextMenu({ x: e.clientX, y: e.clientY, node });
   }, []);
 
@@ -609,6 +615,7 @@ export const DatabaseTree = memo(function DatabaseTree({
       // Don't fire click if we just finished dragging
       if (dragRef.current?.isDragging) return;
 
+      setActiveNodeId(node.id);
       if (node.meta?.workspaceId) onSelectedChange(node.meta.workspaceId);
 
       if (node.type === "column" || node.type === "routine") return;
@@ -728,6 +735,10 @@ export const DatabaseTree = memo(function DatabaseTree({
           if (node) loadChildren(node);
           break;
         }
+        case "drop-database": {
+          if (node?.meta?.connectionId && node.meta.database) setDropTarget(node);
+          break;
+        }
         case "import-dbeaver": {
           const targetId = node?.type === "folder" ? node.meta!.workspaceId! : null;
           try {
@@ -777,6 +788,59 @@ export const DatabaseTree = memo(function DatabaseTree({
     ]
   );
 
+  const closeDropDialog = useCallback(() => setDropTarget(null), []);
+
+  const activeRow = useMemo(
+    () => (activeNodeId ? rows.find((r) => r.node.id === activeNodeId)?.node : undefined),
+    [rows, activeNodeId]
+  );
+
+  const isProductionConnection = (workspaceId: string | undefined) => {
+    if (!workspaceId) return false;
+    const item = findWorkspaceItem(workspace.items, workspaceId);
+    return item?.kind === "Connection" && item.config.color === "red";
+  };
+
+  const handleTreeKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (e.key !== "Delete") return;
+      const node = activeRow;
+      if (node?.type !== "database" || !node.meta?.connectionId || !node.meta.database) return;
+      e.preventDefault();
+      setDropTarget(node);
+    },
+    [activeRow]
+  );
+
+  // Podswietlony wiersz: klikniety, a gdy zaznaczenie zmieniono z zewnatrz — wiersz polaczenia/folderu
+  const highlightedId =
+    activeRow && activeRow.meta?.workspaceId === selectedWorkspaceId
+      ? activeRow.id
+      : selectedWorkspaceId;
+
+  const confirmDropDatabase = useCallback(
+    async (force: boolean) => {
+      const meta = dropTarget?.meta;
+      if (!meta?.connectionId || !meta.workspaceId || !meta.database) return;
+      const { connectionId, workspaceId, database, engine } = meta;
+      await runSilent("dropDatabase", () => dropDatabase(connectionId, database, force));
+      setDropTarget(null);
+      showToast(`Database "${database}" dropped`, "success", 3000);
+      // Zwiniecie wezlow usunietej bazy + przeladowanie listy baz serwera
+      const dbNodeId = `db-${workspaceId}-${database}`;
+      const inner = `-${workspaceId}-${database}-`;
+      setOpenNodes((prev) => new Set([...prev].filter((id) => id !== dbNodeId && !id.includes(inner))));
+      loadChildren({
+        id: `server-${workspaceId}`,
+        name: "",
+        type: "server",
+        children: [],
+        meta: { connectionId, workspaceId, engine },
+      });
+    },
+    [dropTarget, runSilent, showToast, loadChildren]
+  );
+
   const renderContextMenu = () => {
     if (!contextMenu) return null;
     const node = contextMenu.node;
@@ -805,6 +869,7 @@ export const DatabaseTree = memo(function DatabaseTree({
       items.push({ label: "New Query", action: "new-query" });
       items.push({ label: "Copy name", action: "copy-name" });
       items.push({ label: "Refresh", action: "refresh" });
+      items.push({ label: "Drop Database...", action: "drop-database", separator: true });
     } else if (node.type === "table" || node.type === "view") {
       items.push({ label: "Select Top 1000 Rows", action: "select-top" });
       items.push({ label: "Refresh", action: "refresh" });
@@ -883,8 +948,10 @@ export const DatabaseTree = memo(function DatabaseTree({
       )}
       <div
         ref={treeContainerRef}
-        className={`flex-1 overflow-auto px-1.5 pb-2 ${dropTargetId === "__root__" ? "bg-accent/10" : ""}`}
+        tabIndex={0}
+        className={`flex-1 overflow-auto px-1.5 pb-2 outline-none ${dropTargetId === "__root__" ? "bg-accent/10" : ""}`}
         onScroll={handleTreeScroll}
+        onKeyDown={handleTreeKeyDown}
         onContextMenu={(e) => {
           if (!(e.target as HTMLElement).closest("[data-node-id]")) handleContextMenu(null, e);
         }}
@@ -921,7 +988,10 @@ export const DatabaseTree = memo(function DatabaseTree({
                 depth={depth}
                 isOpen={isOpen}
                 isLoading={loadingNodes.has(node.id)}
-                isSelected={!!node.meta?.workspaceId && node.meta.workspaceId === selectedWorkspaceId}
+                isSelected={
+                  node.id === highlightedId ||
+                  ((node.type === "server" || node.type === "folder") && node.meta?.workspaceId === highlightedId)
+                }
                 isDropTarget={node.type === "folder" && dropTargetId === node.meta?.workspaceId}
                 query={query}
                 onClick={handleRowClick}
@@ -936,6 +1006,15 @@ export const DatabaseTree = memo(function DatabaseTree({
       </div>
 
       {renderContextMenu()}
+      {dropTarget?.meta?.database && (
+        <DropDatabaseDialog
+          database={dropTarget.meta.database}
+          engine={dropTarget.meta.engine ?? "postgres"}
+          isProduction={isProductionConnection(dropTarget.meta.workspaceId)}
+          onConfirm={confirmDropDatabase}
+          onClose={closeDropDialog}
+        />
+      )}
     </div>
   );
 });

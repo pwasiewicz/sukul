@@ -120,4 +120,10 @@ pub trait DatabaseBackend: Send + Sync {
     ) -> Result<ExplainResult, DbError>;
 
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String;
+
+    /// Usuwa baze `database`. `force` = tryb wylaczny: najpierw zamyka wszystkie
+    /// polaczenia do tej bazy (takze cudze), potem DROP. Bez `force` serwer odmowi
+    /// (PG/MSSQL), jesli ktos jest polaczony. Wlasne polaczenia metadanych do tej bazy
+    /// sa zwalniane w obu trybach.
+    async fn drop_database(&self, database: &str, force: bool) -> Result<(), DbError>;
 }

@@ -75,6 +75,10 @@ export const TAURI_COMMANDS = {
     logPrefix: "write_file",
     errorMessage: "Failed to write file",
   },
+  dropDatabase: {
+    logPrefix: "drop_database",
+    errorMessage: "Failed to drop database",
+  },
   getSchemaColumns: {
     logPrefix: "get_schema_columns",
     errorMessage: "Failed to load columns",
