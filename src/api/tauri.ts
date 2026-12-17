@@ -183,6 +183,20 @@ export async function getRoutineDefinition(
   return invoke<string>("get_routine_definition", { connectionId, database, schema, routineName });
 }
 
+export type ScriptAction = "create" | "drop" | "drop_create" | "select" | "insert" | "update" | "delete";
+
+/** "Script as" dla tabeli/widoku (SQL generowany w Rust). */
+export async function scriptObject(
+  connectionId: string,
+  database: string,
+  schema: string,
+  name: string,
+  isView: boolean,
+  action: ScriptAction
+): Promise<string> {
+  return invoke<string>("script_object", { connectionId, database, schema, name, isView, action });
+}
+
 export async function buildSelectQuery(
   connectionId: string,
   schema: string,

@@ -13,6 +13,8 @@ use tokio_postgres::{CancelToken, Client};
 use super::types::*;
 use super::DatabaseBackend;
 
+mod script;
+
 /// Dedykowane polaczenie jednej karty edytora. Dzieki temu `SET`, tabele tymczasowe
 /// i otwarte transakcje zyja miedzy kolejnymi uruchomieniami w tej samej karcie
 /// i nigdy nie przeciekaja do innych kart (jak przy wspolnej puli).
@@ -634,6 +636,30 @@ impl DatabaseBackend for PostgresBackend {
 
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
         format!("SELECT * FROM {}.{} LIMIT {};", quote_ident(schema), quote_ident(table), limit)
+    }
+
+    fn engine(&self) -> DatabaseEngine {
+        DatabaseEngine::Postgres
+    }
+
+    async fn get_create_script(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        _is_view: bool,
+    ) -> Result<String, DbError> {
+        // Rodzaj obiektu (tabela/widok/zmaterializowany) wynika z pg_class.relkind
+        self.create_script(database, schema, name).await
+    }
+
+    async fn get_script_columns(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Result<Vec<ScriptColumn>, DbError> {
+        self.script_columns(database, schema, name).await
     }
 }
 

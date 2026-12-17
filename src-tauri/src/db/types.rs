@@ -90,6 +90,19 @@ pub struct ObjectInfo {
     pub kind: String,
 }
 
+/// Kolumna do szablonow "Script as" (SELECT/INSERT/UPDATE/DELETE).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptColumn {
+    pub name: String,
+    /// Typ z rozmiarem, np. `nvarchar(50)`, `numeric(10,2)` (komentarz przy parametrze).
+    pub data_type: String,
+    pub is_nullable: bool,
+    pub is_primary_key: bool,
+    /// Wartosc nadaje serwer: IDENTITY/serial/auto_increment, kolumna wyliczana, rowversion.
+    /// Pomijana w INSERT i SET.
+    pub is_generated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum DatabaseEngine {

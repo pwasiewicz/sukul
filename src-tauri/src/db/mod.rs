@@ -126,6 +126,25 @@ pub trait DatabaseBackend: Send + Sync {
 
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String;
 
+    fn engine(&self) -> DatabaseEngine;
+
+    /// Skrypt CREATE tabeli albo widoku z katalogu serwera (Script as CREATE).
+    async fn get_create_script(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        is_view: bool,
+    ) -> Result<String, DbError>;
+
+    /// Kolumny tabeli/widoku do szablonow DML (Script as SELECT/INSERT/UPDATE/DELETE).
+    async fn get_script_columns(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Result<Vec<ScriptColumn>, DbError>;
+
     /// Dostep do funkcji tylko dla SQL Server (restore z .bak).
     fn as_mssql(&self) -> Option<&mssql::MssqlBackend> {
         None

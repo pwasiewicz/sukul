@@ -281,8 +281,8 @@ export function AppLayout({
   );
 
   const handleOpenScript = useCallback(
-    (sql: string, workspaceId: string) => {
-      createTab(workspaceId, { sql });
+    (sql: string, workspaceId: string, database?: string) => {
+      createTab(workspaceId, { sql, initialDatabase: database });
     },
     [createTab]
   );

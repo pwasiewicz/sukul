@@ -13,6 +13,8 @@ use super::types::*;
 use super::DatabaseBackend;
 
 mod restore;
+mod rows;
+mod script;
 pub use restore::{build_restore_sql, BackupSet, BackupFile, DirListing, RestoreOptions, RestoreServerInfo, TargetInfo};
 
 type MssqlClient = Client<Compat<TcpStream>>;
@@ -765,6 +767,29 @@ impl DatabaseBackend for MssqlBackend {
 
     fn as_mssql(&self) -> Option<&MssqlBackend> {
         Some(self)
+    }
+
+    fn engine(&self) -> DatabaseEngine {
+        DatabaseEngine::Mssql
+    }
+
+    async fn get_create_script(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        is_view: bool,
+    ) -> Result<String, DbError> {
+        self.create_script(database, schema, name, is_view).await
+    }
+
+    async fn get_script_columns(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Result<Vec<ScriptColumn>, DbError> {
+        self.script_columns(database, schema, name).await
     }
 
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {

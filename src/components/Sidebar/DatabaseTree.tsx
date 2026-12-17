@@ -37,6 +37,8 @@ import {
   getSchemas,
   getTables,
   importDbeaver,
+  scriptObject,
+  type ScriptAction,
 } from "../../api/tauri";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
 import { DropDatabaseDialog } from "./DropDatabaseDialog";
@@ -71,8 +73,8 @@ interface DatabaseTreeProps {
   onServerClick: (workspaceId: string) => void;
   onNewQuery: (workspaceId: string, database?: string) => void;
   onTableSelect: (sql: string, workspaceId: string, database?: string) => void;
-  /** Otwiera SQL w nowej karcie (np. wygenerowany skrypt restore). */
-  onOpenScript: (sql: string, workspaceId: string) => void;
+  /** Otwiera SQL w nowej karcie (skrypt restore, Script as). */
+  onOpenScript: (sql: string, workspaceId: string, database?: string) => void;
   onExecuteQuery: (sql: string, connectionId: string, database?: string) => void;
   onSaveConnection: (config: SavedConnectionConfig, targetFolderId: string | null) => string;
   onEditConnection: (workspaceId: string) => void;
@@ -84,6 +86,31 @@ interface ContextMenuState {
   x: number;
   y: number;
   node: DbTreeNode | null;
+}
+
+interface MenuItem {
+  label: string;
+  action: string;
+  separator?: boolean;
+  children?: MenuItem[];
+}
+
+/** Podmenu "Script as" (akcje `script:<ScriptAction>`). */
+function scriptAsMenu(isView: boolean): MenuItem {
+  const children: MenuItem[] = [
+    { label: "CREATE", action: "script:create" },
+    { label: "DROP", action: "script:drop" },
+    { label: "DROP and CREATE", action: "script:drop_create" },
+    { label: "SELECT", action: "script:select", separator: true },
+  ];
+  if (!isView) {
+    children.push(
+      { label: "INSERT", action: "script:insert" },
+      { label: "UPDATE", action: "script:update" },
+      { label: "DELETE", action: "script:delete" }
+    );
+  }
+  return { label: isView ? "Script View as" : "Script Table as", action: "script-menu", children };
 }
 
 // Custom mouse-based DnD state (HTML5 DnD doesn't work in WebView2)
@@ -136,6 +163,7 @@ export const DatabaseTree = memo(function DatabaseTree({
   const [dbChildren, setDbChildren] = useState<Map<string, DbTreeNode[]>>(new Map());
   const [loadingNodes, setLoadingNodes] = useState<Set<string>>(new Set());
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [openSubmenu, setOpenSubmenu] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<DbTreeNode | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
   // Ostatnio klikniety wiersz (podswietlenie + cel klawisza Delete)
@@ -612,6 +640,7 @@ export const DatabaseTree = memo(function DatabaseTree({
     e.stopPropagation();
     if (node) setActiveNodeId(node.id);
     setContextMenu({ x: e.clientX, y: e.clientY, node });
+    setOpenSubmenu(null);
   }, []);
 
   const handleNodeDoubleClick = useCallback(
@@ -663,6 +692,27 @@ export const DatabaseTree = memo(function DatabaseTree({
       e.stopPropagation();
       const node = contextMenu?.node;
       setContextMenu(null);
+
+      if (action.startsWith("script:")) {
+        const meta = node?.meta;
+        if (!node || !meta?.connectionId || !meta.workspaceId || !meta.database) return;
+        try {
+          const sql = await run("scriptObject", () =>
+            scriptObject(
+              meta.connectionId!,
+              meta.database!,
+              meta.schema ?? "public",
+              meta.table ?? node.name,
+              node.type === "view",
+              action.slice("script:".length) as ScriptAction
+            )
+          );
+          onOpenScript(sql, meta.workspaceId, meta.database);
+        } catch {
+          // toast z useTauriCommand
+        }
+        return;
+      }
 
       switch (action) {
         case "new-folder": {
@@ -819,6 +869,7 @@ export const DatabaseTree = memo(function DatabaseTree({
       loadChildren,
       onSaveConnection,
       onTableSelect,
+      onOpenScript,
       workspace,
       run,
       runSilent,
@@ -915,7 +966,7 @@ export const DatabaseTree = memo(function DatabaseTree({
   const renderContextMenu = () => {
     if (!contextMenu) return null;
     const node = contextMenu.node;
-    const items: { label: string; action: string; separator?: boolean }[] = [];
+    const items: MenuItem[] = [];
 
     if (!node) {
       items.push({ label: "New Folder", action: "new-folder" });
@@ -949,7 +1000,8 @@ export const DatabaseTree = memo(function DatabaseTree({
       items.push({ label: "Drop Database...", action: "drop-database", separator: node.meta?.engine !== "mssql" });
     } else if (node.type === "table" || node.type === "view") {
       items.push({ label: "Select Top 1000 Rows", action: "select-top" });
-      items.push({ label: "Refresh", action: "refresh" });
+      items.push(scriptAsMenu(node.type === "view"));
+      items.push({ label: "Refresh", action: "refresh", separator: true });
     } else if (node.type === "routine") {
       items.push({ label: "Script as CREATE", action: "script-routine" });
     } else if (node.type === "schema") {
@@ -964,14 +1016,47 @@ export const DatabaseTree = memo(function DatabaseTree({
         style={{ left: contextMenu.x, top: contextMenu.y }}
       >
         {items.map((item) => (
-          <div key={item.action}>
+          <div
+            key={item.action}
+            className="relative"
+            onMouseEnter={() => setOpenSubmenu(item.children ? item.action : null)}
+          >
             {item.separator && <div className="menu-separator" />}
-            <button
-              onClick={menuAction(item.action)}
-              className="menu-item"
-            >
-              {item.label}
-            </button>
+            {item.children ? (
+              <>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOpenSubmenu((cur) => (cur === item.action ? null : item.action));
+                  }}
+                  className="menu-item"
+                  data-open={openSubmenu === item.action || undefined}
+                >
+                  {item.label}
+                  <ChevronRightIcon size={12} className="opacity-70" />
+                </button>
+                {openSubmenu === item.action && (
+                  <div
+                    className={`popover absolute top-0 -mt-1 min-w-[170px] ${
+                      contextMenu.x + 420 > window.innerWidth ? "right-full mr-1" : "left-full ml-1"
+                    }`}
+                  >
+                    {item.children.map((child) => (
+                      <div key={child.action}>
+                        {child.separator && <div className="menu-separator" />}
+                        <button onClick={menuAction(child.action)} className="menu-item">
+                          {child.label}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            ) : (
+              <button onClick={menuAction(item.action)} className="menu-item">
+                {item.label}
+              </button>
+            )}
           </div>
         ))}
       </div>

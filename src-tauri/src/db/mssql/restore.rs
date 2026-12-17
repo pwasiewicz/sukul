@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tiberius::Row;
 
+use super::rows::{col_bool, col_date, col_num, col_str, first_result, result_sets};
 use super::{is_connection_error, map_tiberius_error, quote_ident, sql_string, MssqlBackend, MssqlClient};
 use crate::db::types::DbError;
 
@@ -194,54 +194,10 @@ pub fn build_restore_sql(opts: &RestoreOptions) -> String {
     sql
 }
 
-fn col_str(row: &Row, col: &str) -> Option<String> {
-    row.try_get::<&str, _>(col).ok().flatten().map(|s| s.to_string())
-}
-
-fn col_num(row: &Row, col: &str) -> Option<f64> {
-    if let Ok(Some(v)) = row.try_get::<u8, _>(col) {
-        return Some(v as f64);
-    }
-    if let Ok(Some(v)) = row.try_get::<i16, _>(col) {
-        return Some(v as f64);
-    }
-    if let Ok(Some(v)) = row.try_get::<i32, _>(col) {
-        return Some(v as f64);
-    }
-    if let Ok(Some(v)) = row.try_get::<i64, _>(col) {
-        return Some(v as f64);
-    }
-    if let Ok(Some(v)) = row.try_get::<f64, _>(col) {
-        return Some(v);
-    }
-    if let Ok(Some(v)) = row.try_get::<tiberius::numeric::Numeric, _>(col) {
-        return Some(v.value() as f64 / 10f64.powi(v.scale() as i32));
-    }
-    None
-}
-
-fn col_bool(row: &Row, col: &str) -> bool {
-    if let Ok(Some(v)) = row.try_get::<bool, _>(col) {
-        return v;
-    }
-    col_num(row, col).is_some_and(|v| v != 0.0)
-}
-
-fn col_date(row: &Row, col: &str) -> Option<String> {
-    row.try_get::<chrono::NaiveDateTime, _>(col)
-        .ok()
-        .flatten()
-        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-}
-
 /// Katalog nadrzedny sciezki pliku (bez koncowego separatora).
 fn parent_dir(path: &str) -> Option<String> {
     let idx = path.rfind(['\\', '/'])?;
     Some(path[..idx].to_string())
-}
-
-async fn first_result(client: &mut MssqlClient, sql: &str) -> Result<Vec<Row>, tiberius::error::Error> {
-    client.query(sql, &[]).await?.into_first_result().await
 }
 
 /// Zapytanie z limitem czasu (blad = przekroczenie). Polaczenie po przekroczeniu jest
@@ -255,24 +211,6 @@ async fn with_timeout<T>(
         Ok(r) => r.map_err(map_tiberius_error),
         Err(_) => Err(DbError::from(format!("{} timed out after {} s", what, limit.as_secs()))),
     }
-}
-
-/// Wyniki zapytania jako zestawy (nowy zestaw na kazde Metadata, takze pusty).
-async fn result_sets(stream: tiberius::QueryStream<'_>) -> Result<Vec<Vec<Row>>, tiberius::error::Error> {
-    use futures_util::TryStreamExt;
-    let mut sets: Vec<Vec<Row>> = Vec::new();
-    let mut stream = stream;
-    while let Some(item) = stream.try_next().await? {
-        match item {
-            tiberius::QueryItem::Metadata(_) => sets.push(Vec::new()),
-            tiberius::QueryItem::Row(row) => {
-                if let Some(last) = sets.last_mut() {
-                    last.push(row);
-                }
-            }
-        }
-    }
-    Ok(sets)
 }
 
 impl MssqlBackend {

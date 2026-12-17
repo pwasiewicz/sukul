@@ -79,6 +79,10 @@ export const TAURI_COMMANDS = {
     logPrefix: "write_file",
     errorMessage: "Failed to write file",
   },
+  scriptObject: {
+    logPrefix: "script_object",
+    errorMessage: "Failed to generate script",
+  },
   dropDatabase: {
     logPrefix: "drop_database",
     errorMessage: "Failed to drop database",

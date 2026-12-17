@@ -160,7 +160,8 @@ body {
   cursor: pointer;
 }
 
-.menu-item:hover {
+.menu-item:hover,
+.menu-item[data-open] {
   background: var(--color-accent);
   color: var(--color-on-accent);
 }

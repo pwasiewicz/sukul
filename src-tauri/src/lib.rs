@@ -1,5 +1,6 @@
 mod commands;
 mod db;
+mod scriptgen;
 mod sqlgen;
 mod ssh_tunnel;
 mod state;
@@ -40,6 +41,7 @@ pub fn run() {
             commands::schema::get_schema_columns,
             commands::schema::build_select_query,
             commands::schema::drop_database,
+            commands::schema::script_object,
             commands::restore::restore_server_info,
             commands::restore::restore_list_dir,
             commands::restore::restore_read_headers,

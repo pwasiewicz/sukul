@@ -443,6 +443,66 @@ impl DatabaseBackend for MysqlBackend {
         format!("SELECT * FROM {}.{} LIMIT {};", quote_ident(schema), quote_ident(table), limit)
     }
 
+    fn engine(&self) -> DatabaseEngine {
+        DatabaseEngine::Mysql
+    }
+
+    async fn get_create_script(
+        &self,
+        _database: &str,
+        schema: &str,
+        name: &str,
+        is_view: bool,
+    ) -> Result<String, DbError> {
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let sql = format!(
+            "SHOW CREATE {} {}.{}",
+            if is_view { "VIEW" } else { "TABLE" },
+            quote_ident(schema),
+            quote_ident(name)
+        );
+        let row: Option<mysql_async::Row> = conn.query_first(sql).await.map_err(map_mysql_error)?;
+        // Druga kolumna: "Create Table" / "Create View"
+        let ddl = row
+            .and_then(|r| r.get::<String, usize>(1))
+            .ok_or_else(|| DbError::from(format!("{}.{} not found", quote_ident(schema), quote_ident(name))))?;
+        Ok(format!("{};", ddl.trim_end_matches(';')))
+    }
+
+    async fn get_script_columns(
+        &self,
+        _database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Result<Vec<ScriptColumn>, DbError> {
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let rows: Vec<mysql_async::Row> = conn
+            .exec(
+                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, \
+                        CASE WHEN COLUMN_KEY = 'PRI' THEN 1 ELSE 0 END AS is_pk, \
+                        CASE WHEN EXTRA LIKE '%auto_increment%' OR EXTRA LIKE '%GENERATED%' THEN 1 ELSE 0 END AS is_gen \
+                 FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                 ORDER BY ORDINAL_POSITION",
+                (schema, name),
+            )
+            .await
+            .map_err(map_mysql_error)?;
+        if rows.is_empty() {
+            return Err(DbError::from(format!("{}.{} not found", quote_ident(schema), quote_ident(name))));
+        }
+        Ok(rows
+            .iter()
+            .map(|r| ScriptColumn {
+                name: r.get::<String, _>(0).unwrap_or_default(),
+                data_type: r.get::<String, _>(1).unwrap_or_default(),
+                is_nullable: r.get::<String, _>(2).unwrap_or_default() == "YES",
+                is_primary_key: r.get::<i32, _>(3).unwrap_or(0) != 0,
+                is_generated: r.get::<i32, _>(4).unwrap_or(0) != 0,
+            })
+            .collect())
+    }
+
     async fn drop_database(&self, database: &str, force: bool) -> Result<(), DbError> {
         // Niedostepny serwer nie moze zawiesic operacji (i dialogu) na czas TCP
         let mut conn = tokio::time::timeout(MAINTENANCE_CONNECT_TIMEOUT, self.pool.get_conn())

@@ -1,6 +1,10 @@
 use tauri::State;
 
 use crate::db::types::*;
+use crate::scriptgen::{
+    batch_separator, delete_template, drop_statement, insert_template, select_template, update_template,
+    ScriptAction,
+};
 use crate::state::AppState;
 
 #[tauri::command]
@@ -195,4 +199,45 @@ pub async fn drop_database(
     };
     log::info!("drop_database: {} (force: {})", database, force);
     backend.drop_database(&database, force).await
+}
+
+/// "Script as" dla tabeli/widoku: CREATE z katalogu serwera, DROP, DROP + CREATE
+/// i szablony SELECT/INSERT/UPDATE/DELETE z parametrami `:nazwa`.
+#[tauri::command]
+pub async fn script_object(
+    connection_id: String,
+    database: String,
+    schema: String,
+    name: String,
+    is_view: bool,
+    action: ScriptAction,
+    state: State<'_, AppState>,
+) -> Result<String, DbError> {
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    let engine = backend.engine();
+    let columns = if action.needs_columns() {
+        backend.get_script_columns(&database, &schema, &name).await?
+    } else {
+        Vec::new()
+    };
+    Ok(match action {
+        ScriptAction::Create => backend.get_create_script(&database, &schema, &name, is_view).await?,
+        ScriptAction::Drop => drop_statement(&engine, &schema, &name, is_view),
+        ScriptAction::DropCreate => format!(
+            "{}{}{}",
+            drop_statement(&engine, &schema, &name, is_view),
+            batch_separator(&engine),
+            backend.get_create_script(&database, &schema, &name, is_view).await?
+        ),
+        ScriptAction::Select => select_template(&engine, &schema, &name, &columns),
+        ScriptAction::Insert => insert_template(&engine, &schema, &name, &columns),
+        ScriptAction::Update => update_template(&engine, &schema, &name, &columns),
+        ScriptAction::Delete => delete_template(&engine, &schema, &name, &columns),
+    })
 }

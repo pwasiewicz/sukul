@@ -4,7 +4,7 @@
 use crate::db::types::{ColumnMeta, DatabaseEngine};
 use serde_json::Value;
 
-fn quote_ident(engine: &DatabaseEngine, name: &str) -> String {
+pub(crate) fn quote_ident(engine: &DatabaseEngine, name: &str) -> String {
     match engine {
         DatabaseEngine::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
         DatabaseEngine::Mssql => format!("[{}]", name.replace(']', "]]")),
