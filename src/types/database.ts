@@ -30,6 +30,38 @@ export interface ColumnInfo {
   ordinal_position: number;
 }
 
+/** Kolumna w drzewie obiektow. */
+export interface TreeColumn {
+  name: string;
+  /** Typ z rozmiarem, np. nvarchar(50) */
+  data_type: string;
+  is_nullable: boolean;
+  is_primary_key: boolean;
+  is_foreign_key: boolean;
+  is_generated: boolean;
+}
+
+export type TableChildKind = "pk" | "unique" | "fk" | "check" | "default" | "exclude" | "index" | "trigger";
+
+/** Klucz, ograniczenie, indeks albo trigger tabeli (skrypty generuje Rust). */
+export interface TableChild {
+  name: string;
+  kind: TableChildKind;
+  detail: string;
+  disabled: boolean;
+  create_sql: string | null;
+  drop_sql: string;
+}
+
+export interface TableDetails {
+  columns: TreeColumn[];
+  keys: TableChild[];
+  constraints: TableChild[];
+  indexes: TableChild[];
+  triggers: TableChild[];
+  batch_separator: string;
+}
+
 /** Obiekt bazy w indeksie wyszukiwarki (Ctrl+T). */
 export interface ObjectInfo {
   schema: string;
@@ -144,7 +176,18 @@ export interface RoutineInfo {
   data_type: string | null;
 }
 
-export type TreeNodeType = "folder" | "server" | "database" | "schema" | "category" | "table" | "view" | "routine" | "column";
+export type TreeNodeType =
+  | "folder"
+  | "server"
+  | "database"
+  | "schema"
+  | "category"
+  | "table"
+  | "view"
+  | "routine"
+  | "column"
+  /** Klucz, ograniczenie, indeks albo trigger tabeli — `meta.child` */
+  | "child";
 
 export interface DbTreeNode {
   id: string;
@@ -163,6 +206,13 @@ export interface DbTreeNode {
     isConnected?: boolean;
     routineType?: string;
     color?: string;
+    /** Dopisek wyszarzony za nazwa (typ kolumny, kolumny indeksu, zdarzenia triggera) */
+    detail?: string;
+    isForeignKey?: boolean;
+    /** Obiekt podrzedny tabeli ze skryptami CREATE/DROP */
+    child?: TableChild;
+    /** Separator wsadow do DROP + CREATE (GO w MSSQL) */
+    batchSeparator?: string;
   };
 }
 

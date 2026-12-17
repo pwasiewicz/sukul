@@ -12,6 +12,7 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use super::types::*;
 use super::DatabaseBackend;
 
+mod details;
 mod restore;
 mod rows;
 mod script;
@@ -470,52 +471,13 @@ impl DatabaseBackend for MssqlBackend {
             .collect())
     }
 
-    async fn get_columns(
+    async fn get_table_details(
         &self,
         database: &str,
         schema: &str,
         table: &str,
-    ) -> Result<Vec<ColumnInfo>, DbError> {
-        let mut guard = self.meta_client().await?;
-        let client = guard.as_mut().expect("meta client");
-        let query = format!(
-            "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE, c.ORDINAL_POSITION, \
-             CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 1 ELSE 0 END AS is_pk \
-             FROM {db}.INFORMATION_SCHEMA.COLUMNS c \
-             LEFT JOIN ( \
-                 SELECT ku.COLUMN_NAME \
-                 FROM {db}.INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
-                 JOIN {db}.INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku \
-                     ON tc.CONSTRAINT_NAME = ku.CONSTRAINT_NAME \
-                     AND tc.TABLE_SCHEMA = ku.TABLE_SCHEMA \
-                 WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' \
-                     AND tc.TABLE_SCHEMA = @P1 \
-                     AND tc.TABLE_NAME = @P2 \
-             ) pk ON c.COLUMN_NAME = pk.COLUMN_NAME \
-             WHERE c.TABLE_SCHEMA = @P1 AND c.TABLE_NAME = @P2 \
-             ORDER BY c.ORDINAL_POSITION",
-            db = quote_ident(database)
-        );
-        let schema_owned = schema.to_string();
-        let table_owned = table.to_string();
-        let rows = client
-            .query(query, &[&schema_owned, &table_owned])
-            .await
-            .map_err(|e| self.meta_err(e))?
-            .into_first_result()
-            .await
-            .map_err(|e| self.meta_err(e))?;
-
-        Ok(rows
-            .iter()
-            .map(|r| ColumnInfo {
-                name: r.get::<&str, _>(0).unwrap_or("").to_string(),
-                data_type: r.get::<&str, _>(1).unwrap_or("").to_string(),
-                is_nullable: r.get::<&str, _>(2).unwrap_or("NO") == "YES",
-                ordinal_position: r.get::<i32, _>(3).unwrap_or(0),
-                is_primary_key: r.get::<i32, _>(4).unwrap_or(0) != 0,
-            })
-            .collect())
+    ) -> Result<TableDetails, DbError> {
+        self.table_details(database, schema, table).await
     }
 
     async fn get_schema_columns(

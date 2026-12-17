@@ -126,6 +126,29 @@ export const KeyIcon = (p: IconProps) => (
   </Svg>
 );
 
+/** Indeks: wiersze z zakladka (jak w spisie) */
+export const IndexIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M4 6h10M4 12h10M4 18h10" />
+    <path d="m17 9 3-3-3-3M17 21l3-3-3-3" />
+  </Svg>
+);
+
+/** Trigger: blyskawica */
+export const TriggerIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M13 3 5 13.5h6L10 21l8-10.5h-6z" />
+  </Svg>
+);
+
+/** Ograniczenie CHECK/DEFAULT: tarcza */
+export const ConstraintIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 3.5 5 6v5.5c0 4.2 3 7.6 7 9 4-1.4 7-4.8 7-9V6z" />
+    <path d="m9 12 2 2 4-4" />
+  </Svg>
+);
+
 export const ChevronRightIcon = (p: IconProps) => (
   <Svg {...p}>
     <path d="m9.5 6 6 6-6 6" />

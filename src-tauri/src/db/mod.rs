@@ -78,12 +78,14 @@ pub trait DatabaseBackend: Send + Sync {
 
     async fn get_tables(&self, database: &str, schema: &str) -> Result<Vec<TableInfo>, DbError>;
 
-    async fn get_columns(
+    /// Kolumny, klucze, ograniczenia, indeksy i triggery tabeli/widoku (drzewo obiektow),
+    /// ze skryptami CREATE/DROP kazdego obiektu podrzednego.
+    async fn get_table_details(
         &self,
         database: &str,
         schema: &str,
         table: &str,
-    ) -> Result<Vec<ColumnInfo>, DbError>;
+    ) -> Result<TableDetails, DbError>;
 
     /// Kolumny wszystkich tabel i widokow schematu jednym zapytaniem (autouzupelnianie;
     /// `get_columns` per tabela to N zapytan). Posortowane po tabeli i pozycji kolumny.

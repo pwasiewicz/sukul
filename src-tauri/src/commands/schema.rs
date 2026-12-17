@@ -129,13 +129,13 @@ pub async fn get_routine_definition(
 }
 
 #[tauri::command]
-pub async fn get_columns(
+pub async fn get_table_details(
     connection_id: String,
     database: String,
     schema: String,
     table: String,
     state: State<'_, AppState>,
-) -> Result<Vec<ColumnInfo>, DbError> {
+) -> Result<TableDetails, DbError> {
     let backend = {
         let connections = state.connections.lock().await;
         connections
@@ -144,7 +144,7 @@ pub async fn get_columns(
             .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
     };
     backend
-        .get_columns(&database, &schema, &table)
+        .get_table_details(&database, &schema, &table)
         .await
 }
 

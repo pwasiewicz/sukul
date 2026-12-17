@@ -56,6 +56,63 @@ pub struct ColumnInfo {
     pub ordinal_position: i32,
 }
 
+/// Kolumna w drzewie obiektow (wezel tabeli/widoku).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeColumn {
+    pub name: String,
+    /// Typ z rozmiarem, np. `nvarchar(50)`, `numeric(10,2)`.
+    pub data_type: String,
+    pub is_nullable: bool,
+    pub is_primary_key: bool,
+    pub is_foreign_key: bool,
+    /// IDENTITY / serial / auto_increment / kolumna wyliczana.
+    pub is_generated: bool,
+}
+
+/// Rodzaj obiektu podrzednego tabeli (frontend: `TableChildKind`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum TableChildKind {
+    Pk,
+    Unique,
+    Fk,
+    Check,
+    /// DEFAULT jako nazwane ograniczenie (MSSQL)
+    Default,
+    /// EXCLUDE (PG)
+    Exclude,
+    Index,
+    Trigger,
+}
+
+/// Obiekt podrzedny tabeli w drzewie: klucz, ograniczenie, indeks albo trigger.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableChild {
+    pub name: String,
+    pub kind: TableChildKind,
+    /// Krotki opis do drzewa: kolumny, cel klucza obcego, rodzaj indeksu, zdarzenia triggera.
+    pub detail: String,
+    /// Wylaczony (MSSQL: indeks/klucz/trigger, PG/MySQL: trigger).
+    pub disabled: bool,
+    /// Script as CREATE. `None` = rodzaju nie da sie odtworzyc (np. indeks XML).
+    pub create_sql: Option<String>,
+    pub drop_sql: String,
+}
+
+/// Wszystko pod wezlem tabeli/widoku w drzewie — jedno wywolanie (jedna runda przez tunel).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableDetails {
+    pub columns: Vec<TreeColumn>,
+    /// PK, UNIQUE, FK
+    pub keys: Vec<TableChild>,
+    /// CHECK, EXCLUDE (PG), DEFAULT (MSSQL)
+    pub constraints: Vec<TableChild>,
+    pub indexes: Vec<TableChild>,
+    pub triggers: Vec<TableChild>,
+    /// Separator wsadow do skladania DROP + CREATE (`GO` w MSSQL).
+    pub batch_separator: String,
+}
+
 /// Klucz obcy: `schema.table(columns)` -> `ref_schema.ref_table(ref_columns)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForeignKeyInfo {

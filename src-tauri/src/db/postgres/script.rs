@@ -97,7 +97,7 @@ type PgClient = deadpool_postgres::Object;
 
 impl PostgresBackend {
     /// server_version_num, pobierany raz na polaczenie (ten sam serwer dla kazdej bazy).
-    async fn server_version(&self, client: &PgClient) -> Result<i32, DbError> {
+    pub(super) async fn server_version(&self, client: &PgClient) -> Result<i32, DbError> {
         if let Some(v) = self.server_version.get() {
             return Ok(*v);
         }

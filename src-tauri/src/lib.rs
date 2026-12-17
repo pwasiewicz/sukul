@@ -33,7 +33,7 @@ pub fn run() {
             commands::schema::get_databases,
             commands::schema::get_schemas,
             commands::schema::get_tables,
-            commands::schema::get_columns,
+            commands::schema::get_table_details,
             commands::schema::get_routines,
             commands::schema::get_object_index,
             commands::schema::get_routine_definition,

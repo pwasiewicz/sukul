@@ -13,6 +13,7 @@ use tokio_postgres::{CancelToken, Client};
 use super::types::*;
 use super::DatabaseBackend;
 
+mod details;
 mod script;
 
 /// Dedykowane polaczenie jednej karty edytora. Dzieki temu `SET`, tabele tymczasowe
@@ -383,46 +384,13 @@ impl DatabaseBackend for PostgresBackend {
             .collect())
     }
 
-    async fn get_columns(
+    async fn get_table_details(
         &self,
         database: &str,
         schema: &str,
         table: &str,
-    ) -> Result<Vec<ColumnInfo>, DbError> {
-        let client = self.client_for_db(database).await?;
-
-        let rows = client
-            .query(
-                "SELECT c.column_name, c.data_type, c.is_nullable, c.ordinal_position,
-                        CASE WHEN pk.column_name IS NOT NULL THEN true ELSE false END as is_pk
-                 FROM information_schema.columns c
-                 LEFT JOIN (
-                     SELECT ku.column_name
-                     FROM information_schema.table_constraints tc
-                     JOIN information_schema.key_column_usage ku
-                         ON tc.constraint_name = ku.constraint_name
-                         AND tc.table_schema = ku.table_schema
-                     WHERE tc.constraint_type = 'PRIMARY KEY'
-                         AND tc.table_schema = $1
-                         AND tc.table_name = $2
-                 ) pk ON c.column_name = pk.column_name
-                 WHERE c.table_schema = $1 AND c.table_name = $2
-                 ORDER BY c.ordinal_position",
-                &[&schema, &table],
-            )
-            .await
-            .map_err(map_query_error)?;
-
-        Ok(rows
-            .iter()
-            .map(|r| ColumnInfo {
-                name: r.get(0),
-                data_type: r.get(1),
-                is_nullable: r.get::<_, String>(2) == "YES",
-                ordinal_position: r.get(3),
-                is_primary_key: r.get(4),
-            })
-            .collect())
+    ) -> Result<TableDetails, DbError> {
+        self.table_details(database, schema, table).await
     }
 
     async fn get_schema_columns(

@@ -24,7 +24,7 @@ fn format_type(type_name: &str, max_length: i64, precision: i64, scale: i64) -> 
     }
 }
 
-fn column_type(r: &Row) -> String {
+pub(super) fn column_type(r: &Row) -> String {
     let name = col_str(r, "type_name").unwrap_or_default();
     if col_bool(r, "is_user_defined") {
         // Typ aliasowy niesie rozmiar w sobie
@@ -39,7 +39,7 @@ fn column_type(r: &Row) -> String {
     )
 }
 
-fn referential_action(kind: &str, desc: Option<String>) -> String {
+pub(super) fn referential_action(kind: &str, desc: Option<String>) -> String {
     match desc.as_deref() {
         Some("CASCADE") => format!(" ON {kind} CASCADE"),
         Some("SET_NULL") => format!(" ON {kind} SET NULL"),
@@ -49,7 +49,7 @@ fn referential_action(kind: &str, desc: Option<String>) -> String {
 }
 
 /// Kolejne grupy wierszy o tej samej wartosci kolumny `key` (wynik posortowany po niej).
-fn groups<'a>(rows: &'a [Row], key: &str) -> Vec<(String, Vec<&'a Row>)> {
+pub(super) fn groups<'a>(rows: &'a [Row], key: &str) -> Vec<(String, Vec<&'a Row>)> {
     let mut out: Vec<(String, Vec<&Row>)> = Vec::new();
     for r in rows {
         let k = col_str(r, key).unwrap_or_default();
@@ -61,7 +61,7 @@ fn groups<'a>(rows: &'a [Row], key: &str) -> Vec<(String, Vec<&'a Row>)> {
     out
 }
 
-fn key_columns(rows: &[&Row]) -> String {
+pub(super) fn key_columns(rows: &[&Row]) -> String {
     rows.iter()
         .map(|r| {
             format!(
@@ -75,7 +75,7 @@ fn key_columns(rows: &[&Row]) -> String {
 }
 
 /// Nazwa obiektu w bazie `database` dla OBJECT_ID (dziala z dowolnego kontekstu).
-fn object_name(database: &str, schema: &str, name: &str) -> String {
+pub(super) fn object_name(database: &str, schema: &str, name: &str) -> String {
     format!("{}.{}.{}", quote_ident(database), quote_ident(schema), quote_ident(name))
 }
 

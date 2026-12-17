@@ -4,7 +4,7 @@ import type {
   MultiQueryResult,
   ExplainResult,
   TableInfo,
-  ColumnInfo,
+  TableDetails,
   RoutineInfo,
   ObjectInfo,
   SavedConnectionConfig,
@@ -135,13 +135,14 @@ export async function getTables(
   return invoke<TableInfo[]>("get_tables", { connectionId, database, schema });
 }
 
-export async function getColumns(
+/** Kolumny, klucze, ograniczenia, indeksy i triggery tabeli/widoku (drzewo obiektow). */
+export async function getTableDetails(
   connectionId: string,
   database: string,
   schema: string,
   table: string
-): Promise<ColumnInfo[]> {
-  return invoke<ColumnInfo[]>("get_columns", { connectionId, database, schema, table });
+): Promise<TableDetails> {
+  return invoke<TableDetails>("get_table_details", { connectionId, database, schema, table });
 }
 
 export async function getRoutines(

@@ -47,9 +47,9 @@ export const TAURI_COMMANDS = {
     logPrefix: "get_tables",
     errorMessage: "Failed to load tables",
   },
-  getColumns: {
-    logPrefix: "get_columns",
-    errorMessage: "Failed to load columns",
+  getTableDetails: {
+    logPrefix: "get_table_details",
+    errorMessage: "Failed to load table details",
   },
   getObjectIndex: {
     logPrefix: "get_object_index",

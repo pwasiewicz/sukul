@@ -5,9 +5,11 @@ import {
   ChevronRightIcon,
   CloseIcon,
   ColumnIcon,
+  ConstraintIcon,
   DatabaseIcon,
   FolderIcon,
   FunctionIcon,
+  IndexIcon,
   KeyIcon,
   PlusIcon,
   ProcedureIcon,
@@ -15,6 +17,7 @@ import {
   SearchIcon,
   ServerIcon,
   TableIcon,
+  TriggerIcon,
   ViewIcon,
 } from "../ui/Icons";
 import { ask, open } from "@tauri-apps/plugin-dialog";
@@ -23,6 +26,9 @@ import type {
   WorkspaceItem,
   SavedConnectionConfig,
   DbTreeNode,
+  TableChild,
+  TableDetails,
+  TreeColumn,
 } from "../../types/database";
 import { isDescendantOf, findWorkspaceItem } from "../../utils/workspace";
 import { formatError, normalizeError } from "../../utils/errors";
@@ -30,11 +36,11 @@ import { useToast } from "../ToastHost";
 import {
   buildSelectQuery,
   dropDatabase,
-  getColumns,
   getDatabases,
   getRoutineDefinition,
   getRoutines,
   getSchemas,
+  getTableDetails,
   getTables,
   importDbeaver,
   scriptObject,
@@ -113,6 +119,83 @@ function scriptAsMenu(isView: boolean): MenuItem {
   return { label: isView ? "Script View as" : "Script Table as", action: "script-menu", children };
 }
 
+const CHILD_LABEL: Record<TableChild["kind"], string> = {
+  pk: "Key",
+  unique: "Key",
+  fk: "Key",
+  check: "Constraint",
+  default: "Constraint",
+  exclude: "Constraint",
+  index: "Index",
+  trigger: "Trigger",
+};
+
+/** Podmenu "Script as" klucza/ograniczenia/indeksu/triggera (akcje `child:<rodzaj>`). */
+function scriptChildMenu(child: TableChild): MenuItem {
+  return {
+    label: `Script ${CHILD_LABEL[child.kind]} as`,
+    action: "child-script-menu",
+    children: [
+      { label: "CREATE", action: "child:create" },
+      { label: "DROP", action: "child:drop" },
+      { label: "DROP and CREATE", action: "child:drop_create" },
+    ],
+  };
+}
+
+/** Dopisek kolumny jak w SSMS: "PK, FK, int, not null". */
+function columnDetail(col: TreeColumn): string {
+  const parts: string[] = [];
+  if (col.is_primary_key) parts.push("PK");
+  if (col.is_foreign_key) parts.push("FK");
+  parts.push(col.data_type, col.is_nullable ? "null" : "not null");
+  return parts.join(", ");
+}
+
+/**
+ * Foldery pod tabela/widokiem: Columns, Keys, Constraints, Indexes, Triggers.
+ * Tabela ma zawsze wszystkie (jak SSMS), widok tylko niepuste poza Columns.
+ */
+function tableChildren(node: DbTreeNode, details: TableDetails): DbTreeNode[] {
+  const meta = {
+    connectionId: node.meta!.connectionId,
+    workspaceId: node.meta!.workspaceId,
+    engine: node.meta!.engine,
+    database: node.meta!.database,
+    schema: node.meta!.schema,
+    table: node.meta!.table,
+  };
+  const columns: DbTreeNode[] = details.columns.map((col) => ({
+    id: `${node.id}/col/${col.name}`,
+    name: col.name,
+    type: "column",
+    meta: { ...meta, detail: columnDetail(col), dataType: col.data_type, isPrimaryKey: col.is_primary_key, isForeignKey: col.is_foreign_key },
+  }));
+  const childNodes = (folder: string, items: TableChild[]): DbTreeNode[] =>
+    items.map((child) => ({
+      id: `${node.id}/${folder}/${child.kind}/${child.name}`,
+      name: child.name,
+      type: "child",
+      meta: { ...meta, detail: child.detail, child, batchSeparator: details.batch_separator },
+    }));
+  const folders: [string, string, DbTreeNode[]][] = [
+    ["columns", "Columns", columns],
+    ["keys", "Keys", childNodes("keys", details.keys)],
+    ["constraints", "Constraints", childNodes("constraints", details.constraints)],
+    ["indexes", "Indexes", childNodes("indexes", details.indexes)],
+    ["triggers", "Triggers", childNodes("triggers", details.triggers)],
+  ];
+  return folders
+    .filter(([key, , kids]) => node.type === "table" || key === "columns" || kids.length > 0)
+    .map(([key, label, kids]) => ({
+      id: `${node.id}/cat/${key}`,
+      name: label,
+      type: "category" as const,
+      children: kids,
+      meta,
+    }));
+}
+
 // Custom mouse-based DnD state (HTML5 DnD doesn't work in WebView2)
 interface DragState {
   workspaceId: string;
@@ -131,7 +214,7 @@ const ROW_H = 26;
 /** Okno renderowania przesuwa sie skokowo co tyle wierszy (mniej re-renderow przy scrollu). */
 const SCROLL_STEP = 20;
 const FILTER_DEBOUNCE_MS = 150;
-/** Kolumny dopasowujemy od 2 znakow — 1 znak rozwinalby prawie kazda tabele. */
+/** Kolumny i obiekty tabel dopasowujemy od 2 znakow — 1 znak rozwinalby prawie kazda tabele. */
 const COLUMN_MATCH_MIN_LEN = 2;
 
 export const DatabaseTree = memo(function DatabaseTree({
@@ -527,28 +610,15 @@ export const DatabaseTree = memo(function DatabaseTree({
           }
           case "view":
           case "table": {
-            const columns = await runSilent(
-              "getColumns",
-              () =>
-                getColumns(
-                  connId,
-                  node.meta!.database!,
-                  node.meta!.schema!,
-                  node.meta!.table!
-                )
+            const details = await runSilent("getTableDetails", () =>
+              getTableDetails(connId, node.meta!.database!, node.meta!.schema!, node.meta!.table!)
             );
-            children = columns.map((col) => ({
-              id: `col-${wsId}-${node.meta!.database}-${node.meta!.schema}-${node.meta!.table}-${col.name}`,
-              name: `${col.name} (${col.data_type})${col.is_primary_key ? " PK" : ""}${col.is_nullable ? "" : " NOT NULL"}`,
-              type: "column" as const,
-              meta: {
-                connectionId: connId,
-                workspaceId: wsId,
-                engine,
-                dataType: col.data_type,
-                isPrimaryKey: col.is_primary_key,
-              },
-            }));
+            children = tableChildren(node, details);
+            // Pierwsze rozwiniecie (nie Refresh) od razu pokazuje kolumny
+            if (!node.children?.length) {
+              const columnsId = `${node.id}/cat/columns`;
+              setOpenNodes((prev) => (prev.has(columnsId) ? prev : new Set(prev).add(columnsId)));
+            }
             break;
           }
         }
@@ -637,6 +707,33 @@ export const DatabaseTree = memo(function DatabaseTree({
     [onTableSelect, onExecuteQuery, showToast, runSilent]
   );
 
+  /** Script as CREATE/DROP klucza, ograniczenia, indeksu albo triggera (SQL z Rust, w meta). */
+  const openChildScript = useCallback(
+    (node: DbTreeNode, action: "create" | "drop" | "drop_create") => {
+      const meta = node.meta;
+      const child = meta?.child;
+      if (!child || !meta.workspaceId) return;
+      if (action !== "drop" && child.create_sql === null) {
+        // Rodzaj nieodtwarzalny (indeks XML/spatial, indeks na wyrazeniu w MySQL) albo
+        // definicja niewidoczna (WITH ENCRYPTION, brak VIEW DEFINITION)
+        showToast(
+          `Script as CREATE is not available for "${child.name}" (unsupported type or definition not visible)`,
+          "warning",
+          4000
+        );
+        return;
+      }
+      const sql =
+        action === "create"
+          ? child.create_sql!
+          : action === "drop"
+            ? child.drop_sql
+            : `${child.drop_sql}${meta.batchSeparator ?? "\n\n"}${child.create_sql}`;
+      onOpenScript(sql, meta.workspaceId, meta.database);
+    },
+    [onOpenScript, showToast]
+  );
+
   const handleContextMenu = useCallback((node: DbTreeNode | null, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -649,6 +746,8 @@ export const DatabaseTree = memo(function DatabaseTree({
     (node: DbTreeNode) => {
       if (node.type === "table" || node.type === "view") {
         selectFromTable(node, 100, false);
+      } else if (node.type === "child") {
+        openChildScript(node, "create");
       } else if (node.type === "server" && node.meta?.workspaceId) {
         if (!node.meta.isConnected) {
           onConnect(node.meta.workspaceId);
@@ -656,7 +755,7 @@ export const DatabaseTree = memo(function DatabaseTree({
         onServerClick(node.meta.workspaceId);
       }
     },
-    [selectFromTable, onServerClick, onConnect]
+    [selectFromTable, onServerClick, onConnect, openChildScript]
   );
 
   const handleRowClick = useCallback(
@@ -667,7 +766,7 @@ export const DatabaseTree = memo(function DatabaseTree({
       setActiveNodeId(node.id);
       if (node.meta?.workspaceId) onSelectedChange(node.meta.workspaceId);
 
-      if (node.type === "column" || node.type === "routine") return;
+      if (isLeafNode(node)) return;
       if (node.type === "server" && !node.meta?.isConnected) return;
 
       // Wezel rozwiniety przez filtr: zwijanie tylko na czas filtra, bez zapisu stanu
@@ -694,6 +793,11 @@ export const DatabaseTree = memo(function DatabaseTree({
       e.stopPropagation();
       const node = contextMenu?.node;
       setContextMenu(null);
+
+      if (action.startsWith("child:")) {
+        if (node) openChildScript(node, action.slice("child:".length) as "create" | "drop" | "drop_create");
+        return;
+      }
 
       if (action.startsWith("script:")) {
         const meta = node?.meta;
@@ -883,6 +987,7 @@ export const DatabaseTree = memo(function DatabaseTree({
       onSaveConnection,
       onTableSelect,
       onOpenScript,
+      openChildScript,
       workspace,
       run,
       runSilent,
@@ -1017,6 +1122,11 @@ export const DatabaseTree = memo(function DatabaseTree({
       items.push({ label: "Refresh", action: "refresh", separator: true });
     } else if (node.type === "routine") {
       items.push({ label: "Script as CREATE", action: "script-routine" });
+    } else if (node.type === "child" && node.meta?.child) {
+      items.push(scriptChildMenu(node.meta.child));
+      items.push({ label: "Copy name", action: "copy-name", separator: true });
+    } else if (node.type === "column") {
+      items.push({ label: "Copy name", action: "copy-name" });
     } else if (node.type === "schema") {
       items.push({ label: "Refresh", action: "refresh" });
     }
@@ -1233,20 +1343,45 @@ function NodeIcon({ node }: { node: DbTreeNode }) {
     case "column":
       return node.meta?.isPrimaryKey
         ? <KeyIcon size={13} className="text-warning shrink-0" />
-        : <ColumnIcon size={13} className="text-text-muted shrink-0" />;
+        : node.meta?.isForeignKey
+          ? <KeyIcon size={13} className="text-text-secondary shrink-0" />
+          : <ColumnIcon size={13} className="text-text-muted shrink-0" />;
+    case "child": {
+      const kind = node.meta?.child?.kind;
+      const dim = node.meta?.child?.disabled ? " opacity-50" : "";
+      switch (kind) {
+        case "pk":
+          return <KeyIcon size={13} className={`text-warning shrink-0${dim}`} />;
+        case "unique":
+        case "fk":
+          return <KeyIcon size={13} className={`text-text-secondary shrink-0${dim}`} />;
+        case "index":
+          return <IndexIcon size={13} className={`text-accent shrink-0${dim}`} />;
+        case "trigger":
+          return <TriggerIcon size={13} className={`${ROUTINE_COLOR} shrink-0${dim}`} />;
+        default:
+          return <ConstraintIcon size={13} className={`text-success shrink-0${dim}`} />;
+      }
+    }
     default:
       return null;
   }
 }
 
-/** Kolumny maja nazwe "col (type) PK NOT NULL" — typ i flagi wyszarzone. */
+/** Nazwa + wyszarzony dopisek (`meta.detail`: typ kolumny, kolumny indeksu, zdarzenia triggera). */
 function NodeLabel({ node, query }: { node: DbTreeNode; query: string }) {
   const name = searchableName(node);
   const rest = node.name.slice(name.length);
+  const detail = node.meta?.detail;
+  const disabled = node.meta?.child?.disabled;
   return (
-    <span className="truncate">
-      <Highlight text={name} query={node.type === "category" ? "" : query} />
-      {rest && <span className={node.type === "column" ? "text-text-muted" : ""}>{rest}</span>}
+    <span className="truncate" title={detail ? `${name} (${detail})` : undefined}>
+      <span className={disabled ? "text-text-muted line-through" : ""}>
+        <Highlight text={name} query={node.type === "category" ? "" : query} />
+      </span>
+      {rest}
+      {detail && <span className="text-text-muted"> ({detail})</span>}
+      {disabled && <span className="text-text-muted"> disabled</span>}
     </span>
   );
 }
@@ -1264,12 +1399,14 @@ function Highlight({ text, query }: { text: string; query: string }) {
   );
 }
 
-/** Nazwa bez dopiskow: "col (type) PK" → "col", "fn -> type" → "fn". */
+/** Wezly bez dzieci (klik nie rozwija). */
+function isLeafNode(node: DbTreeNode): boolean {
+  return node.type === "column" || node.type === "routine" || node.type === "child";
+}
+
+/** Nazwa bez dopiskow: "fn -> type" → "fn" (kolumny i obiekty tabeli maja dopisek w `meta.detail`). */
 function searchableName(node: DbTreeNode): string {
-  if (node.type === "column") {
-    const idx = node.name.indexOf(" (");
-    if (idx > 0) return node.name.slice(0, idx);
-  } else if (node.type === "routine") {
+  if (node.type === "routine") {
     const idx = node.name.indexOf(" -> ");
     if (idx > 0) return node.name.slice(0, idx);
   }
@@ -1296,7 +1433,7 @@ function filterTree(
         out.push({ ...n, children: kids });
       } else if (
         n.type !== "category" &&
-        (n.type !== "column" || query.length >= COLUMN_MATCH_MIN_LEN) &&
+        ((n.type !== "column" && n.type !== "child") || query.length >= COLUMN_MATCH_MIN_LEN) &&
         searchableName(n).toLowerCase().includes(query)
       ) {
         out.push(n);
@@ -1334,7 +1471,7 @@ const TreeRow = memo(function TreeRow({
   onContextMenu,
   onMouseDown,
 }: TreeRowProps) {
-  const isLeaf = node.type === "column" || node.type === "routine";
+  const isLeaf = isLeafNode(node);
   const isCategory = node.type === "category";
   const isDisconnectedServer = node.type === "server" && !node.meta?.isConnected;
 
