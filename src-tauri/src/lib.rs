@@ -43,6 +43,7 @@ pub fn run() {
             commands::workspace::load_workspace,
             commands::workspace::save_workspace,
             commands::export::write_file,
+            commands::export::write_file_raw,
             commands::export::read_file,
             commands::export::read_file_raw,
             commands::export::file_size,

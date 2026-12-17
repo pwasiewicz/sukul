@@ -1,10 +1,11 @@
-import { memo, useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } from "react";
+import { memo, useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo, lazy, Suspense } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import type { DatabaseEngine, QueryResult } from "../../types/database";
-import { exportXlsx, generateInsertSql, writeFile } from "../../api/tauri";
+import { exportXlsx, generateInsertSql, writeFileRaw } from "../../api/tauri";
 import { useToast } from "../ToastHost";
 import { formatError, normalizeError } from "../../utils/errors";
-import { escapeCsvCell, toCsv, toCsvRows, toJson, toMarkdown, toTsv, type ResultSlice } from "../../utils/resultFormat";
+import { escapeCsvCell, jsonKeys, toCsv, toCsvRows, toJson, toJsonRows, toMarkdown, toTsv, type ResultSlice } from "../../utils/resultFormat";
+import { needsScaling, scaledScrollTopFor, scaledWindow } from "../../utils/virtualScroll";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
 
 // Monaco tylko dla podgladu JSON/XML — osobny chunk
@@ -83,9 +84,22 @@ const SCROLL_STEP = 10;
 const DEFAULT_COL_WIDTH = 150;
 const ROW_NUM_WIDTH = 60;
 const MIN_COL_WIDTH = 40;
+/** Wirtualizacja kolumn: zapas kolumn poza widokiem i skok okna (re-render co COL_STEP kolumn) */
+const COL_OVERSCAN = 3;
+const COL_STEP = 4;
+/** Komorka pokazuje najwyzej tyle znakow — pelna wartosc w podgladzie/kopiowaniu (z result.rows) */
+const DISPLAY_MAX = 500;
+/** Eksport porcjami (UI nie zamarza, pasek postepu) */
+const EXPORT_CHUNK = 2000;
 
 function cellText(cell: unknown): string {
   return cell === null ? "NULL" : typeof cell === "object" ? JSON.stringify(cell) : String(cell);
+}
+
+/** Tekst do wyswietlenia: bardzo dlugie wartosci obciete (DOM i layout nie mierza megabajtow tekstu). */
+function displayText(cell: unknown): string {
+  const text = cellText(cell);
+  return text.length > DISPLAY_MAX ? text.slice(0, DISPLAY_MAX) + "…" : text;
 }
 
 const CELL_CLASS =
@@ -101,12 +115,30 @@ const GridRow = memo(function GridRow({
   rowIdx,
   selFrom,
   selTo,
+  colStart,
+  colEnd,
 }: {
   row: unknown[];
   rowIdx: number;
   selFrom: number;
   selTo: number;
+  /** Renderowane kolumny [colStart, colEnd) — reszta to komorki-odstepy */
+  colStart: number;
+  colEnd: number;
 }) {
+  const cells: React.ReactNode[] = [];
+  for (let colIdx = colStart; colIdx < colEnd; colIdx++) {
+    const cell = row[colIdx];
+    cells.push(
+      <td
+        key={colIdx}
+        data-c={colIdx}
+        className={colIdx >= selFrom && colIdx <= selTo ? CELL_CLASS_SELECTED : CELL_CLASS}
+      >
+        {cell === null ? <span className="text-text-muted italic">NULL</span> : displayText(cell)}
+      </td>
+    );
+  }
   return (
     <tr data-r={rowIdx} className="hover:bg-accent/10 border-b border-border/40">
       <td
@@ -115,16 +147,69 @@ const GridRow = memo(function GridRow({
       >
         {rowIdx + 1}
       </td>
-      {row.map((cell, colIdx) => (
-        <td
-          key={colIdx}
-          data-c={colIdx}
-          className={colIdx >= selFrom && colIdx <= selTo ? CELL_CLASS_SELECTED : CELL_CLASS}
-        >
-          {cell === null ? <span className="text-text-muted italic">NULL</span> : cellText(cell)}
-        </td>
-      ))}
+      {colStart > 0 && <td />}
+      {cells}
+      {colEnd < row.length && <td />}
     </tr>
+  );
+});
+
+/** Naglowek memo: przy przeciaganiu zaznaczenia po wierszach nie przerysowuje wszystkich <th>. */
+const GridHeader = memo(function GridHeader({
+  columns,
+  colStart,
+  colEnd,
+  selC0,
+  selC1,
+  onHeaderMouseDown,
+  onHeaderMouseEnter,
+  onResizeStart,
+}: {
+  columns: QueryResult["columns"];
+  colStart: number;
+  colEnd: number;
+  /** Zaznaczone kolumny (-1 = brak zaznaczenia) */
+  selC0: number;
+  selC1: number;
+  onHeaderMouseDown: (e: React.MouseEvent, colIdx: number) => void;
+  onHeaderMouseEnter: (colIdx: number) => void;
+  onResizeStart: (e: React.MouseEvent, colIdx: number) => void;
+}) {
+  const ths: React.ReactNode[] = [];
+  for (let colIdx = colStart; colIdx < colEnd; colIdx++) {
+    const col = columns[colIdx];
+    ths.push(
+      <th
+        key={colIdx}
+        className={`border-b border-r border-border px-2 py-1 text-left text-text-primary font-semibold text-xs whitespace-nowrap relative group cursor-pointer
+          ${colIdx >= selC0 && colIdx <= selC1 ? "bg-bg-elevated" : "bg-bg-secondary"}`}
+        onMouseDown={(e) => onHeaderMouseDown(e, colIdx)}
+        onMouseEnter={() => onHeaderMouseEnter(colIdx)}
+        title={`${col.name} — click to select column`}
+      >
+        <div className="flex flex-col overflow-hidden text-ellipsis">
+          <span>{col.name}</span>
+          <span className="text-text-muted text-[10px] font-normal">{col.data_type}</span>
+        </div>
+        {/* Resize handle */}
+        <div
+          onMouseDown={(e) => onResizeStart(e, colIdx)}
+          className="absolute top-0 right-0 w-[5px] h-full cursor-col-resize hover:bg-accent/50 active:bg-accent"
+        />
+      </th>
+    );
+  }
+  return (
+    <thead className="sticky top-0 z-10">
+      <tr>
+        <th className="bg-bg-secondary border-b border-r border-border px-2 py-1 text-right text-text-muted font-medium text-[11px] whitespace-nowrap">
+          #
+        </th>
+        {colStart > 0 && <th className="bg-bg-secondary border-b border-border" />}
+        {ths}
+        {colEnd < columns.length && <th className="bg-bg-secondary border-b border-border" />}
+      </tr>
+    </thead>
   );
 });
 
@@ -148,9 +233,22 @@ export const ResultsGrid = memo(function ResultsGrid({
   const [exportProgress, setExportProgress] = useState<{ current: number; total: number } | null>(null);
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [startIndex, setStartIndex] = useState(0);
+  /** Dokladny scrollTop — tylko dla wyniku wyzszego niz limit wysokosci elementu (scroll skalowany) */
+  const [scaledTop, setScaledTop] = useState(0);
+  const [colRange, setColRange] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
+  const [viewport, setViewport] = useState<{ w: number; h: number }>({ w: 1200, h: 600 });
   const [columnWidths, setColumnWidths] = useState<number[]>([]);
   const [cellPeek, setCellPeek] = useState<{ x: number; y: number; text: string; colName: string } | null>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const cellPeekRef = useRef(cellPeek);
+  cellPeekRef.current = cellPeek;
+  const resultRef = useRef(result);
+  resultRef.current = result;
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [containerEl, setContainerEl] = useState<HTMLDivElement | null>(null);
+  const setContainer = useCallback((el: HTMLDivElement | null) => {
+    containerRef.current = el;
+    setContainerEl(el);
+  }, []);
   const colgroupRef = useRef<HTMLTableColElement>(null);
   const rafRef = useRef<number | null>(null);
   const clickTimerRef = useRef<number | null>(null);
@@ -169,11 +267,13 @@ export const ResultsGrid = memo(function ResultsGrid({
   // Reset scroll position and column widths when result changes
   useEffect(() => {
     setStartIndex(0);
+    setScaledTop(0);
     setCellPeek(null);
     setContentViewer(null);
     setSelection(null);
     if (containerRef.current) {
       containerRef.current.scrollTop = 0;
+      containerRef.current.scrollLeft = 0;
     }
     if (result) {
       const widths = result.columns.map(() => DEFAULT_COL_WIDTH);
@@ -182,10 +282,56 @@ export const ResultsGrid = memo(function ResultsGrid({
     }
   }, [result]);
 
-  const totalTableWidth = useMemo(
-    () => ROW_NUM_WIDTH + columnWidths.reduce((sum, w) => sum + w, 0),
-    [columnWidths]
-  );
+  /** colOffsets[i] = lewa krawedz kolumny i (bez kolumny numerow), colOffsets[n] = suma szerokosci */
+  const nCols = result?.columns.length ?? 0;
+  const colOffsets = useMemo(() => {
+    // Szerokosci moga byc jeszcze z poprzedniego wyniku (reset w efekcie) — brakujace = domyslne
+    const offs = [0];
+    for (let i = 0; i < nCols; i++) offs.push(offs[i] + (columnWidths[i] ?? DEFAULT_COL_WIDTH));
+    return offs;
+  }, [columnWidths, nCols]);
+  const colOffsetsRef = useRef(colOffsets);
+  colOffsetsRef.current = colOffsets;
+  const totalTableWidth = ROW_NUM_WIDTH + colOffsets[colOffsets.length - 1];
+
+  // Rozmiar widoku (reaguje na zmiane wysokosci panelu, nie tylko na scroll)
+  useEffect(() => {
+    if (!containerEl) return;
+    const ro = new ResizeObserver(() => {
+      setViewport((prev) =>
+        prev.w === containerEl.clientWidth && prev.h === containerEl.clientHeight
+          ? prev
+          : { w: containerEl.clientWidth, h: containerEl.clientHeight }
+      );
+    });
+    ro.observe(containerEl);
+    return () => ro.disconnect();
+  }, [containerEl]);
+
+  /** Widoczne kolumny wg scrollLeft — okno skokowo co COL_STEP kolumn. */
+  const updateColRange = useCallback(() => {
+    const el = containerRef.current;
+    const offs = colOffsetsRef.current;
+    const n = offs.length - 1;
+    if (n <= 0) {
+      setColRange((prev) => (prev.start === 0 && prev.end === 0 ? prev : { start: 0, end: 0 }));
+      return;
+    }
+    const left = (el?.scrollLeft ?? 0) - ROW_NUM_WIDTH;
+    const right = left + (el?.clientWidth ?? 1200);
+    let first = 0;
+    while (first < n - 1 && offs[first + 1] <= left) first++;
+    let last = first;
+    while (last < n - 1 && offs[last + 1] < right) last++;
+    const start = Math.floor(Math.max(0, first - COL_OVERSCAN) / COL_STEP) * COL_STEP;
+    const end = Math.min(n, Math.ceil((last + 1 + COL_OVERSCAN) / COL_STEP) * COL_STEP);
+    setColRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+  }, []);
+
+  // Layout effect: bez klatki z pustym naglowkiem po zmianie wyniku
+  useLayoutEffect(() => {
+    updateColRange();
+  }, [updateColRange, colOffsets, viewport.w, containerEl]);
 
   const handleCellClick = useCallback((td: HTMLTableCellElement, cell: unknown, colName: string) => {
     if (clickTimerRef.current) {
@@ -242,10 +388,8 @@ export const ResultsGrid = memo(function ResultsGrid({
       const delta = ev.clientX - startX;
       const newWidth = Math.max(MIN_COL_WIDTH, startWidth + delta);
       // Direct DOM update — no React re-render during drag
-      const cols = colgroupRef.current?.children;
-      if (cols && cols[colIndex + 1]) {
-        (cols[colIndex + 1] as HTMLElement).style.width = newWidth + "px";
-      }
+      const col = colgroupRef.current?.querySelector<HTMLElement>(`col[data-c="${colIndex}"]`);
+      if (col) col.style.width = newWidth + "px";
       columnWidthsRef.current = [...columnWidthsRef.current];
       columnWidthsRef.current[colIndex] = newWidth;
       // Update table width directly
@@ -269,17 +413,23 @@ export const ResultsGrid = memo(function ResultsGrid({
   }, []);
 
   const handleScroll = useCallback(() => {
-    setCellPeek(null);
+    if (cellPeekRef.current) setCellPeek(null);
     if (rafRef.current) return;
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = null;
       const container = containerRef.current;
       if (!container) return;
-      const raw = Math.max(0, Math.floor(container.scrollTop / ROW_HEIGHT) - OVERSCAN);
-      const newStart = raw - (raw % SCROLL_STEP);
-      setStartIndex((prev) => (prev !== newStart ? newStart : prev));
+      const total = resultRef.current?.rows.length ?? 0;
+      if (needsScaling(total, ROW_HEIGHT)) {
+        setScaledTop(container.scrollTop);
+      } else {
+        const raw = Math.max(0, Math.floor(container.scrollTop / ROW_HEIGHT) - OVERSCAN);
+        const newStart = raw - (raw % SCROLL_STEP);
+        setStartIndex((prev) => (prev !== newStart ? newStart : prev));
+      }
+      updateColRange();
     });
-  }, []);
+  }, [updateColRange]);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -365,20 +515,22 @@ export const ResultsGrid = memo(function ResultsGrid({
     });
   };
 
-  const onHeaderMouseDown = (e: React.MouseEvent, colIdx: number) => {
-    if (e.button !== 0 || !result || result.rows.length === 0) return;
+  const onHeaderMouseDown = useCallback((e: React.MouseEvent, colIdx: number) => {
+    const res = resultRef.current;
+    if (e.button !== 0 || !res || res.rows.length === 0) return;
     containerRef.current?.focus({ preventScroll: true });
     dragRef.current = "col";
     const prev = selectionRef.current;
+    const lastR = res.rows.length - 1;
     setSelection(e.shiftKey && prev
-      ? { ar: 0, ac: prev.ac, fr: lastRow, fc: colIdx }
-      : { ar: 0, ac: colIdx, fr: lastRow, fc: colIdx });
-  };
+      ? { ar: 0, ac: prev.ac, fr: lastR, fc: colIdx }
+      : { ar: 0, ac: colIdx, fr: lastR, fc: colIdx });
+  }, []);
 
-  const onHeaderMouseEnter = (colIdx: number) => {
+  const onHeaderMouseEnter = useCallback((colIdx: number) => {
     if (dragRef.current !== "col") return;
     setSelection((prev) => (prev && prev.fc !== colIdx ? { ...prev, fc: colIdx } : prev));
-  };
+  }, []);
 
   const onBodyClick = (e: React.MouseEvent) => {
     if (e.shiftKey) return;
@@ -480,11 +632,20 @@ export const ResultsGrid = memo(function ResultsGrid({
   const scrollCellIntoView = useCallback((r: number, c: number) => {
     const el = containerRef.current;
     if (!el) return;
-    const top = r * ROW_HEIGHT;
-    const viewTop = el.scrollTop;
     const viewH = el.clientHeight - HEADER_HEIGHT;
-    if (top < viewTop) el.scrollTop = top;
-    else if (top + ROW_HEIGHT > viewTop + viewH) el.scrollTop = top + ROW_HEIGHT - viewH;
+    const total = resultRef.current?.rows.length ?? 0;
+    if (needsScaling(total, ROW_HEIGHT)) {
+      // Scroll skalowany: pozycja wiersza liczona przez skale
+      const first = scaledWindow(el.scrollTop, el.clientHeight, total, ROW_HEIGHT, 0).start;
+      const visible = Math.max(1, Math.floor(viewH / ROW_HEIGHT));
+      if (r < first) el.scrollTop = scaledScrollTopFor(r, el.clientHeight, total, ROW_HEIGHT);
+      else if (r >= first + visible) el.scrollTop = scaledScrollTopFor(r - visible + 1, el.clientHeight, total, ROW_HEIGHT);
+    } else {
+      const top = r * ROW_HEIGHT;
+      const viewTop = el.scrollTop;
+      if (top < viewTop) el.scrollTop = top;
+      else if (top + ROW_HEIGHT > viewTop + viewH) el.scrollTop = top + ROW_HEIGHT - viewH;
+    }
     const widths = columnWidthsRef.current;
     let left = ROW_NUM_WIDTH;
     for (let i = 0; i < c; i++) left += widths[i] ?? DEFAULT_COL_WIDTH;
@@ -522,6 +683,41 @@ export const ResultsGrid = memo(function ResultsGrid({
 
   // --- Eksport do pliku (caly wynik) ---
 
+  /** Tresc budowana porcjami (UI nie zamarza, postep), zapis surowymi bajtami — bez JSON-a w IPC. */
+  const exportChunked = useCallback(
+    async (filePath: string, total: number, head: string, chunk: (from: number, to: number) => string, tail: string) => {
+      const showProgress = total > EXPORT_CHUNK;
+      if (showProgress) setExportProgress({ current: 0, total });
+      try {
+        const enc = new TextEncoder();
+        const parts: Uint8Array[] = [enc.encode(head)];
+        for (let from = 0; from < total; from += EXPORT_CHUNK) {
+          const to = Math.min(total, from + EXPORT_CHUNK);
+          parts.push(enc.encode(chunk(from, to)));
+          if (showProgress) {
+            setExportProgress({ current: to, total });
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+        parts.push(enc.encode(tail));
+        const bytes = new Uint8Array(parts.reduce((sum, p) => sum + p.length, 0));
+        let pos = 0;
+        for (const p of parts) {
+          bytes.set(p, pos);
+          pos += p.length;
+        }
+        await runSilent("writeFile", () => writeFileRaw(filePath, bytes));
+        return true;
+      } catch (err) {
+        showToast(`Export failed: ${formatError(normalizeError(err))}`, "error", 3500);
+        return false;
+      } finally {
+        if (showProgress) setExportProgress(null);
+      }
+    },
+    [runSilent, showToast]
+  );
+
   const exportToCsv = useCallback(
     async (e: React.MouseEvent) => {
       e.stopPropagation();
@@ -534,50 +730,12 @@ export const ResultsGrid = memo(function ResultsGrid({
       });
       if (!filePath) return;
 
-      const needsProgress = result.rows.length > 50 || result.columns.length > 30;
       const header = result.columns.map((c) => escapeCsvCell(c.name)).join(",") + "\r\n";
-      const CHUNK_SIZE = 500;
-
-      if (!needsProgress) {
-        const csv = header + toCsvRows(result.rows);
-        await runSilent(
-          "writeFile",
-          () => writeFile(filePath, csv)
-        );
-        return;
-      }
-
-      setExportProgress({ current: 0, total: result.rows.length });
-      const chunks: string[] = [header];
-
-      const processChunks = (): Promise<void> => {
-        return new Promise((resolve) => {
-          let offset = 0;
-          const next = () => {
-            if (offset >= result.rows.length) {
-              resolve();
-              return;
-            }
-            chunks.push(toCsvRows(result.rows, offset, offset + CHUNK_SIZE));
-            offset += CHUNK_SIZE;
-            setExportProgress({ current: Math.min(offset, result.rows.length), total: result.rows.length });
-            setTimeout(next, 0);
-          };
-          next();
-        });
-      };
-
-      await processChunks();
-      try {
-        await runSilent(
-          "writeFile",
-          () => writeFile(filePath, chunks.join(""))
-        );
-      } finally {
-        setExportProgress(null);
+      if (await exportChunked(filePath, result.rows.length, header, (from, to) => toCsvRows(result.rows, from, to), "")) {
+        showToast("Exported to CSV", "success");
       }
     },
-    [result, runSilent]
+    [result, exportChunked, showToast]
   );
 
   const exportToJson = useCallback(async (e: React.MouseEvent) => {
@@ -586,17 +744,18 @@ export const ResultsGrid = memo(function ResultsGrid({
     if (!result) return;
     const filePath = await save({ defaultPath: "export.json", filters: [{ name: "JSON", extensions: ["json"] }] });
     if (!filePath) return;
-    setBusyMessage("Exporting JSON…");
-    try {
-      const json = toJson({ columns: result.columns, rows: result.rows });
-      await runSilent("writeFile", () => writeFile(filePath, json));
-      showToast("Exported to JSON", "success");
-    } catch (err) {
-      showToast(`Export failed: ${formatError(normalizeError(err))}`, "error", 3500);
-    } finally {
-      setBusyMessage(null);
-    }
-  }, [result, runSilent, showToast]);
+    const keys = jsonKeys(result.columns);
+    const empty = result.rows.length === 0;
+    // Wynik identyczny z JSON.stringify(obiekty, null, 2)
+    const ok = await exportChunked(
+      filePath,
+      result.rows.length,
+      empty ? "[]" : "[\n",
+      (from, to) => (from > 0 ? ",\n" : "") + toJsonRows(result.rows, keys, from, to),
+      empty ? "" : "\n]"
+    );
+    if (ok) showToast("Exported to JSON", "success");
+  }, [result, exportChunked, showToast]);
 
   const exportToXlsx = useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -709,9 +868,9 @@ export const ResultsGrid = memo(function ResultsGrid({
         })()}
       </div>
 
-      {/* Scrollable table with virtual scrolling */}
+      {/* Scrollable table with virtual scrolling (wiersze i kolumny) */}
       <div
-        ref={containerRef}
+        ref={setContainer}
         tabIndex={0}
         className="flex-1 overflow-auto outline-none"
         onContextMenu={handleContextMenu}
@@ -720,13 +879,31 @@ export const ResultsGrid = memo(function ResultsGrid({
       >
         {(() => {
           const totalRows = result.rows.length;
-          const containerHeight = containerRef.current?.clientHeight ?? 600;
-          const visibleCount = Math.ceil(containerHeight / ROW_HEIGHT) + 2 * OVERSCAN + SCROLL_STEP;
-          const endIndex = Math.min(startIndex + visibleCount, totalRows);
-          const colCount = result.columns.length + 1;
+          const nCols = result.columns.length;
+          let rowStart: number;
+          let rowEnd: number;
+          let topSpacer: number;
+          let bottomSpacer: number;
+          if (needsScaling(totalRows, ROW_HEIGHT)) {
+            // Ponad limit wysokosci elementu — scroll skalowany, okno liczone co klatke
+            const w = scaledWindow(scaledTop, viewport.h, totalRows, ROW_HEIGHT, OVERSCAN);
+            rowStart = w.start;
+            rowEnd = w.end;
+            topSpacer = w.top;
+            bottomSpacer = w.bottom;
+          } else {
+            const visibleCount = Math.ceil(viewport.h / ROW_HEIGHT) + 2 * OVERSCAN + SCROLL_STEP;
+            rowStart = Math.min(startIndex, totalRows);
+            rowEnd = Math.min(rowStart + visibleCount, totalRows);
+            topSpacer = rowStart * ROW_HEIGHT;
+            bottomSpacer = (totalRows - rowEnd) * ROW_HEIGHT;
+          }
+          const colStart = Math.min(colRange.start, nCols);
+          const colEnd = Math.min(Math.max(colRange.end, colStart), nCols);
+          const colCount = 1 + (colStart > 0 ? 1 : 0) + (colEnd - colStart) + (colEnd < nCols ? 1 : 0);
           const rect = selection ? selectionRect(selection) : null;
           const visibleRows: React.ReactNode[] = [];
-          for (let r = startIndex; r < endIndex; r++) {
+          for (let r = rowStart; r < rowEnd; r++) {
             const inSel = !!rect && r >= rect.r0 && r <= rect.r1;
             visibleRows.push(
               <GridRow
@@ -735,45 +912,35 @@ export const ResultsGrid = memo(function ResultsGrid({
                 rowIdx={r}
                 selFrom={inSel ? rect!.c0 : -1}
                 selTo={inSel ? rect!.c1 : -1}
+                colStart={colStart}
+                colEnd={colEnd}
               />
             );
+          }
+          const widths = colOffsets;
+          const cols: React.ReactNode[] = [];
+          for (let i = colStart; i < colEnd; i++) {
+            cols.push(<col key={i} data-c={i} style={{ width: columnWidths[i] ?? DEFAULT_COL_WIDTH }} />);
           }
 
           return (
             <table className="border-collapse text-sm select-none" style={{ tableLayout: "fixed", width: totalTableWidth }}>
               <colgroup ref={colgroupRef}>
                 <col style={{ width: ROW_NUM_WIDTH }} />
-                {columnWidths.map((w, i) => (
-                  <col key={i} style={{ width: w }} />
-                ))}
+                {colStart > 0 && <col style={{ width: widths[colStart] }} />}
+                {cols}
+                {colEnd < nCols && <col style={{ width: widths[nCols] - widths[colEnd] }} />}
               </colgroup>
-              <thead className="sticky top-0 z-10">
-                <tr>
-                  <th className="bg-bg-secondary border-b border-r border-border px-2 py-1 text-right text-text-muted font-medium text-[11px] whitespace-nowrap">
-                    #
-                  </th>
-                  {result.columns.map((col, colIdx) => (
-                    <th
-                      key={colIdx}
-                      className={`border-b border-r border-border px-2 py-1 text-left text-text-primary font-semibold text-xs whitespace-nowrap relative group cursor-pointer
-                        ${rect && colIdx >= rect.c0 && colIdx <= rect.c1 ? "bg-bg-elevated" : "bg-bg-secondary"}`}
-                      onMouseDown={(e) => onHeaderMouseDown(e, colIdx)}
-                      onMouseEnter={() => onHeaderMouseEnter(colIdx)}
-                      title={`${col.name} — click to select column`}
-                    >
-                      <div className="flex flex-col overflow-hidden text-ellipsis">
-                        <span>{col.name}</span>
-                        <span className="text-text-muted text-[10px] font-normal">{col.data_type}</span>
-                      </div>
-                      {/* Resize handle */}
-                      <div
-                        onMouseDown={(e) => handleColumnResizeStart(e, colIdx)}
-                        className="absolute top-0 right-0 w-[5px] h-full cursor-col-resize hover:bg-accent/50 active:bg-accent"
-                      />
-                    </th>
-                  ))}
-                </tr>
-              </thead>
+              <GridHeader
+                columns={result.columns}
+                colStart={colStart}
+                colEnd={colEnd}
+                selC0={rect ? rect.c0 : -1}
+                selC1={rect ? rect.c1 : -1}
+                onHeaderMouseDown={onHeaderMouseDown}
+                onHeaderMouseEnter={onHeaderMouseEnter}
+                onResizeStart={handleColumnResizeStart}
+              />
               <tbody
                 onMouseDown={onBodyMouseDown}
                 onMouseOver={onBodyMouseOver}
@@ -781,14 +948,14 @@ export const ResultsGrid = memo(function ResultsGrid({
                 onDoubleClick={onBodyDoubleClick}
                 onContextMenu={onBodyContextMenu}
               >
-                {startIndex > 0 && (
-                  <tr style={{ height: startIndex * ROW_HEIGHT }}>
+                {topSpacer > 0 && (
+                  <tr style={{ height: topSpacer }}>
                     <td colSpan={colCount} />
                   </tr>
                 )}
                 {visibleRows}
-                {endIndex < totalRows && (
-                  <tr style={{ height: (totalRows - endIndex) * ROW_HEIGHT }}>
+                {bottomSpacer > 0 && (
+                  <tr style={{ height: bottomSpacer }}>
                     <td colSpan={colCount} />
                   </tr>
                 )}

@@ -1,30 +1,11 @@
 import type * as monacoNs from "monaco-editor";
-import type { ColumnInfo, DatabaseEngine, ForeignKeyInfo, RoutineInfo } from "../../types/database";
+import type { ColumnInfo, DatabaseEngine } from "../../types/database";
 import { isSignificant, lexSql, splitStatements, statementAt, type SqlStatement, type Token } from "../../utils/sqlLexer";
 import { ALL_KEYWORDS, functionsFor, keywordsFor } from "../../utils/sqlKeywords";
 import { loadSnippets, snippetsFor } from "../../utils/snippets";
 import { getBlankLineSeparates } from "../../utils/querySettings";
 
-export interface CachedTable {
-  name: string;
-  schema: string;
-  columns: ColumnInfo[];
-}
-
-export interface SchemaCache {
-  /** key = "schema.table" (lowercase) */
-  tables: Map<string, CachedTable>;
-  schemas: string[];
-  foreignKeys: ForeignKeyInfo[];
-  routines: (RoutineInfo & { schema: string })[];
-}
-
-export const emptySchemaCache = (): SchemaCache => ({
-  tables: new Map(),
-  schemas: [],
-  foreignKeys: [],
-  routines: [],
-});
+import type { CachedTable, SchemaCache } from "./schemaMetadata";
 
 // --- Identyfikatory ---
 
@@ -155,13 +136,49 @@ function extractTableRefs(text: string, tokens: Token[]): TableRef[] {
   return refs;
 }
 
-function findTable(cache: SchemaCache, name: string, schema?: string): CachedTable | undefined {
-  const lower = name.toLowerCase();
-  if (schema) return cache.tables.get(`${schema}.${name}`.toLowerCase());
+// --- Struktury pochodne cache (liczone raz na wersje cache, nie na kazdy klawisz) ---
+
+/** Pozycja tabeli bez `range`/`sortText` (te zaleza od miejsca wywolania). */
+interface TableItemBase {
+  label: string;
+  detail: string;
+  insertText: string;
+  sortKey: string;
+}
+
+interface Derived {
+  version: number;
+  engine: DatabaseEngine | undefined;
+  /** nazwa tabeli (lowercase) → pierwsza tabela o tej nazwie */
+  byName: Map<string, CachedTable>;
+  tableItems: TableItemBase[];
+}
+
+const derivedCache = new WeakMap<SchemaCache, Derived>();
+
+function derive(cache: SchemaCache, engine: DatabaseEngine | undefined): Derived {
+  const cached = derivedCache.get(cache);
+  if (cached && cached.version === cache.version && cached.engine === engine) return cached;
+  const byName = new Map<string, CachedTable>();
+  const tableItems: TableItemBase[] = [];
   for (const info of cache.tables.values()) {
-    if (info.name.toLowerCase() === lower) return info;
+    const lower = info.name.toLowerCase();
+    if (!byName.has(lower)) byName.set(lower, info);
+    tableItems.push({
+      label: `${info.schema}.${info.name}`,
+      detail: info.schema,
+      insertText: qualifiedName(engine, info.schema, info.name),
+      sortKey: info.schema + "." + info.name,
+    });
   }
-  return undefined;
+  const derived = { version: cache.version, engine, byName, tableItems };
+  derivedCache.set(cache, derived);
+  return derived;
+}
+
+function findTable(cache: SchemaCache, derived: Derived, name: string, schema?: string): CachedTable | undefined {
+  if (schema) return cache.tables.get(`${schema}.${name}`.toLowerCase());
+  return derived.byName.get(name.toLowerCase());
 }
 
 function makeAlias(table: string, used: Set<string>): string {
@@ -201,6 +218,7 @@ export function provideSqlCompletions(
   const Kind = monaco.languages.CompletionItemKind;
   const asSnippet = monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet;
   const suggestions: monacoNs.languages.CompletionItem[] = [];
+  const derived = derive(cache, engine);
 
   const docOffset = model.getOffsetAt(position);
   const { text, tokens, statements, base } = parseModel(model, engine, docOffset);
@@ -214,7 +232,7 @@ export function provideSqlCompletions(
   const stmtTokens = stmt ? tokens.slice(stmt.tokenFrom, stmt.tokenTo) : [];
   const refs = extractTableRefs(text, stmtTokens);
   const resolved = refs
-    .map((r) => ({ ref: r, table: findTable(cache, r.name, r.schema) }))
+    .map((r) => ({ ref: r, table: findTable(cache, derived, r.name, r.schema) }))
     .filter((x): x is { ref: TableRef; table: CachedTable } => !!x.table);
 
   const lineText = model.getValueInRange({
@@ -254,7 +272,7 @@ export function provideSqlCompletions(
     };
 
     if (second) {
-      const t = findTable(cache, second, first);
+      const t = findTable(cache, derived, second, first);
       if (t) pushColumns(t);
       return { suggestions };
     }
@@ -263,7 +281,7 @@ export function provideSqlCompletions(
     if (aliasRef) { pushColumns(aliasRef.table); return { suggestions }; }
 
     const schemaName = cache.schemas.find((s) => s.toLowerCase() === first.toLowerCase());
-    const byName = resolved.find((x) => x.ref.name.toLowerCase() === first.toLowerCase())?.table ?? findTable(cache, first);
+    const byName = resolved.find((x) => x.ref.name.toLowerCase() === first.toLowerCase())?.table ?? findTable(cache, derived, first);
     if (byName && !schemaName) { pushColumns(byName); return { suggestions }; }
 
     if (schemaName) {
@@ -308,11 +326,10 @@ export function provideSqlCompletions(
   const atStatementStart = !prev;
 
   const tableItems = (range: monacoNs.IRange, sortPrefix: string) => {
-    for (const info of cache.tables.values()) {
-      const qualified = qualifiedName(engine, info.schema, info.name);
+    for (const t of derived.tableItems) {
       suggestions.push({
-        label: `${info.schema}.${info.name}`, kind: Kind.Class, detail: info.schema,
-        insertText: qualified, range, sortText: sortPrefix + info.schema + "." + info.name,
+        label: t.label, kind: Kind.Class, detail: t.detail,
+        insertText: t.insertText, range, sortText: sortPrefix + t.sortKey,
       });
     }
   };

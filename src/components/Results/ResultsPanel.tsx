@@ -224,20 +224,51 @@ function StackedResults({
                     </span>
                   </div>
                 ) : (
-                  <ResultsGrid
-                    result={result}
-                    engine={engine}
-                    sourceTable={sourceTables[i] ?? null}
-                    isLoading={i === 0 && isLoading}
-                    onCancel={i === 0 ? onCancel : undefined}
-                    isCancelling={i === 0 ? isCancelling : false}
-                  />
+                  <LazyMount>
+                    <ResultsGrid
+                      result={result}
+                      engine={engine}
+                      sourceTable={sourceTables[i] ?? null}
+                      isLoading={i === 0 && isLoading}
+                      onCancel={i === 0 ? onCancel : undefined}
+                      isCancelling={i === 0 ? isCancelling : false}
+                    />
+                  </LazyMount>
                 )}
               </div>
             )}
           </div>
         );
       })}
+    </div>
+  );
+}
+
+/** Montuje zawartosc dopiero, gdy sekcja zblizy sie do widoku (skrypt z setkami wynikow nie
+ *  tworzy setek siatek naraz). Raz zamontowana zostaje — scroll i zaznaczenie nie gina. */
+function LazyMount({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || visible) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisible(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "300px" }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [visible]);
+
+  return (
+    <div ref={ref} className="h-full">
+      {visible ? children : null}
     </div>
   );
 }

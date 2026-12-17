@@ -5,20 +5,36 @@ import type { SqlEditorHandle } from "./SqlEditor";
 import { normalizeError } from "../../utils/errors";
 import { executeQuery } from "../../api/tauri";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
+import { needsScaling, scaledWindow } from "../../utils/virtualScroll";
 
 const LINE_HEIGHT = 20;
 const OVERSCAN = 40;
+/** Okno przesuwa sie skokowo co tyle linii (re-render co STEP linii, nie co piksel) */
+const SCROLL_STEP = 20;
 const LINE_NUM_WIDTH = 65;
+
+const Line = memo(function Line({ num, digits, text }: { num: number; digits: number; text: string }) {
+  return (
+    <div className="flex" style={{ height: LINE_HEIGHT }}>
+      <span
+        className="text-text-muted text-right pr-4 select-none shrink-0 text-xs leading-[20px]"
+        style={{ width: LINE_NUM_WIDTH, minWidth: LINE_NUM_WIDTH }}
+      >
+        {String(num).padStart(digits)}
+      </span>
+      <span className="text-text-primary whitespace-pre text-sm leading-[20px] font-mono">{text}</span>
+    </div>
+  );
+});
 
 interface PlainTextEditorProps {
   queryId: string;
   value: string;
-  onChange: (value: string) => void;
   connectionId: string | null;
   connectionName: string;
-  onQueryResult: (result: MultiQueryResult | null) => void;
-  onQueryError: (error: DbError | null) => void;
-  onExecutingChange: (executing: boolean) => void;
+  onQueryResult: (tabId: string, result: MultiQueryResult | null) => void;
+  onQueryError: (tabId: string, error: DbError | null) => void;
+  onExecutingChange: (tabId: string, executing: boolean) => void;
   onRequestConnect: () => void;
   engine?: DatabaseEngine;
 }
@@ -32,7 +48,8 @@ export const PlainTextEditor = memo(forwardRef<SqlEditorHandle, PlainTextEditorP
     const contentRef = useRef(value);
     const lineOffsetsRef = useRef<number[]>([0]);
     const [totalLines, setTotalLines] = useState(1);
-    const [startIndex, setStartIndex] = useState(0);
+    /** Pozycja scrolla: dokladna (lista skalowana) albo zaokraglona do SCROLL_STEP linii */
+    const [scrollTop, setScrollTop] = useState(0);
     const [containerHeight, setContainerHeight] = useState(0);
     const [isIndexing, setIsIndexing] = useState(false);
     const containerRef = useRef<HTMLDivElement>(null);
@@ -62,7 +79,7 @@ export const PlainTextEditor = memo(forwardRef<SqlEditorHandle, PlainTextEditorP
         }
         lineOffsetsRef.current = offsets;
         setTotalLines(offsets.length);
-        setStartIndex(0);
+        setScrollTop(0);
         setIsIndexing(false);
         if (containerRef.current) containerRef.current.scrollTop = 0;
       });
@@ -95,7 +112,9 @@ export const PlainTextEditor = memo(forwardRef<SqlEditorHandle, PlainTextEditorP
       rafRef.current = requestAnimationFrame(() => {
         const el = containerRef.current;
         if (!el) return;
-        setStartIndex(Math.floor(el.scrollTop / LINE_HEIGHT));
+        const top = el.scrollTop;
+        const stepPx = LINE_HEIGHT * SCROLL_STEP;
+        setScrollTop(needsScaling(lineOffsetsRef.current.length, LINE_HEIGHT) ? top : Math.floor(top / stepPx) * stepPx);
       });
     }, []);
 
@@ -110,20 +129,21 @@ export const PlainTextEditor = memo(forwardRef<SqlEditorHandle, PlainTextEditorP
       const queryText = selected || contentRef.current.trim();
       if (!queryText) return;
 
-      onExecutingChange(true);
-      onQueryError(null);
-      onQueryResult(null);
+      const tabId = queryId;
+      onExecutingChange(tabId, true);
+      onQueryError(tabId, null);
+      onQueryResult(tabId, null);
 
       try {
         const result = await runSilent(
           "executeQuery",
-          () => executeQuery(connectionId, queryId, queryText, null)
+          () => executeQuery(connectionId, tabId, queryText, null)
         );
-        onQueryResult(result);
+        onQueryResult(tabId, result);
       } catch (e) {
-        onQueryError(normalizeError(e, "Query failed"));
+        onQueryError(tabId, normalizeError(e, "Query failed"));
       } finally {
-        onExecutingChange(false);
+        onExecutingChange(tabId, false);
       }
     }, [connectionId, queryId, onQueryResult, onQueryError, onExecutingChange, onRequestConnect, runSilent]);
 
@@ -139,12 +159,25 @@ export const PlainTextEditor = memo(forwardRef<SqlEditorHandle, PlainTextEditorP
       [handleExecute],
     );
 
-    // Virtual scroll math
-    const visibleCount = Math.ceil(containerHeight / LINE_HEIGHT);
-    const safeStart = Math.max(0, startIndex - OVERSCAN);
-    const safeEnd = Math.min(totalLines, startIndex + visibleCount + OVERSCAN);
-    const topSpacer = safeStart * LINE_HEIGHT;
-    const bottomSpacer = Math.max(0, (totalLines - safeEnd) * LINE_HEIGHT);
+    // Virtual scroll math. Powyzej limitu wysokosci elementu (~1,6 mln linii) — scroll skalowany.
+    let safeStart: number;
+    let safeEnd: number;
+    let topSpacer: number;
+    let bottomSpacer: number;
+    if (needsScaling(totalLines, LINE_HEIGHT)) {
+      const w = scaledWindow(scrollTop, containerHeight, totalLines, LINE_HEIGHT, OVERSCAN);
+      safeStart = w.start;
+      safeEnd = w.end;
+      topSpacer = w.top;
+      bottomSpacer = w.bottom;
+    } else {
+      const startIndex = Math.floor(scrollTop / LINE_HEIGHT);
+      const visibleCount = Math.ceil(containerHeight / LINE_HEIGHT);
+      safeStart = Math.max(0, startIndex - OVERSCAN);
+      safeEnd = Math.min(totalLines, startIndex + visibleCount + OVERSCAN + SCROLL_STEP);
+      topSpacer = safeStart * LINE_HEIGHT;
+      bottomSpacer = Math.max(0, (totalLines - safeEnd) * LINE_HEIGHT);
+    }
 
     const lineNumDigits = String(totalLines).length;
     const sizeMB = (contentRef.current.length / (1024 * 1024)).toFixed(1);
@@ -190,23 +223,7 @@ export const PlainTextEditor = memo(forwardRef<SqlEditorHandle, PlainTextEditorP
             <div style={{ height: topSpacer }} />
             {Array.from({ length: safeEnd - safeStart }, (_, i) => {
               const lineIdx = safeStart + i;
-              return (
-                <div
-                  key={lineIdx}
-                  className="flex"
-                  style={{ height: LINE_HEIGHT }}
-                >
-                  <span
-                    className="text-text-muted text-right pr-4 select-none shrink-0 text-xs leading-[20px]"
-                    style={{ width: LINE_NUM_WIDTH, minWidth: LINE_NUM_WIDTH }}
-                  >
-                    {String(lineIdx + 1).padStart(lineNumDigits)}
-                  </span>
-                  <span className="text-text-primary whitespace-pre text-sm leading-[20px] font-mono">
-                    {getLine(lineIdx)}
-                  </span>
-                </div>
-              );
+              return <Line key={lineIdx} num={lineIdx + 1} digits={lineNumDigits} text={getLine(lineIdx)} />;
             })}
             <div style={{ height: bottomSpacer }} />
           </div>

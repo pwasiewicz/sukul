@@ -157,6 +157,12 @@ export async function writeFile(path: string, content: string): Promise<void> {
   await invoke("write_file", { path, content });
 }
 
+/** Zapis duzej tresci jako surowe bajty (bez JSON-a w IPC). Sciezka w naglowku. */
+export async function writeFileRaw(path: string, content: string | Uint8Array): Promise<void> {
+  const bytes = typeof content === "string" ? new TextEncoder().encode(content) : content;
+  await invoke("write_file_raw", bytes, { headers: { path: encodeURIComponent(path) } });
+}
+
 export async function readFileRaw(path: string): Promise<ArrayBuffer> {
   return invoke<ArrayBuffer>("read_file_raw", { path });
 }

@@ -40,6 +40,7 @@ import {
 } from "../../api/tauri";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
 import { DropDatabaseDialog } from "./DropDatabaseDialog";
+import { invalidateSchemaCache } from "../Editor/schemaMetadata";
 
 interface DatabaseTreeProps {
   workspace: Workspace;
@@ -423,10 +424,11 @@ export const DatabaseTree = memo(function DatabaseTree({
                 meta: { ...baseMeta, table: t.name },
               }));
 
+            // Indeks w id: przeciazone funkcje (PG) maja te sama nazwe — id musi byc unikalne (klucz React)
             const funcNodes = routines
               .filter((r) => r.routine_type === "FUNCTION")
-              .map((r) => ({
-                id: `routine-${wsId}-${db}-${sch}-${r.name}`,
+              .map((r, i) => ({
+                id: `routine-${wsId}-${db}-${sch}-${r.name}-f${i}`,
                 name: r.data_type ? `${r.name} -> ${r.data_type}` : r.name,
                 type: "routine" as const,
                 meta: { ...baseMeta, routineType: "FUNCTION" },
@@ -434,8 +436,8 @@ export const DatabaseTree = memo(function DatabaseTree({
 
             const procNodes = routines
               .filter((r) => r.routine_type === "PROCEDURE")
-              .map((r) => ({
-                id: `routine-${wsId}-${db}-${sch}-${r.name}`,
+              .map((r, i) => ({
+                id: `routine-${wsId}-${db}-${sch}-${r.name}-p${i}`,
                 name: r.name,
                 type: "routine" as const,
                 meta: { ...baseMeta, routineType: "PROCEDURE" },
@@ -732,7 +734,14 @@ export const DatabaseTree = memo(function DatabaseTree({
           break;
         }
         case "refresh": {
-          if (node) loadChildren(node);
+          if (!node) break;
+          // Odswiezenie uniewaznia tez cache podpowiedzi edytora (serwer: z lista baz)
+          const connId = node.meta?.connectionId;
+          if (connId) {
+            if (node.type === "server") invalidateSchemaCache(connId);
+            else if (node.meta?.database) invalidateSchemaCache(connId, node.meta.database);
+          }
+          loadChildren(node);
           break;
         }
         case "drop-database": {
@@ -824,6 +833,7 @@ export const DatabaseTree = memo(function DatabaseTree({
       if (!meta?.connectionId || !meta.workspaceId || !meta.database) return;
       const { connectionId, workspaceId, database, engine } = meta;
       await runSilent("dropDatabase", () => dropDatabase(connectionId, database, force));
+      invalidateSchemaCache(connectionId);
       setDropTarget(null);
       showToast(`Database "${database}" dropped`, "success", 3000);
       // Zwiniecie wezlow usunietej bazy + przeladowanie listy baz serwera

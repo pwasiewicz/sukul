@@ -49,6 +49,20 @@ function uniqueKeys(columns: ColumnMeta[]): string[] {
   });
 }
 
+/** Klucze obiektow JSON dla kolumn (do eksportu porcjami). */
+export const jsonKeys = (columns: ColumnMeta[]): string[] => uniqueKeys(columns);
+
+/** Wiersze [from, to) w formacie identycznym z toJson (wciecie 2, elementy rozdzielone ",\n"). */
+export function toJsonRows(rows: unknown[][], keys: string[], from: number, to: number): string {
+  const out: string[] = [];
+  for (let i = from; i < Math.min(to, rows.length); i++) {
+    const r = rows[i];
+    const obj = Object.fromEntries(keys.map((k, j) => [k, r[j] ?? null]));
+    out.push("  " + JSON.stringify(obj, null, 2).replace(/\n/g, "\n  "));
+  }
+  return out.join(",\n");
+}
+
 export function toJson({ columns, rows }: ResultSlice): string {
   const keys = uniqueKeys(columns);
   const objects = rows.map((r) => Object.fromEntries(keys.map((k, i) => [k, r[i] ?? null])));

@@ -7,6 +7,43 @@ pub async fn write_file(path: String, content: String) -> Result<(), DbError> {
         .map_err(|e| DbError::from(format!("Failed to write file: {}", e)))
 }
 
+/// Zapis surowych bajtow (eksport CSV/JSON): tresc jako cialo IPC, bez serializacji
+/// wielkiego stringa do JSON. Sciezka w naglowku `path` (URI-encoded).
+#[tauri::command]
+pub async fn write_file_raw(request: tauri::ipc::Request<'_>) -> Result<(), DbError> {
+    let path = request
+        .headers()
+        .get("path")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| percent_decode(v))
+        .ok_or_else(|| DbError::from("Missing path header".to_string()))?;
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(DbError::from("Expected raw request body".to_string()));
+    };
+    tokio::fs::write(&path, bytes)
+        .await
+        .map_err(|e| DbError::from(format!("Failed to write file: {}", e)))
+}
+
+/// Dekodowanie `encodeURIComponent` (naglowki HTTP nie przeniosa znakow spoza ASCII).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[tauri::command]
 pub async fn read_file(path: String) -> Result<String, DbError> {
     tokio::fs::read_to_string(&path)

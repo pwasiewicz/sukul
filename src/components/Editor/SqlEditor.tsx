@@ -1,26 +1,18 @@
 // Konfiguracja Monaco (lokalny bundel, workery) — musi poprzedzic pierwszy <Editor>. Ten modul jest
 // ladowany leniwie (AppLayout), wiec Monaco nie spowalnia pierwszego renderu aplikacji.
 import "../../monacoSetup";
-import { useRef, useState, useCallback, useEffect, memo, forwardRef, useImperativeHandle } from "react";
+import { useRef, useState, useCallback, useEffect, useMemo, memo, forwardRef, useImperativeHandle } from "react";
 import Editor, { type OnMount } from "@monaco-editor/react";
 import type { editor } from "monaco-editor";
 import type * as monacoNs from "monaco-editor";
 import type { ExplainResult, DbError, DatabaseEngine, MultiQueryResult } from "../../types/database";
-import type { TauriCommandKey } from "../../constants/tauriCommands";
 import { normalizeError } from "../../utils/errors";
 import { EngineBadge } from "../ui/EngineBadge";
 import { ChevronDownIcon, ChevronRightIcon, DatabaseIcon } from "../ui/Icons";
-import {
-  executeQuery,
-  explainQuery,
-  getDatabases,
-  getForeignKeys,
-  getRoutines,
-  getSchemaColumns,
-  getSchemas,
-  getTables,
-} from "../../api/tauri";
-import { emptySchemaCache, provideSqlCompletions, type SchemaCache } from "./sqlCompletion";
+import { executeQuery, explainQuery } from "../../api/tauri";
+import { provideSqlCompletions } from "./sqlCompletion";
+import { emptySchemaCache, getDatabaseList, getSchemaCache, type SchemaCache } from "./schemaMetadata";
+import { registerMonaco, tabModelPath } from "./editorModels";
 import { findParams, lexSql, splitStatements, statementAt, substituteParams } from "../../utils/sqlLexer";
 import { getBlankLineSeparates, getParamsEnabled, loadParamValues, saveParamValues } from "../../utils/querySettings";
 import { connectionColorHex } from "../../utils/connectionColors";
@@ -69,63 +61,22 @@ async function formatEditorSql(ed: editor.ICodeEditor, engine: DatabaseEngine | 
   }
 }
 
-type RunFn = <T>(commandKey: TauriCommandKey, action: () => Promise<T>) => Promise<T>;
-
-/** Metadane do autouzupelniania. Cache jest wypelniany w miejscu (podpowiedzi dzialaja juz w trakcie
- *  ladowania). Na schemat: tabele, kolumny (jednym zapytaniem), klucze obce, funkcje. */
-async function loadSchemaMetadata(
-  connectionId: string,
-  database: string,
-  run: RunFn,
-  cache: SchemaCache,
-  isCancelled: () => boolean
-): Promise<void> {
-  try {
-    const schemas = await run("getSchemas", () => getSchemas(connectionId, database));
-    if (isCancelled()) return;
-    cache.schemas = schemas;
-    // Sequential loading — MSSQL has no connection pool, so parallel Promise.all
-    // would queue all commands on a single mutex and starve execute_query.
-    for (const schema of schemas) {
-      const tables = await run("getTables", () => getTables(connectionId, database, schema));
-      if (isCancelled()) return;
-      for (const t of tables) {
-        cache.tables.set(`${schema}.${t.name}`.toLowerCase(), { name: t.name, schema, columns: [] });
-      }
-      const columns = await run("getSchemaColumns", () => getSchemaColumns(connectionId, database, schema));
-      if (isCancelled()) return;
-      for (const { table, columns: cols } of columns) {
-        const entry = cache.tables.get(`${schema}.${table}`.toLowerCase());
-        if (entry) entry.columns = cols;
-      }
-      try {
-        const fks = await run("getForeignKeys", () => getForeignKeys(connectionId, database, schema));
-        cache.foreignKeys.push(...fks);
-        const routines = await run("getRoutines", () => getRoutines(connectionId, database, schema));
-        cache.routines.push(...routines.map((r) => ({ ...r, schema })));
-      } catch {
-        // Brak uprawnien do katalogu — podpowiedzi bez FK/funkcji
-      }
-      if (isCancelled()) return;
-    }
-  } catch {
-    // Connection lost or error — keep whatever we have
-  }
-}
-
 /** Wartosci parametrow :name wpisane w oknie przed uruchomieniem (null = anulowano). */
 type ParamPrompt = { names: string[]; values: Record<string, string>; resolve: (v: Record<string, string> | null) => void };
 
 interface SqlEditorProps {
+  /** Id karty: klucz sesji zapytan i modelu Monaco */
   queryId: string;
+  /** Tresc poczatkowa — uzyta tylko przy tworzeniu modelu karty (potem tresc zyje w modelu) */
   value: string;
-  onChange: (value: string) => void;
   connectionId: string | null;
   connectionName: string;
-  onQueryResult: (result: MultiQueryResult | null, executedSql?: string) => void;
-  onQueryError: (error: DbError | null) => void;
-  onExecutingChange: (executing: boolean) => void;
-  onExplainResult: (result: ExplainResult | null) => void;
+  /** Callbacki dostaja id karty, ktora uruchomila zapytanie — wynik trafia do niej, nawet gdy
+   *  w miedzyczasie przelaczono karte */
+  onQueryResult: (tabId: string, result: MultiQueryResult | null, executedSql?: string) => void;
+  onQueryError: (tabId: string, error: DbError | null) => void;
+  onExecutingChange: (tabId: string, executing: boolean) => void;
+  onExplainResult: (tabId: string, result: ExplainResult | null) => void;
   onRequestConnect: () => void;
   isLargeFile?: boolean;
   engine?: DatabaseEngine;
@@ -137,7 +88,6 @@ interface SqlEditorProps {
 export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor({
   queryId,
   value,
-  onChange,
   connectionId,
   connectionName,
   onQueryResult,
@@ -153,8 +103,6 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   const { runSilent } = useTauriCommand();
   const { monacoTheme } = useTheme();
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null);
-  // Track value to distinguish external changes (tab switch) from user typing
-  const prevValueRef = useRef(value);
   const executeRef = useRef<() => void>(() => {});
   const executeAllRef = useRef<() => void>(() => {});
   const explainRef = useRef<() => void>(() => {});
@@ -162,6 +110,9 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   const paramPromptOpenRef = useRef(false);
   const engineRef = useRef(engine);
   engineRef.current = engine;
+  // Jeden edytor obsluguje wszystkie karty — tryb duzego pliku sprawdzany w chwili uzycia
+  const isLargeFileRef = useRef(isLargeFile);
+  isLargeFileRef.current = isLargeFile;
 
   useImperativeHandle(ref, () => ({
     getContent: () => editorRef.current?.getValue() ?? "",
@@ -169,7 +120,6 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       const ed = editorRef.current;
       const model = ed?.getModel();
       if (!ed || !model) return;
-      prevValueRef.current = sql;
       ed.pushUndoStop();
       ed.executeEdits("set-content", [{ range: model.getFullModelRange(), text: sql }]);
       ed.pushUndoStop();
@@ -193,6 +143,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
 
   const handleBeforeMount = useCallback((monaco: typeof monacoNs) => {
     monacoRef.current = monaco;
+    registerMonaco(monaco);
     registerCustomThemes(monaco);
   }, []);
 
@@ -214,32 +165,32 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       run: () => executeAllRef.current(),
     });
 
-    if (!isLargeFile) {
-      editor.addAction({
-        id: "format-sql",
-        label: "Format SQL",
-        keybindings: [monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF],
-        run: (ed) => formatEditorSql(ed, engineRef.current),
-      });
+    editor.addAction({
+      id: "format-sql",
+      label: "Format SQL",
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF],
+      run: (ed) => {
+        if (!isLargeFileRef.current) return formatEditorSql(ed, engineRef.current);
+      },
+    });
 
-      // Register CompletionItemProvider for SQL autocomplete
-      completionDisposableRef.current?.dispose();
-      completionDisposableRef.current = monaco.languages.registerCompletionItemProvider("sql", {
-        triggerCharacters: [".", " "],
-        provideCompletionItems: (model: monacoNs.editor.ITextModel, position: monacoNs.Position) => {
-          // Only provide suggestions for this editor's model (provider is global on monaco.languages)
-          if (editorRef.current && model !== editorRef.current.getModel()) {
-            return { suggestions: [] };
-          }
-          return provideSqlCompletions(
-            { monaco, cache: schemaCacheRef.current, engine: engineRef.current },
-            model,
-            position
-          );
-        },
-      });
-    }
-  }, [isLargeFile]);
+    // Register CompletionItemProvider for SQL autocomplete
+    completionDisposableRef.current?.dispose();
+    completionDisposableRef.current = monaco.languages.registerCompletionItemProvider("sql", {
+      triggerCharacters: [".", " "],
+      provideCompletionItems: (model: monacoNs.editor.ITextModel, position: monacoNs.Position) => {
+        // Only provide suggestions for this editor's model (provider is global on monaco.languages)
+        if (isLargeFileRef.current || (editorRef.current && model !== editorRef.current.getModel())) {
+          return { suggestions: [] };
+        }
+        return provideSqlCompletions(
+          { monaco, cache: schemaCacheRef.current, engine: engineRef.current },
+          model,
+          position
+        );
+      },
+    });
+  }, []);
 
   // --- Autocomplete: database selector + schema metadata loading ---
   const schemaCacheRef = useRef<SchemaCache>(emptySchemaCache());
@@ -249,7 +200,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   const [databases, setDatabases] = useState<string[]>([]);
   const [selectedDb, setSelectedDb] = useState<string | null>(null);
 
-  // Load database list when connectionId changes
+  // Lista baz polaczenia (cache modulowy — przelaczanie kart nie odpytuje serwera ponownie)
   useEffect(() => {
     // Immediately clear stale cache from previous connection
     schemaCacheRef.current = emptySchemaCache();
@@ -260,7 +211,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       return;
     }
     let cancelled = false;
-    runSilent("getDatabases", () => getDatabases(connectionId)).then((dbs) => {
+    getDatabaseList(connectionId).then((dbs) => {
       if (cancelled) return;
       setDatabases(dbs);
       // Use initialDatabase if it's in the list, otherwise fall back to first
@@ -270,7 +221,9 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       if (!cancelled) { setDatabases([]); setSelectedDb(null); }
     });
     return () => { cancelled = true; };
-  }, [connectionId, isLargeFile, runSilent]);
+    // initialDatabase czytany w chwili zaladowania listy; zmiany obsluguje efekt nizej
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectionId, isLargeFile]);
 
   // Sync dropdown to initialDatabase on tab switch (same connection, different database)
   useEffect(() => {
@@ -279,19 +232,11 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
     }
   }, [initialDatabase]);
 
-  // Load schema metadata when selectedDb changes
+  // Metadane bazy do podpowiedzi — cache wspolny dla kart, ladowany raz na polaczenie+baze
   useEffect(() => {
-    // Immediately clear so stale suggestions don't linger during async load
-    const cache = emptySchemaCache();
-    schemaCacheRef.current = cache;
-
-    if (!connectionId || !selectedDb || isLargeFile) {
-      return;
-    }
-    let cancelled = false;
-    void loadSchemaMetadata(connectionId, selectedDb, runSilent, cache, () => cancelled);
-    return () => { cancelled = true; };
-  }, [connectionId, selectedDb, isLargeFile, runSilent]);
+    schemaCacheRef.current =
+      connectionId && selectedDb && !isLargeFile ? getSchemaCache(connectionId, selectedDb) : emptySchemaCache();
+  }, [connectionId, selectedDb, isLargeFile]);
 
   // Cleanup completion provider on unmount
   useEffect(() => {
@@ -368,24 +313,25 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       onRequestConnect();
       return;
     }
+    const tabId = queryId;
     const queryText = await resolveQuery(mode);
     if (!queryText) return;
 
-    onExecutingChange(true);
-    onQueryError(null);
-    onQueryResult(null);
-    onExplainResult(null);
+    onExecutingChange(tabId, true);
+    onQueryError(tabId, null);
+    onQueryResult(tabId, null);
+    onExplainResult(tabId, null);
 
     try {
       const result = await runSilent(
         "executeQuery",
-        () => executeQuery(connectionId, queryId, queryText, selectedDbRef.current ?? null)
+        () => executeQuery(connectionId, tabId, queryText, selectedDbRef.current ?? null)
       );
-      onQueryResult(result, queryText);
+      onQueryResult(tabId, result, queryText);
     } catch (e) {
-      onQueryError(normalizeError(e, "Query failed"));
+      onQueryError(tabId, normalizeError(e, "Query failed"));
     } finally {
-      onExecutingChange(false);
+      onExecutingChange(tabId, false);
     }
   }, [connectionId, queryId, resolveQuery, onQueryResult, onQueryError, onExplainResult, onExecutingChange, onRequestConnect, runSilent]);
 
@@ -397,49 +343,64 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       onRequestConnect();
       return;
     }
+    const tabId = queryId;
     const queryText = await resolveQuery("statement");
     if (!queryText) return;
 
-    onExecutingChange(true);
-    onQueryError(null);
-    onQueryResult(null);
-    onExplainResult(null);
+    onExecutingChange(tabId, true);
+    onQueryError(tabId, null);
+    onQueryResult(tabId, null);
+    onExplainResult(tabId, null);
 
     try {
       const result = await runSilent(
         "explainQuery",
         () => explainQuery(connectionId, queryText, selectedDbRef.current ?? null)
       );
-      onExplainResult(result);
+      onExplainResult(tabId, result);
     } catch (e) {
-      onQueryError(normalizeError(e, "Explain failed"));
+      onQueryError(tabId, normalizeError(e, "Explain failed"));
     } finally {
-      onExecutingChange(false);
+      onExecutingChange(tabId, false);
     }
-  }, [connectionId, resolveQuery, onQueryResult, onQueryError, onExplainResult, onExecutingChange, onRequestConnect, runSilent]);
+  }, [connectionId, queryId, resolveQuery, onQueryResult, onQueryError, onExplainResult, onExecutingChange, onRequestConnect, runSilent]);
 
   executeRef.current = handleExecute;
   executeAllRef.current = handleExecuteAll;
   explainRef.current = handleExplain;
 
-
-  // Called when user types in Monaco
-  const handleEditorChange = useCallback(
-    (val: string | undefined) => {
-      const v = val ?? "";
-      prevValueRef.current = v; // Prevent useEffect from re-triggering setValue
-      onChange(v);
+  // Opcje stabilne miedzy renderami — nowy obiekt = editor.updateOptions() przy kazdym renderze
+  const editorOptions = useMemo<editor.IStandaloneEditorConstructionOptions>(() => ({
+    minimap: { enabled: false },
+    fontSize: 14,
+    fontFamily: "'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, 'DejaVu Sans Mono', monospace",
+    lineHeight: 22,
+    padding: { top: 8 },
+    renderLineHighlightOnlyWhenFocus: true,
+    cursorSmoothCaretAnimation: "on",
+    smoothScrolling: true,
+    lineNumbers: "on",
+    scrollBeyondLastLine: false,
+    wordWrap: isLargeFile ? "off" : "on",
+    automaticLayout: true,
+    tabSize: 2,
+    renderWhitespace: "none",
+    overviewRulerLanes: 0,
+    hideCursorInOverviewRuler: true,
+    folding: !isLargeFile,
+    links: !isLargeFile,
+    matchBrackets: isLargeFile ? "never" : "always",
+    occurrencesHighlight: isLargeFile ? "off" : "singleFile",
+    renderLineHighlight: isLargeFile ? "none" : "line",
+    quickSuggestions: isLargeFile ? false : undefined,
+    suggestOnTriggerCharacters: !isLargeFile,
+    hover: { enabled: isLargeFile ? "off" : "on" },
+    largeFileOptimizations: isLargeFile,
+    scrollbar: {
+      verticalScrollbarSize: 8,
+      horizontalScrollbarSize: 8,
     },
-    [onChange]
-  );
-
-  // Update editor content when value changes from outside (tab switch, tree context menu)
-  useEffect(() => {
-    if (value !== prevValueRef.current && editorRef.current) {
-      editorRef.current.setValue(value);
-      prevValueRef.current = value;
-    }
-  }, [value]);
+  }), [isLargeFile]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "F5") {
@@ -498,44 +459,17 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       </div>
 
       <div className="flex-1 overflow-hidden">
+        {/* Model per karta (`path`): tresc, undo, kursor i scroll zostaja w modelu przy przelaczaniu kart.
+            Bez onChange — @monaco-editor/react robilby getValue() (kopie dokumentu) na kazdy klawisz. */}
         <Editor
+          path={tabModelPath(queryId)}
           defaultValue={value}
+          keepCurrentModel
           language={isLargeFile ? "plaintext" : "sql"}
           theme={monacoTheme}
           beforeMount={handleBeforeMount}
           onMount={handleMount}
-          onChange={handleEditorChange}
-          options={{
-            minimap: { enabled: false },
-            fontSize: 14,
-            fontFamily: "'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, 'DejaVu Sans Mono', monospace",
-            lineHeight: 22,
-            padding: { top: 8 },
-            renderLineHighlightOnlyWhenFocus: true,
-            cursorSmoothCaretAnimation: "on",
-            smoothScrolling: true,
-            lineNumbers: "on",
-            scrollBeyondLastLine: false,
-            wordWrap: isLargeFile ? "off" : "on",
-            automaticLayout: true,
-            tabSize: 2,
-            renderWhitespace: "none",
-            overviewRulerLanes: 0,
-            hideCursorInOverviewRuler: true,
-            folding: !isLargeFile,
-            links: !isLargeFile,
-            matchBrackets: isLargeFile ? "never" : "always",
-            occurrencesHighlight: isLargeFile ? "off" : "singleFile",
-            renderLineHighlight: isLargeFile ? "none" : "line",
-            quickSuggestions: isLargeFile ? false : undefined,
-            suggestOnTriggerCharacters: !isLargeFile,
-            hover: { enabled: isLargeFile ? "off" : "on" },
-            largeFileOptimizations: isLargeFile,
-            scrollbar: {
-              verticalScrollbarSize: 8,
-              horizontalScrollbarSize: 8,
-            },
-          }}
+          options={editorOptions}
         />
       </div>
 

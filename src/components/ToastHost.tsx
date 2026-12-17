@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { Toast, ToastKind } from "../types/ui";
 
 interface ToastContextValue {
@@ -43,8 +43,12 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  // Stabilna wartosc kontekstu — inaczej kazdy toast (pokazanie/zamykanie/ukrycie) re-renderowalby
+  // wszystkich konsumentow (useTauriCommand jest prawie wszedzie), mimo memo
+  const value = useMemo(() => ({ showToast }), [showToast]);
+
   return (
-    <ToastContext.Provider value={{ showToast }}>
+    <ToastContext.Provider value={value}>
       {children}
       {toast && (
         <div

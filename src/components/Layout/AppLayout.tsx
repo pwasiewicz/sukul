@@ -24,7 +24,7 @@ import {
   StopIcon,
 } from "../ui/Icons";
 import type { Workspace, SavedConnectionConfig, DbError, MultiQueryResult, QueryResult } from "../../types/database";
-import { useState, useCallback, useEffect, useRef, lazy, Suspense } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef, lazy, Suspense } from "react";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { findWorkspaceItem } from "../../utils/workspace";
 import { connectionColorHex } from "../../utils/connectionColors";
@@ -43,6 +43,8 @@ import {
   writeFile,
 } from "../../api/tauri";
 import type { SearchItem, SearchPickMode } from "../Search/ObjectSearch";
+import { disposeTabModel } from "../Editor/editorModels";
+import { pruneSchemaCaches } from "../Editor/schemaMetadata";
 
 const MAX_EXECUTED_SQL = 100_000;
 
@@ -144,6 +146,26 @@ export function AppLayout({
   const [editorHeight, setEditorHeight] = useState(40);
 
   const captureRef = useRef<HTMLDivElement>(null);
+  const sidebarRef = useRef<HTMLDivElement>(null);
+  const editorPaneRef = useRef<HTMLDivElement>(null);
+
+  // workspaceId → konfiguracja polaczenia (pasek kart, naglowek) — bez przeszukiwania drzewa workspace w renderze
+  const connConfigs = useMemo(() => {
+    const map = new Map<string, SavedConnectionConfig>();
+    const walk = (items: Workspace["items"]) => {
+      for (const item of items) {
+        if (item.kind === "Folder") walk(item.children);
+        else map.set(item.id, item.config);
+      }
+    };
+    walk(workspace.items);
+    return map;
+  }, [workspace.items]);
+
+  // Cache metadanych podpowiedzi — wpisy rozlaczonych polaczen sa zbedne
+  useEffect(() => {
+    pruneSchemaCaches(new Set(activeConnections.values()));
+  }, [activeConnections]);
 
   // Preload edytora zaraz po pierwszym renderze (WebKitGTK nie ma requestIdleCallback)
   useEffect(() => {
@@ -155,10 +177,7 @@ export function AppLayout({
 
   const switchTab = useCallback(
     (tabId: string) => {
-      // Edytor jest zrodlem prawdy dla tresci aktywnej karty — zrzut do stanu przy wyjsciu z karty
-      if (activeTab && activeTab.id !== tabId && sqlEditorRef.current) {
-        updateTab(activeTab.id, { sqlContent: sqlEditorRef.current.getContent() });
-      }
+      // Tresc kart Monaco zyje w ich modelach (editorModels) — przelaczenie nie kopiuje tekstu
       setActiveTabId(tabId);
       const tab = tabs.find((t) => t.id === tabId);
       if (tab) {
@@ -166,25 +185,23 @@ export function AppLayout({
         if (runtimeId) onActiveConnectionChange(runtimeId);
       }
     },
-    [tabs, activeConnections, onActiveConnectionChange, activeTab, updateTab]
+    [tabs, activeConnections, onActiveConnectionChange, setActiveTabId]
   );
 
   // --- Tab-aware editor callbacks ---
 
   const sqlEditorRef = useRef<SqlEditorHandle>(null);
 
-  const activeTabIdRef = useRef(activeTabId);
-  activeTabIdRef.current = activeTabId;
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
 
-  // Tresc aktywnej karty zyje w edytorze (Monaco/textarea), NIE w stanie React: setTabs na kazdy
-  // klawisz re-renderowal caly layout (drzewo, panel wynikow, Monaco wrapper). Do stanu trafia przy
-  // przelaczeniu karty (switchTab), odczyt przez sqlEditorRef.getContent().
-  const handleEditorChange = useCallback((_sql: string) => {}, []);
+  // Tresc kart zyje w edytorze (modele Monaco per karta / PlainTextEditor), NIE w stanie React:
+  // setTabs na kazdy klawisz re-renderowal caly layout. Odczyt przez sqlEditorRef.getContent().
+  // Callbacki wynikow dostaja id karty, ktora uruchomila zapytanie (nie aktywnej w chwili konca).
 
   const handleQueryResult = useCallback(
-    (result: MultiQueryResult | null, executedSql?: string) => {
-      const id = activeTabIdRef.current;
-      if (id) updateTab(id, {
+    (id: string, result: MultiQueryResult | null, executedSql?: string) => {
+      updateTab(id, {
         queryResults: result?.results ?? null,
         totalExecutionTimeMs: result?.total_execution_time_ms ?? 0,
         // Tylko krotki SQL — sluzy do zgadniecia tabeli (Copy as INSERT); skrypt z pliku nie bedzie
@@ -196,37 +213,36 @@ export function AppLayout({
   );
 
   const handleQueryError = useCallback(
-    (error: DbError | null) => {
-      const id = activeTabIdRef.current;
-      if (id) updateTab(id, { queryError: error });
+    (id: string, error: DbError | null) => {
+      updateTab(id, { queryError: error });
     },
     [updateTab]
   );
 
   const handleExecutingChange = useCallback(
-    (executing: boolean) => {
-      const id = activeTabIdRef.current;
-      if (id) updateTab(id, { isExecuting: executing });
+    (id: string, executing: boolean) => {
+      updateTab(id, { isExecuting: executing });
     },
     [updateTab]
   );
 
   const handleExplainResult = useCallback(
-    (result: import("../../types/database").ExplainResult | null) => {
-      const id = activeTabIdRef.current;
-      if (id) updateTab(id, { explainResult: result });
+    (id: string, result: import("../../types/database").ExplainResult | null) => {
+      updateTab(id, { explainResult: result });
     },
     [updateTab]
   );
 
+  // Przez ref: zaleznosc od activeTab zmienialaby callback (i psula memo SqlEditor) przy kazdym updateTab
   const handleRequestConnect = useCallback(async () => {
-    if (!activeTab) return;
-    const confirmed = await ask(`Connection "${activeTab.title}" is not active. Connect now?`, {
+    const tab = activeTabRef.current;
+    if (!tab) return;
+    const confirmed = await ask(`Connection "${tab.title}" is not active. Connect now?`, {
       title: "Connection",
       kind: "info",
     });
-    if (confirmed) onConnect(activeTab.workspaceId);
-  }, [activeTab, onConnect]);
+    if (confirmed) onConnect(tab.workspaceId);
+  }, [onConnect]);
 
   // --- Tree → tab triggers ---
 
@@ -236,9 +252,6 @@ export function AppLayout({
     },
     [createTab]
   );
-
-  const activeTabRef = useRef(activeTab);
-  activeTabRef.current = activeTab;
 
   const handleTreeNewConnection = useCallback((folderId: string | null) => {
     setEditingWorkspaceId(null);
@@ -514,6 +527,7 @@ export function AppLayout({
         runSilent("closeQuerySession", () => closeQuerySession(runtimeId, tab.id)).catch(() => {});
       }
       closeTab(tabId);
+      disposeTabModel(tabId);
     },
     [tabs, activeConnections, runSilent, closeTab]
   );
@@ -578,19 +592,25 @@ export function AppLayout({
 
   // --- Resize handlers ---
 
+  // Resize: w trakcie przeciagania styl ustawiany bezposrednio w DOM (bez re-renderu calego layoutu
+  // na kazdy ruch myszy), stan React zapisywany raz — przy puszczeniu.
   const startSidebarResize = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
+      const el = sidebarRef.current;
+      if (!el) return;
       const startX = e.clientX;
       const startWidth = sidebarWidth;
+      let width = startWidth;
 
       const onMouseMove = (e: MouseEvent) => {
-        const newWidth = Math.max(200, Math.min(600, startWidth + e.clientX - startX));
-        setSidebarWidth(newWidth);
+        width = Math.max(200, Math.min(600, startWidth + e.clientX - startX));
+        el.style.width = `${width}px`;
       };
       const onMouseUp = () => {
         document.removeEventListener("mousemove", onMouseMove);
         document.removeEventListener("mouseup", onMouseUp);
+        setSidebarWidth(width);
       };
       document.addEventListener("mousemove", onMouseMove);
       document.addEventListener("mouseup", onMouseUp);
@@ -602,20 +622,22 @@ export function AppLayout({
     (e: React.MouseEvent) => {
       e.preventDefault();
       const container = (e.target as HTMLElement).parentElement;
-      if (!container) return;
+      const el = editorPaneRef.current;
+      if (!container || !el) return;
       const rect = container.getBoundingClientRect();
       const startY = e.clientY;
       const startPct = editorHeight;
+      let pct = startPct;
 
       const onMouseMove = (e: MouseEvent) => {
-        const delta = e.clientY - startY;
-        const deltaPct = (delta / rect.height) * 100;
-        const newPct = Math.max(15, Math.min(85, startPct + deltaPct));
-        setEditorHeight(newPct);
+        const deltaPct = ((e.clientY - startY) / rect.height) * 100;
+        pct = Math.max(15, Math.min(85, startPct + deltaPct));
+        el.style.height = `${pct}%`;
       };
       const onMouseUp = () => {
         document.removeEventListener("mousemove", onMouseMove);
         document.removeEventListener("mouseup", onMouseUp);
+        setEditorHeight(pct);
       };
       document.addEventListener("mousemove", onMouseMove);
       document.addEventListener("mouseup", onMouseUp);
@@ -626,12 +648,7 @@ export function AppLayout({
   // Derive connectionId, connectionName and engine for active tab
   const tabConnectionId = activeTab ? activeConnections.get(activeTab.workspaceId) ?? null : null;
   const tabConnectionName = activeTab?.title ?? "";
-  const tabEngine = activeTab
-    ? (() => {
-        const item = findWorkspaceItem(workspace.items, activeTab.workspaceId);
-        return item?.kind === "Connection" ? item.config.engine : undefined;
-      })()
-    : undefined;
+  const tabEngine = activeTab ? connConfigs.get(activeTab.workspaceId)?.engine : undefined;
 
   const handleCancelQuery = useCallback(async () => {
     if (!tabConnectionId || !activeTab) return;
@@ -652,14 +669,8 @@ export function AppLayout({
     setShowConnectionDialog(true);
   }, [getTargetFolderId]);
 
-  const engineFor = (workspaceId: string) => {
-    const item = findWorkspaceItem(workspace.items, workspaceId);
-    return item?.kind === "Connection" ? item.config.engine : undefined;
-  };
-  const colorFor = (workspaceId: string) => {
-    const item = findWorkspaceItem(workspace.items, workspaceId);
-    return item?.kind === "Connection" ? item.config.color : undefined;
-  };
+  const engineFor = (workspaceId: string) => connConfigs.get(workspaceId)?.engine;
+  const colorFor = (workspaceId: string) => connConfigs.get(workspaceId)?.color;
   const tabColor = activeTab ? colorFor(activeTab.workspaceId) : undefined;
   const tabColorHex = connectionColorHex(tabColor);
 
@@ -782,7 +793,7 @@ export function AppLayout({
         {/* Left sidebar */}
         {sidebarVisible && (
           <>
-            <div className="island shrink-0 mb-1.5" style={{ width: sidebarWidth }}>
+            <div ref={sidebarRef} className="island shrink-0 mb-1.5" style={{ width: sidebarWidth }}>
               <DatabaseTree
                 workspace={workspace}
                 activeConnections={activeConnections}
@@ -825,7 +836,7 @@ export function AppLayout({
 
           {activeTab ? (
             <>
-              <div className="island flex flex-col" style={{ height: `${editorHeight}%` }}>
+              <div ref={editorPaneRef} className="island flex flex-col" style={{ height: `${editorHeight}%` }}>
                 {/* Tab bar */}
                 <div className="h-10 flex items-center gap-0.5 px-1.5 border-b border-border shrink-0 overflow-x-auto overflow-y-hidden">
                   {tabs.map((tab) => {
@@ -892,7 +903,6 @@ export function AppLayout({
                       ref={sqlEditorRef}
                       queryId={activeTab.id}
                       value={activeTab.sqlContent}
-                      onChange={handleEditorChange}
                       connectionId={tabConnectionId}
                       connectionName={tabConnectionName}
                       onQueryResult={handleQueryResult}
@@ -907,7 +917,6 @@ export function AppLayout({
                       ref={sqlEditorRef}
                       queryId={activeTab.id}
                       value={activeTab.sqlContent}
-                      onChange={handleEditorChange}
                       connectionId={tabConnectionId}
                       connectionName={tabConnectionName}
                       onQueryResult={handleQueryResult}

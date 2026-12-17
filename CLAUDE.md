@@ -26,12 +26,15 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - `ui/Icons.tsx` (ikony SVG, bez zaleznosci), `ui/EngineBadge.tsx` (plakietka PG/MS/MY + logo)
 - `TopMenu.tsx` — File menu: Open/Save/SaveAs/Format/Screenshot
 - `SqlEditor.tsx` — Monaco (uncontrolled, `forwardRef` → `SqlEditorHandle { getContent(), setContent?(), formatSql?(), execute?(), executeAll?(), explain?() }`), `resolveQuery()` (zaznaczenie / zapytanie pod kursorem / calosc + okno parametrow `:name`), pasek-breadcrumb z selektorem bazy i kolorem polaczenia
-- `Editor/sqlCompletion.ts` — `provideSqlCompletions()`: kontekst z zapytania pod kursorem (aliasy, tabele z FROM/JOIN), kolumny, JOIN ... ON z kluczy obcych, funkcje (uzytkownika + wbudowane per silnik), snippety, slowa kluczowe per silnik. Tokeny cache'owane per `model.getVersionId()`; dokument >200 KB — analizowane okno ±50 KB wokol kursora
+- `Editor/sqlCompletion.ts` — `provideSqlCompletions()`: kontekst z zapytania pod kursorem (aliasy, tabele z FROM/JOIN), kolumny, JOIN ... ON z kluczy obcych, funkcje (uzytkownika + wbudowane per silnik), snippety, slowa kluczowe per silnik. Tokeny cache'owane per `model.getVersionId()`; dokument >200 KB — analizowane okno ±50 KB wokol kursora. Pozycje tabel i indeks nazw (`derive()`) liczone raz na `SchemaCache.version`, nie na kazdy klawisz
+- `Editor/schemaMetadata.ts` — cache metadanych podpowiedzi (modulowy, klucz `connectionId|baza`, wspolny dla kart) + lista baz per polaczenie. Ladowanie per polaczenie w kolejce (MSSQL mutex). Uniewaznianie: Refresh w drzewie (`invalidateSchemaCache`), rozlaczenie (`pruneSchemaCaches` w AppLayout). Bez importu Monaco
+- `Editor/editorModels.ts` — modele Monaco per karta: `tabModelPath(tabId)` (prop `path`), `disposeTabModel()` przy zamknieciu karty. Bez importu Monaco w runtime
+- `utils/virtualScroll.ts` — `scaledWindow()`: listy wyzsze niz limit wysokosci elementu (~33,5 mln px) — scroll skalowany (ResultsGrid, PlainTextEditor)
 - `utils/sqlLexer.ts` — wspolny lekser (stringi, komentarze, `$$`, `[x]`, `` `x` ``, `#` MySQL, GO, DELIMITER), `splitStatements()` (`;` poza BEGIN..END/CASE..END, GO, DELIMITER, opcjonalnie pusta linia), `statementAt()`, `findParams`/`substituteParams` (`:name`, nie `::`/`:=`), `guessSourceTable()`
 - `utils/snippets.ts` (snippety + zapamietane wartosci parametrow, localStorage), `utils/sqlKeywords.ts`, `utils/resultFormat.ts` (TSV/CSV/JSON/Markdown), `utils/connectionColors.ts` (paleta; w configu zapisywana nazwa koloru)
 - `PlainTextEditor.tsx` — virtual scrolling viewer dla plikow >50MB (read-only, offset-based)
-- `ResultsGrid.tsx` — plain `<table>`, `table-layout: fixed`, virtual scroll (spacer rows, `startIndex` skokowo co `SCROLL_STEP`), wiersze `GridRow` memo (zaznaczenie jako prymitywy `selFrom`/`selTo`), zdarzenia komorek przez delegacje na `<tbody>` (`data-r`/`data-c`/`data-rn`), resizable kolumny, zaznaczenie prostokatne (przeciaganie, Shift, naglowki, numery wierszy, strzalki), Copy as TSV/CSV/JSON/Markdown/INSERT, eksport CSV/JSON/XLSX, cell interactions (double-click=copy, single-click=peek/JSON viewer, PPM=context menu)
-- `ResultsPanel.tsx` — taby Results/Messages/Plan, stacked SSMS-style dla multi-result
+- `ResultsGrid.tsx` — plain `<table>`, `table-layout: fixed`, virtual scroll wierszy (spacer rows, `startIndex` skokowo co `SCROLL_STEP`; >`MAX_SCROLL_HEIGHT` scroll skalowany) i kolumn (`colRange` skokowo co `COL_STEP`, `<col>`/`<td>` odstepy po bokach, `col[data-c]`), wiersze `GridRow` i naglowek `GridHeader` memo (zaznaczenie jako prymitywy `selFrom`/`selTo`), komorka pokazuje max `DISPLAY_MAX` znakow, zdarzenia komorek przez delegacje na `<tbody>` (`data-r`/`data-c`/`data-rn`), resizable kolumny, zaznaczenie prostokatne (przeciaganie, Shift, naglowki, numery wierszy, strzalki), Copy as TSV/CSV/JSON/Markdown/INSERT, eksport CSV/JSON porcjami + `write_file_raw` (bajty w ciele IPC, sciezka w naglowku) / XLSX, cell interactions (double-click=copy, single-click=peek/JSON viewer, PPM=context menu)
+- `ResultsPanel.tsx` — taby Results/Messages/Plan, stacked SSMS-style dla multi-result (siatki montowane leniwie — `LazyMount`, IntersectionObserver)
 - `PlanViewer.tsx` — graficzny plan (PG JSON, MySQL JSON, MSSQL XML → `ParsedPlan[]`): koszt wlasny wezla (`finalize()` odejmuje koszt dzieci dla PG/MSSQL), % i hotspoty (top 3 ≥10%), wiersze faktyczne vs szacowane (MSSQL STATISTICS XML = plan rzeczywisty), ostrzezenia i Missing Index z MSSQL, wybor instrukcji, zoom (Ctrl+scroll/Fit), widok Raw
 - `DatabaseTree.tsx` — workspace tree + schema browser (Tables/Views/Functions/Procedures), custom mouse DnD, context menu. Drzewo splaszczone do `rows` i wirtualizowane (`ROW_H` 26px, okno skokowo co `SCROLL_STEP`), wiersze `TreeRow` memo. Stan rozwiniecia wezlow DB w `openNodes` (Set w DatabaseTree, przetrwa odmontowanie), folderow — w workspace. Filtr (debounce 150 ms, `filterTree()`): tylko zaladowane wezly, kolumny od 2 znakow, przodkowie trafien rozwinieci przez `forceOpen`; klik zwija ich tylko na czas filtra (`filterCollapsed`, bez zapisu do workspace)
 - `ConnectionDialog.tsx` — modal z SSH Tunnel sekcja; tryb "Parameters" (pola host/port/db/user/haslo/SSL) albo "Connection string". Pola skladane do stringa w `utils/connectionParams.ts` (PG: libpq key=value, a przy `;` w wartosci URL — backend bierze kazdy string PG z `;` za .NET; MSSQL: ADO.NET z '...'; MySQL: URL). Nieznane opcje → `extra` (bez strat); string nierozbieralny bez strat = zostaje tryb tekstowy. Zapisywany jest tylko connection string
@@ -65,11 +68,11 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 | >50 MB | PlainTextEditor | Virtual scrolling, read-only, `window.getSelection()` |
 
 ### SQL Autocomplete
-- Sequential loading (for...of, NIE Promise.all — mutex starvation na MSSQL)
-- Cache: `SchemaCache { tables: Map, schemas: string[] }` w useRef
+- Sequential loading (for...of, NIE Promise.all — mutex starvation na MSSQL), kolejka per polaczenie w `schemaMetadata.ts`
+- Cache: `SchemaCache { tables: Map, schemas, foreignKeys, routines, version }` modulowy per `connectionId|baza` (przetrwa przelaczanie kart), w SqlEditor tylko referencja w useRef
 - CompletionItemProvider: `table.` → kolumny, `schema.` → tabele, po FROM/JOIN → tabele z schema prefix
 - **Izolacja per-edytor**: sprawdza `model !== editorRef.current.getModel()` (provider jest globalny na `monaco.languages`)
-- Cache czyszczony synchronicznie na START useEffect (przed async load)
+- Nowa baza/obiekt nie pojawi sie w podpowiedziach i liscie baz edytora, dopoki nie ma Refresh w drzewie (uniewaznia cache)
 
 ### SSH Tunnel
 - Transparent: extract host:port → start tunnel → rewrite conn string → connect through localhost
@@ -115,7 +118,10 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - **`window.confirm()`**: auto-resolves do `true` w WebView2! Uzywac `ask()` z `@tauri-apps/plugin-dialog`
 - **WebView2 memory**: `--max-old-space-size=4096` w env var `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` (lib.rs) + `additionalBrowserArgs` (tauri.conf.json). Trzeba re-dodac `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`
 - **IPC duze pliki**: `tauri::ipc::Response` (raw bytes) zamiast JSON — ~50% mniej peak memory
-- **Tresc karty zyje w edytorze** (wszystkie karty, nie tylko duze pliki): `onChange` NIE robi `setTabs` (re-render calego layoutu na kazdy klawisz). Do stanu przy `switchTab`, odczyt `sqlEditorRef.getContent()`, zapis z zewnatrz `setContent()` (executeEdits — zachowuje undo).
+- **Tresc karty zyje w modelu Monaco karty** (`path={tabModelPath(id)}`, `keepCurrentModel`): przelaczenie karty = `setModel` (undo, kursor, scroll zostaja), bez kopiowania tekstu do stanu. `tab.sqlContent` = tylko tresc poczatkowa (`defaultValue` przy tworzeniu modelu) i dla PlainTextEditor. `<Editor>` BEZ `onChange` — @monaco-editor/react robi wtedy `getValue()` na kazdy klawisz. Odczyt `sqlEditorRef.getContent()`, zapis z zewnatrz `setContent()` (executeEdits — zachowuje undo).
+- **Callbacki wynikow z id karty**: `onQueryResult(tabId, …)` itd. — id karty uchwycone przy starcie zapytania, wynik trafia do niej nawet po przelaczeniu karty.
+- **Kontekst** (`ToastProvider`): wartosc przez `useMemo` — nowy obiekt re-renderuje wszystkich konsumentow (`useTauriCommand` prawie wszedzie) mimo memo.
+- **Resize paneli**: w trakcie przeciagania styl w DOM (ref), stan React raz przy mouseup.
 
 ## Gotchas — repo
 
