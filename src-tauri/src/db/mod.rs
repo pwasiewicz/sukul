@@ -78,13 +78,15 @@ pub trait DatabaseBackend: Send + Sync {
 
     async fn get_tables(&self, database: &str, schema: &str) -> Result<Vec<TableInfo>, DbError>;
 
-    /// Kolumny, klucze, ograniczenia, indeksy i triggery tabeli/widoku (drzewo obiektow),
-    /// ze skryptami CREATE/DROP kazdego obiektu podrzednego.
+    /// Kolumny, klucze, ograniczenia, indeksy i triggery tabeli/widoku (drzewo obiektow)
+    /// ze skryptami CREATE/DROP. `with_definitions = false` (drzewo) pomija ciezkie
+    /// definicje (ciala triggerow) - skrypt triggera jest wtedy niepelny i nie wolno go uzyc.
     async fn get_table_details(
         &self,
         database: &str,
         schema: &str,
         table: &str,
+        with_definitions: bool,
     ) -> Result<TableDetails, DbError>;
 
     /// Kolumny wszystkich tabel i widokow schematu jednym zapytaniem (autouzupelnianie;

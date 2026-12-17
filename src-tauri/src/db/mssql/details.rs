@@ -6,7 +6,7 @@ use tiberius::Row;
 use super::rows::{col_bool, col_num, col_str, result_sets};
 use super::script::{column_type, groups, key_columns, object_name, referential_action};
 use super::{quote_ident, MssqlBackend};
-use crate::db::types::{DbError, TableChild, TableChildKind, TableDetails, TreeColumn};
+use crate::db::types::{ChildScript, DbError, TableChild, TableChildKind, TableDetails, TreeColumn};
 
 /// Rodzaje indeksow z `sys.indexes.type`, ktore umiemy odtworzyc.
 const CLUSTERED: i64 = 1;
@@ -22,15 +22,14 @@ fn quoted(names: &[String]) -> String {
     names.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", ")
 }
 
-/// Kolumny klucza do opisu w drzewie: "A, B DESC".
-fn key_label(rows: &[&Row]) -> String {
+/// Kolumny klucza do drzewa: ["A", "B DESC"].
+fn key_labels(rows: &[&Row]) -> Vec<String> {
     rows.iter()
         .filter_map(|r| {
             let name = col_str(r, "col")?;
             Some(if col_bool(r, "is_descending_key") { format!("{name} DESC") } else { name })
         })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect()
 }
 
 struct Indexes {
@@ -51,37 +50,18 @@ fn build_indexes(qtable: &str, rows: &[Row]) -> Indexes {
         let (included, keys): (Vec<&Row>, Vec<&Row>) =
             rows.iter().copied().filter(|r| col_str(r, "col").is_some()).partition(|r| col_bool(r, "is_included_column"));
         let qname = quote_ident(&name);
-
-        let mut detail = String::new();
-        if is_pk {
-            detail.push_str("PK, ");
-        } else if is_unique {
-            detail.push_str("unique, ");
-        }
-        detail.push_str(&type_desc.to_lowercase());
-        let columnstore = itype == CLUSTERED_COLUMNSTORE || itype == NONCLUSTERED_COLUMNSTORE;
         // Kolumny columnstore nie maja kolejnosci klucza - wszystkie bez ASC/DESC
         let all_cols = names(&rows, "col");
-        if itype != CLUSTERED_COLUMNSTORE {
-            let label = if columnstore { all_cols.join(", ") } else { key_label(&keys) };
-            detail.push_str(&format!(" ({label})"));
-        }
-        if !included.is_empty() {
-            detail.push_str(&format!(" include ({})", names(&included, "col").join(", ")));
-        }
-        if let Some(f) = &filter {
-            detail.push_str(&format!(" where {f}"));
-        }
 
-        let (create_sql, drop_sql) = if is_pk || is_uq_constraint {
-            (
-                Some(format!(
+        let script = if is_pk || is_uq_constraint {
+            ChildScript {
+                create: Some(format!(
                     "ALTER TABLE {qtable} ADD CONSTRAINT {qname} {} {type_desc} ({});",
                     if is_pk { "PRIMARY KEY" } else { "UNIQUE" },
                     key_columns(&keys)
                 )),
-                format!("ALTER TABLE {qtable} DROP CONSTRAINT {qname};"),
-            )
+                drop: format!("ALTER TABLE {qtable} DROP CONSTRAINT {qname};"),
+            }
         } else {
             let create = match itype {
                 CLUSTERED | NONCLUSTERED => {
@@ -109,21 +89,31 @@ fn build_indexes(qtable: &str, rows: &[Row]) -> Indexes {
                 // XML, spatial, hash (In-Memory) - wymagaja opcji, ktorych tu nie czytamy
                 _ => None,
             };
-            (create, format!("DROP INDEX {qname} ON {qtable};"))
+            ChildScript { create, drop: format!("DROP INDEX {qname} ON {qtable};") }
         };
 
         let disabled = col_bool(first, "is_disabled");
         if is_pk || is_uq_constraint {
-            out.keys.push(TableChild {
-                name: name.clone(),
-                kind: if is_pk { TableChildKind::Pk } else { TableChildKind::Unique },
-                detail: key_label(&keys),
-                disabled,
-                create_sql: create_sql.clone(),
-                drop_sql: drop_sql.clone(),
-            });
+            let mut key = TableChild::new(name.clone(), if is_pk { TableChildKind::Pk } else { TableChildKind::Unique });
+            key.columns = key_labels(&keys);
+            key.disabled = disabled;
+            key.script = script.clone();
+            out.keys.push(key);
         }
-        out.indexes.push(TableChild { name, kind: TableChildKind::Index, detail, disabled, create_sql, drop_sql });
+        let mut index = TableChild::new(name, TableChildKind::Index);
+        index.columns = match itype {
+            CLUSTERED_COLUMNSTORE => Vec::new(),
+            NONCLUSTERED_COLUMNSTORE => all_cols,
+            _ => key_labels(&keys),
+        };
+        index.included = names(&included, "col");
+        index.index_type = Some(type_desc.to_lowercase());
+        index.is_primary = is_pk;
+        index.is_unique = is_unique;
+        index.expression = filter;
+        index.disabled = disabled;
+        index.script = script;
+        out.indexes.push(index);
     }
     // Jak w SSMS: najpierw PK, potem UNIQUE (FK dopisywane pozniej)
     out.keys.sort_by_key(|k| k.kind != TableChildKind::Pk);
@@ -154,14 +144,15 @@ fn build_foreign_keys(qtable: &str, rows: &[Row]) -> Vec<TableChild> {
             if disabled {
                 create.push_str(&format!("\nALTER TABLE {qtable} NOCHECK CONSTRAINT {qname};"));
             }
-            TableChild {
-                name,
-                kind: TableChildKind::Fk,
-                detail: format!("{} → {ref_schema}.{ref_table}", cols.join(", ")),
-                disabled,
-                create_sql: Some(create),
-                drop_sql: format!("ALTER TABLE {qtable} DROP CONSTRAINT {qname};"),
-            }
+            let mut fk = TableChild::new(name, TableChildKind::Fk);
+            fk.columns = cols;
+            fk.references = Some(format!("{ref_schema}.{ref_table}"));
+            fk.disabled = disabled;
+            fk.script = ChildScript {
+                create: Some(create),
+                drop: format!("ALTER TABLE {qtable} DROP CONSTRAINT {qname};"),
+            };
+            fk
         })
         .collect()
 }
@@ -171,26 +162,38 @@ fn build_triggers(schema: &str, rows: &[Row]) -> Vec<TableChild> {
         .into_iter()
         .map(|(name, rows)| {
             let first = rows[0];
-            let timing = if col_bool(first, "is_instead_of_trigger") { "INSTEAD OF" } else { "AFTER" };
-            let events = names(&rows, "event");
-            TableChild {
-                drop_sql: format!("DROP TRIGGER {}.{};", quote_ident(schema), quote_ident(&name)),
-                name,
-                kind: TableChildKind::Trigger,
-                detail: format!("{timing} {}", events.join(", ")),
-                disabled: col_bool(first, "is_disabled"),
-                // NULL = WITH ENCRYPTION
-                create_sql: col_str(first, "definition").map(|d| d.trim().to_string()),
-            }
+            let mut trigger = TableChild::new(name.clone(), TableChildKind::Trigger);
+            trigger.timing = Some(if col_bool(first, "is_instead_of_trigger") { "INSTEAD OF" } else { "AFTER" }.into());
+            trigger.events = names(&rows, "event");
+            trigger.disabled = col_bool(first, "is_disabled");
+            trigger.script = ChildScript {
+                // NULL = WITH ENCRYPTION albo brak VIEW DEFINITION (albo drzewo bez definicji)
+                create: col_str(first, "definition").map(|d| d.trim().to_string()),
+                drop: format!("DROP TRIGGER {}.{};", quote_ident(schema), quote_ident(&name)),
+            };
+            trigger
         })
         .collect()
 }
 
 impl MssqlBackend {
-    pub(crate) async fn table_details(&self, database: &str, schema: &str, table: &str) -> Result<TableDetails, DbError> {
+    pub(crate) async fn table_details(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+        with_definitions: bool,
+    ) -> Result<TableDetails, DbError> {
         let db = quote_ident(database);
         let qtable = format!("{}.{}", quote_ident(schema), quote_ident(table));
         let full = object_name(database, schema, table);
+        // Ciala triggerow tylko dla Script as - drzewo ich nie potrzebuje
+        // (OBJECT_DEFINITION dziala tylko w biezacej bazie polaczenia, stad sql_modules w {db})
+        let (trigger_def, trigger_join) = if with_definitions {
+            ("m.definition", format!("LEFT JOIN {db}.sys.sql_modules m ON m.object_id = t.object_id"))
+        } else {
+            ("CAST(NULL AS nvarchar(max))", String::new())
+        };
         let sql = format!(
             "SET NOCOUNT ON;
 DECLARE @id int = OBJECT_ID(@P1);
@@ -233,10 +236,10 @@ WHERE parent_object_id = @id ORDER BY name;
 SELECT dc.name, dc.definition, col.name AS col FROM {db}.sys.default_constraints dc
 JOIN {db}.sys.columns col ON col.object_id = dc.parent_object_id AND col.column_id = dc.parent_column_id
 WHERE dc.parent_object_id = @id ORDER BY dc.name;
-SELECT t.name, t.is_disabled, t.is_instead_of_trigger, te.type_desc AS event, m.definition
+SELECT t.name, t.is_disabled, t.is_instead_of_trigger, te.type_desc AS event, {trigger_def} AS definition
 FROM {db}.sys.triggers t
 LEFT JOIN {db}.sys.trigger_events te ON te.object_id = t.object_id
-LEFT JOIN {db}.sys.sql_modules m ON m.object_id = t.object_id
+{trigger_join}
 WHERE t.parent_id = @id ORDER BY t.name, te.type;"
         );
 
@@ -281,14 +284,14 @@ WHERE t.parent_id = @id ORDER BY t.name, te.type;"
                 if disabled {
                     create.push_str(&format!("\nALTER TABLE {qtable} NOCHECK CONSTRAINT {qname};"));
                 }
-                TableChild {
-                    drop_sql: format!("ALTER TABLE {qtable} DROP CONSTRAINT {qname};"),
-                    name,
-                    kind: TableChildKind::Check,
-                    detail: def,
-                    disabled,
-                    create_sql: Some(create),
-                }
+                let mut check = TableChild::new(name, TableChildKind::Check);
+                check.expression = Some(def);
+                check.disabled = disabled;
+                check.script = ChildScript {
+                    create: Some(create),
+                    drop: format!("ALTER TABLE {qtable} DROP CONSTRAINT {qname};"),
+                };
+                check
             })
             .collect();
         constraints.extend(set(5).iter().map(|r| {
@@ -296,17 +299,14 @@ WHERE t.parent_id = @id ORDER BY t.name, te.type;"
             let def = col_str(r, "definition").unwrap_or_default();
             let col = col_str(r, "col").unwrap_or_default();
             let qname = quote_ident(&name);
-            TableChild {
-                create_sql: Some(format!(
-                    "ALTER TABLE {qtable} ADD CONSTRAINT {qname} DEFAULT {def} FOR {};",
-                    quote_ident(&col)
-                )),
-                drop_sql: format!("ALTER TABLE {qtable} DROP CONSTRAINT {qname};"),
-                name,
-                kind: TableChildKind::Default,
-                detail: format!("{col} = {def}"),
-                disabled: false,
-            }
+            let mut default = TableChild::new(name, TableChildKind::Default);
+            default.script = ChildScript {
+                create: Some(format!("ALTER TABLE {qtable} ADD CONSTRAINT {qname} DEFAULT {def} FOR {};", quote_ident(&col))),
+                drop: format!("ALTER TABLE {qtable} DROP CONSTRAINT {qname};"),
+            };
+            default.columns = vec![col];
+            default.expression = Some(def);
+            default
         }));
 
         Ok(TableDetails {
@@ -315,7 +315,6 @@ WHERE t.parent_id = @id ORDER BY t.name, te.type;"
             constraints,
             indexes,
             triggers: build_triggers(schema, set(6)),
-            batch_separator: "\nGO\n\n".into(),
         })
     }
 }

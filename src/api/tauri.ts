@@ -4,6 +4,7 @@ import type {
   MultiQueryResult,
   ExplainResult,
   TableInfo,
+  TableChildKind,
   TableDetails,
   RoutineInfo,
   ObjectInfo,
@@ -196,6 +197,21 @@ export async function scriptObject(
   action: ScriptAction
 ): Promise<string> {
   return invoke<string>("script_object", { connectionId, database, schema, name, isView, action });
+}
+
+export type ChildScriptAction = "create" | "drop" | "drop_create";
+
+/** Script as dla klucza/ograniczenia/indeksu/triggera — z aktualnego katalogu serwera. */
+export async function scriptTableChild(
+  connectionId: string,
+  database: string,
+  schema: string,
+  table: string,
+  kind: TableChildKind,
+  name: string,
+  action: ChildScriptAction
+): Promise<string> {
+  return invoke<string>("script_table_child", { connectionId, database, schema, table, kind, name, action });
 }
 
 export async function buildSelectQuery(

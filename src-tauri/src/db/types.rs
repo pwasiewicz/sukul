@@ -86,20 +86,67 @@ pub enum TableChildKind {
 }
 
 /// Obiekt podrzedny tabeli w drzewie: klucz, ograniczenie, indeks albo trigger.
+/// Dane strukturalne - etykiete sklada frontend. Skrypty nie ida do drzewa
+/// (`script` pomijany w serializacji), tylko do Script as (`script_table_child`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableChild {
     pub name: String,
     pub kind: TableChildKind,
-    /// Krotki opis do drzewa: kolumny, cel klucza obcego, rodzaj indeksu, zdarzenia triggera.
-    pub detail: String,
-    /// Wylaczony (MSSQL: indeks/klucz/trigger, PG/MySQL: trigger).
+    /// Wylaczony (MSSQL: indeks/klucz/ograniczenie/trigger, PG: trigger albo niewazny indeks).
     pub disabled: bool,
-    /// Script as CREATE. `None` = rodzaju nie da sie odtworzyc (np. indeks XML).
-    pub create_sql: Option<String>,
-    pub drop_sql: String,
+    /// Klucz/indeks: kolumny (z ` DESC`, prefiksem dlugosci w MySQL); FK: kolumny lokalne;
+    /// DEFAULT: kolumna.
+    pub columns: Vec<String>,
+    /// Indeks: kolumny INCLUDE.
+    pub included: Vec<String>,
+    /// FK: tabela docelowa `schema.tabela`.
+    pub references: Option<String>,
+    /// Indeks: rodzaj/metoda (btree, clustered, nonclustered columnstore, fulltext...).
+    pub index_type: Option<String>,
+    pub is_primary: bool,
+    pub is_unique: bool,
+    /// CHECK/EXCLUDE/DEFAULT: wyrazenie; indeks: warunek filtra (WHERE).
+    pub expression: Option<String>,
+    /// Trigger: BEFORE / AFTER / INSTEAD OF.
+    pub timing: Option<String>,
+    /// Trigger: INSERT, UPDATE, DELETE, TRUNCATE.
+    pub events: Vec<String>,
+    /// Trigger PG `FOR EACH STATEMENT`.
+    pub per_statement: bool,
+    #[serde(skip)]
+    pub script: ChildScript,
 }
 
-/// Wszystko pod wezlem tabeli/widoku w drzewie — jedno wywolanie (jedna runda przez tunel).
+impl TableChild {
+    pub fn new(name: String, kind: TableChildKind) -> Self {
+        TableChild {
+            name,
+            kind,
+            disabled: false,
+            columns: Vec::new(),
+            included: Vec::new(),
+            references: None,
+            index_type: None,
+            is_primary: false,
+            is_unique: false,
+            expression: None,
+            timing: None,
+            events: Vec::new(),
+            per_statement: false,
+            script: ChildScript::default(),
+        }
+    }
+}
+
+/// Skrypty obiektu podrzednego. `create: None` = rodzaju nie da sie odtworzyc (np. indeks
+/// XML) albo definicja jest niewidoczna (WITH ENCRYPTION, brak uprawnien).
+#[derive(Debug, Clone, Default)]
+pub struct ChildScript {
+    pub create: Option<String>,
+    pub drop: String,
+}
+
+/// Wszystko pod wezlem tabeli/widoku w drzewie — jedno wywolanie.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableDetails {
     pub columns: Vec<TreeColumn>,
@@ -109,8 +156,15 @@ pub struct TableDetails {
     pub constraints: Vec<TableChild>,
     pub indexes: Vec<TableChild>,
     pub triggers: Vec<TableChild>,
-    /// Separator wsadow do skladania DROP + CREATE (`GO` w MSSQL).
-    pub batch_separator: String,
+}
+
+impl TableDetails {
+    pub fn find(&self, kind: TableChildKind, name: &str) -> Option<&TableChild> {
+        [&self.keys, &self.constraints, &self.indexes, &self.triggers]
+            .into_iter()
+            .flatten()
+            .find(|c| c.kind == kind && c.name == name)
+    }
 }
 
 /// Klucz obcy: `schema.table(columns)` -> `ref_schema.ref_table(ref_columns)`.

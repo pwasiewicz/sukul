@@ -43,14 +43,28 @@ export interface TreeColumn {
 
 export type TableChildKind = "pk" | "unique" | "fk" | "check" | "default" | "exclude" | "index" | "trigger";
 
-/** Klucz, ograniczenie, indeks albo trigger tabeli (skrypty generuje Rust). */
+/** Klucz, ograniczenie, indeks albo trigger tabeli. Skrypty: `scriptTableChild` (Rust). */
 export interface TableChild {
   name: string;
   kind: TableChildKind;
-  detail: string;
   disabled: boolean;
-  create_sql: string | null;
-  drop_sql: string;
+  /** Klucz/indeks: kolumny (z " DESC"); FK: kolumny lokalne; DEFAULT: kolumna */
+  columns: string[];
+  /** Indeks: kolumny INCLUDE */
+  included: string[];
+  /** FK: tabela docelowa "schema.tabela" */
+  references: string | null;
+  /** Indeks: rodzaj/metoda (btree, clustered...) */
+  index_type: string | null;
+  is_primary: boolean;
+  is_unique: boolean;
+  /** CHECK/EXCLUDE/DEFAULT: wyrazenie; indeks: warunek WHERE */
+  expression: string | null;
+  /** Trigger: BEFORE / AFTER / INSTEAD OF */
+  timing: string | null;
+  events: string[];
+  /** Trigger PG FOR EACH STATEMENT */
+  per_statement: boolean;
 }
 
 export interface TableDetails {
@@ -59,7 +73,6 @@ export interface TableDetails {
   constraints: TableChild[];
   indexes: TableChild[];
   triggers: TableChild[];
-  batch_separator: string;
 }
 
 /** Obiekt bazy w indeksie wyszukiwarki (Ctrl+T). */
@@ -209,10 +222,8 @@ export interface DbTreeNode {
     /** Dopisek wyszarzony za nazwa (typ kolumny, kolumny indeksu, zdarzenia triggera) */
     detail?: string;
     isForeignKey?: boolean;
-    /** Obiekt podrzedny tabeli ze skryptami CREATE/DROP */
+    /** Klucz/ograniczenie/indeks/trigger tabeli */
     child?: TableChild;
-    /** Separator wsadow do DROP + CREATE (GO w MSSQL) */
-    batchSeparator?: string;
   };
 }
 

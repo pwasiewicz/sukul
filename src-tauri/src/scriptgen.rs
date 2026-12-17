@@ -29,6 +29,15 @@ impl ScriptAction {
     }
 }
 
+/// Script as dla klucza, ograniczenia, indeksu albo triggera tabeli.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildScriptAction {
+    Create,
+    Drop,
+    DropCreate,
+}
+
 /// Warunek WHERE bez klucza glownego: celowo niepoprawny SQL, zeby szablon UPDATE/DELETE
 /// nie dal sie uruchomic przypadkiem na calej tabeli.
 const NO_KEY_CONDITION: &str = "<search condition>";

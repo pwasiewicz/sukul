@@ -3,7 +3,7 @@ use tauri::State;
 use crate::db::types::*;
 use crate::scriptgen::{
     batch_separator, delete_template, drop_statement, insert_template, select_template, update_template,
-    ScriptAction,
+    ChildScriptAction, ScriptAction,
 };
 use crate::state::AppState;
 
@@ -144,7 +144,7 @@ pub async fn get_table_details(
             .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
     };
     backend
-        .get_table_details(&database, &schema, &table)
+        .get_table_details(&database, &schema, &table, false)
         .await
 }
 
@@ -239,5 +239,46 @@ pub async fn script_object(
         ScriptAction::Insert => insert_template(&engine, &schema, &name, &columns),
         ScriptAction::Update => update_template(&engine, &schema, &name, &columns),
         ScriptAction::Delete => delete_template(&engine, &schema, &name, &columns),
+    })
+}
+
+/// "Script as" dla klucza, ograniczenia, indeksu albo triggera tabeli. Skrypt z aktualnego
+/// katalogu serwera (drzewo moze byc nieaktualne), z pelnymi definicjami (ciala triggerow).
+#[tauri::command]
+pub async fn script_table_child(
+    connection_id: String,
+    database: String,
+    schema: String,
+    table: String,
+    kind: TableChildKind,
+    name: String,
+    action: ChildScriptAction,
+    state: State<'_, AppState>,
+) -> Result<String, DbError> {
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    let details = backend.get_table_details(&database, &schema, &table, true).await?;
+    let child = details.find(kind, &name).ok_or_else(|| {
+        DbError::from(format!("\"{}\" no longer exists on {}.{} - refresh the tree", name, schema, table))
+    })?;
+    let create = || {
+        child.script.create.clone().ok_or_else(|| {
+            DbError::from(format!(
+                "Script as CREATE is not available for \"{}\" (unsupported type, encrypted or definition not visible)",
+                name
+            ))
+        })
+    };
+    Ok(match action {
+        ChildScriptAction::Create => create()?,
+        ChildScriptAction::Drop => child.script.drop.clone(),
+        ChildScriptAction::DropCreate => {
+            format!("{}{}{}", child.script.drop, batch_separator(&backend.engine()), create()?)
+        }
     })
 }

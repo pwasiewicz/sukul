@@ -389,8 +389,9 @@ impl DatabaseBackend for PostgresBackend {
         database: &str,
         schema: &str,
         table: &str,
+        with_definitions: bool,
     ) -> Result<TableDetails, DbError> {
-        self.table_details(database, schema, table).await
+        self.table_details(database, schema, table, with_definitions).await
     }
 
     async fn get_schema_columns(

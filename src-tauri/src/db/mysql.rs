@@ -256,9 +256,10 @@ impl DatabaseBackend for MysqlBackend {
         _database: &str,
         schema: &str,
         table: &str,
+        with_definitions: bool,
     ) -> Result<TableDetails, DbError> {
         // database = schema
-        self.table_details(schema, table).await
+        self.table_details(schema, table, with_definitions).await
     }
 
     async fn get_schema_columns(

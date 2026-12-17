@@ -44,6 +44,8 @@ import {
   getTables,
   importDbeaver,
   scriptObject,
+  scriptTableChild,
+  type ChildScriptAction,
   type ScriptAction,
 } from "../../api/tauri";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
@@ -152,6 +154,36 @@ function columnDetail(col: TreeColumn): string {
   return parts.join(", ");
 }
 
+/** Opis klucza/ograniczenia/indeksu/triggera w drzewie, np. "PK, clustered (Id)". */
+function childDetail(c: TableChild): string {
+  const cols = c.columns.join(", ");
+  switch (c.kind) {
+    case "pk":
+    case "unique":
+      return cols;
+    case "fk":
+      return `${cols} → ${c.references ?? "?"}`;
+    case "check":
+    case "exclude":
+      return c.expression ?? "";
+    case "default":
+      return `${cols} = ${c.expression ?? ""}`;
+    case "index": {
+      const parts: string[] = [];
+      if (c.is_primary) parts.push("PK");
+      else if (c.is_unique) parts.push("unique");
+      let shape = c.index_type ?? "";
+      if (c.columns.length > 0) shape += ` (${cols})`;
+      if (c.included.length > 0) shape += ` include (${c.included.join(", ")})`;
+      if (c.expression) shape += ` where ${c.expression}`;
+      parts.push(shape.trim());
+      return parts.join(", ");
+    }
+    case "trigger":
+      return `${c.timing ?? ""} ${c.events.join(", ")}${c.per_statement ? ", statement" : ""}`.trim();
+  }
+}
+
 /**
  * Foldery pod tabela/widokiem: Columns, Keys, Constraints, Indexes, Triggers.
  * Tabela ma zawsze wszystkie (jak SSMS), widok tylko niepuste poza Columns.
@@ -176,7 +208,7 @@ function tableChildren(node: DbTreeNode, details: TableDetails): DbTreeNode[] {
       id: `${node.id}/${folder}/${child.kind}/${child.name}`,
       name: child.name,
       type: "child",
-      meta: { ...meta, detail: child.detail, child, batchSeparator: details.batch_separator },
+      meta: { ...meta, detail: childDetail(child), child },
     }));
   const folders: [string, string, DbTreeNode[]][] = [
     ["columns", "Columns", columns],
@@ -707,31 +739,35 @@ export const DatabaseTree = memo(function DatabaseTree({
     [onTableSelect, onExecuteQuery, showToast, runSilent]
   );
 
-  /** Script as CREATE/DROP klucza, ograniczenia, indeksu albo triggera (SQL z Rust, w meta). */
+  /**
+   * Script as CREATE/DROP klucza, ograniczenia, indeksu albo triggera. Skrypt z aktualnego
+   * katalogu serwera (drzewo moze byc nieaktualne), spinner na wierszu jak przy tabeli.
+   */
   const openChildScript = useCallback(
-    (node: DbTreeNode, action: "create" | "drop" | "drop_create") => {
+    async (node: DbTreeNode, action: ChildScriptAction) => {
       const meta = node.meta;
       const child = meta?.child;
-      if (!child || !meta.workspaceId) return;
-      if (action !== "drop" && child.create_sql === null) {
-        // Rodzaj nieodtwarzalny (indeks XML/spatial, indeks na wyrazeniu w MySQL) albo
-        // definicja niewidoczna (WITH ENCRYPTION, brak VIEW DEFINITION)
-        showToast(
-          `Script as CREATE is not available for "${child.name}" (unsupported type or definition not visible)`,
-          "warning",
-          4000
+      if (!child || !meta.connectionId || !meta.workspaceId || !meta.database || !meta.schema || !meta.table) return;
+      if (scriptingRef.current.has(node.id)) return;
+      scriptingRef.current.add(node.id);
+      setLoadingNodes((prev) => new Set(prev).add(node.id));
+      try {
+        const sql = await run("scriptTableChild", () =>
+          scriptTableChild(meta.connectionId!, meta.database!, meta.schema!, meta.table!, child.kind, child.name, action)
         );
-        return;
+        onOpenScript(sql, meta.workspaceId!, meta.database);
+      } catch {
+        // toast z useTauriCommand
+      } finally {
+        scriptingRef.current.delete(node.id);
+        setLoadingNodes((prev) => {
+          const next = new Set(prev);
+          next.delete(node.id);
+          return next;
+        });
       }
-      const sql =
-        action === "create"
-          ? child.create_sql!
-          : action === "drop"
-            ? child.drop_sql
-            : `${child.drop_sql}${meta.batchSeparator ?? "\n\n"}${child.create_sql}`;
-      onOpenScript(sql, meta.workspaceId, meta.database);
     },
-    [onOpenScript, showToast]
+    [onOpenScript, run]
   );
 
   const handleContextMenu = useCallback((node: DbTreeNode | null, e: React.MouseEvent) => {
@@ -795,7 +831,7 @@ export const DatabaseTree = memo(function DatabaseTree({
       setContextMenu(null);
 
       if (action.startsWith("child:")) {
-        if (node) openChildScript(node, action.slice("child:".length) as "create" | "drop" | "drop_create");
+        if (node) openChildScript(node, action.slice("child:".length) as ChildScriptAction);
         return;
       }
 
@@ -1490,12 +1526,12 @@ const TreeRow = memo(function TreeRow({
       onContextMenu={(e) => onContextMenu(node, e)}
       onMouseDown={(e) => onMouseDown(e, node)}
     >
-      {isLeaf ? (
-        <span className="w-3.5 shrink-0" />
-      ) : isLoading ? (
+      {isLoading ? (
         <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
           <span className="w-2.5 h-2.5 border-[1.5px] border-accent border-t-transparent rounded-full animate-spin" />
         </span>
+      ) : isLeaf ? (
+        <span className="w-3.5 shrink-0" />
       ) : (
         <ChevronRightIcon
           size={14}

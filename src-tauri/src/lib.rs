@@ -42,6 +42,7 @@ pub fn run() {
             commands::schema::build_select_query,
             commands::schema::drop_database,
             commands::schema::script_object,
+            commands::schema::script_table_child,
             commands::restore::restore_server_info,
             commands::restore::restore_list_dir,
             commands::restore::restore_read_headers,
