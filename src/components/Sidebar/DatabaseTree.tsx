@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EngineBadge } from "../ui/EngineBadge";
 import { connectionColorHex } from "../../utils/connectionColors";
 import {
@@ -42,6 +42,18 @@ import { useTauriCommand } from "../../hooks/useTauriCommand";
 import { DropDatabaseDialog } from "./DropDatabaseDialog";
 import { invalidateSchemaCache } from "../Editor/schemaMetadata";
 
+// Okno restore (z przegladarka plikow serwera) ladowane dopiero przy otwarciu
+const RestoreDatabaseDialog = lazy(() =>
+  import("./RestoreDatabaseDialog").then((m) => ({ default: m.RestoreDatabaseDialog }))
+);
+
+interface RestoreTarget {
+  connectionId: string;
+  workspaceId: string;
+  serverLabel: string;
+  database?: string;
+}
+
 interface DatabaseTreeProps {
   workspace: Workspace;
   activeConnections: Map<string, string>;
@@ -59,6 +71,8 @@ interface DatabaseTreeProps {
   onServerClick: (workspaceId: string) => void;
   onNewQuery: (workspaceId: string, database?: string) => void;
   onTableSelect: (sql: string, workspaceId: string, database?: string) => void;
+  /** Otwiera SQL w nowej karcie (np. wygenerowany skrypt restore). */
+  onOpenScript: (sql: string, workspaceId: string) => void;
   onExecuteQuery: (sql: string, connectionId: string, database?: string) => void;
   onSaveConnection: (config: SavedConnectionConfig, targetFolderId: string | null) => string;
   onEditConnection: (workspaceId: string) => void;
@@ -109,6 +123,7 @@ export const DatabaseTree = memo(function DatabaseTree({
   onServerClick,
   onNewQuery,
   onTableSelect,
+  onOpenScript,
   onExecuteQuery,
   onSaveConnection,
   onEditConnection,
@@ -122,6 +137,7 @@ export const DatabaseTree = memo(function DatabaseTree({
   const [loadingNodes, setLoadingNodes] = useState<Set<string>>(new Set());
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [dropTarget, setDropTarget] = useState<DbTreeNode | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
   // Ostatnio klikniety wiersz (podswietlenie + cel klawisza Delete)
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null); // folder id or "__root__"
@@ -748,6 +764,18 @@ export const DatabaseTree = memo(function DatabaseTree({
           if (node?.meta?.connectionId && node.meta.database) setDropTarget(node);
           break;
         }
+        case "restore-database": {
+          const meta = node?.meta;
+          if (!meta?.connectionId || !meta.workspaceId) return;
+          const item = findWorkspaceItem(workspace.items, meta.workspaceId);
+          setRestoreTarget({
+            connectionId: meta.connectionId,
+            workspaceId: meta.workspaceId,
+            serverLabel: item?.kind === "Connection" ? item.config.display_name : node!.name,
+            database: node!.type === "database" ? meta.database : undefined,
+          });
+          break;
+        }
         case "import-dbeaver": {
           const targetId = node?.type === "folder" ? node.meta!.workspaceId! : null;
           try {
@@ -791,6 +819,7 @@ export const DatabaseTree = memo(function DatabaseTree({
       loadChildren,
       onSaveConnection,
       onTableSelect,
+      workspace,
       run,
       runSilent,
       showToast,
@@ -798,6 +827,38 @@ export const DatabaseTree = memo(function DatabaseTree({
   );
 
   const closeDropDialog = useCallback(() => setDropTarget(null), []);
+  const closeRestoreDialog = useCallback(() => setRestoreTarget(null), []);
+
+  /** Po restore: nowa/nadpisana baza w drzewie i w podpowiedziach. */
+  const handleRestored = useCallback(
+    (database: string) => {
+      const t = restoreTarget;
+      if (!t) return;
+      invalidateSchemaCache(t.connectionId);
+      showToast(`Database "${database}" restored`, "success", 3000);
+      // Wezly nadpisanej bazy maja nieaktualne dzieci - zwijamy je
+      const dbNodeId = `db-${t.workspaceId}-${database}`;
+      const inner = `-${t.workspaceId}-${database}-`;
+      setOpenNodes((prev) => new Set([...prev].filter((id) => id !== dbNodeId && !id.includes(inner))));
+      loadChildren({
+        id: `server-${t.workspaceId}`,
+        name: "",
+        type: "server",
+        children: [],
+        meta: { connectionId: t.connectionId, workspaceId: t.workspaceId, engine: "mssql" },
+      });
+    },
+    [restoreTarget, showToast, loadChildren]
+  );
+
+  const openRestoreScript = useCallback(
+    (sql: string) => {
+      if (!restoreTarget) return;
+      onOpenScript(sql, restoreTarget.workspaceId);
+      setRestoreTarget(null);
+    },
+    [restoreTarget, onOpenScript]
+  );
 
   const activeRow = useMemo(
     () => (activeNodeId ? rows.find((r) => r.node.id === activeNodeId)?.node : undefined),
@@ -870,6 +931,9 @@ export const DatabaseTree = memo(function DatabaseTree({
       if (node.meta?.isConnected) {
         items.push({ label: "Disconnect", action: "disconnect" });
         items.push({ label: "Refresh", action: "refresh" });
+        if (node.meta.engine === "mssql") {
+          items.push({ label: "Restore Database...", action: "restore-database", separator: true });
+        }
       } else {
         items.push({ label: "Connect", action: "connect" });
       }
@@ -879,7 +943,10 @@ export const DatabaseTree = memo(function DatabaseTree({
       items.push({ label: "New Query", action: "new-query" });
       items.push({ label: "Copy name", action: "copy-name" });
       items.push({ label: "Refresh", action: "refresh" });
-      items.push({ label: "Drop Database...", action: "drop-database", separator: true });
+      if (node.meta?.engine === "mssql") {
+        items.push({ label: "Restore Database...", action: "restore-database", separator: true });
+      }
+      items.push({ label: "Drop Database...", action: "drop-database", separator: node.meta?.engine !== "mssql" });
     } else if (node.type === "table" || node.type === "view") {
       items.push({ label: "Select Top 1000 Rows", action: "select-top" });
       items.push({ label: "Refresh", action: "refresh" });
@@ -1024,6 +1091,20 @@ export const DatabaseTree = memo(function DatabaseTree({
           onConfirm={confirmDropDatabase}
           onClose={closeDropDialog}
         />
+      )}
+      {restoreTarget && (
+        <Suspense fallback={null}>
+          <RestoreDatabaseDialog
+            connectionId={restoreTarget.connectionId}
+            workspaceId={restoreTarget.workspaceId}
+            serverLabel={restoreTarget.serverLabel}
+            initialDatabase={restoreTarget.database}
+            isProduction={isProductionConnection(restoreTarget.workspaceId)}
+            onRestored={handleRestored}
+            onOpenScript={openRestoreScript}
+            onClose={closeRestoreDialog}
+          />
+        </Suspense>
       )}
     </div>
   );

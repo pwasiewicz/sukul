@@ -126,6 +126,11 @@ pub trait DatabaseBackend: Send + Sync {
 
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String;
 
+    /// Dostep do funkcji tylko dla SQL Server (restore z .bak).
+    fn as_mssql(&self) -> Option<&mssql::MssqlBackend> {
+        None
+    }
+
     /// Usuwa baze `database`. `force` = tryb wylaczny: najpierw zamyka wszystkie
     /// polaczenia do tej bazy (takze cudze), potem DROP. Bez `force` serwer odmowi
     /// (PG/MSSQL), jesli ktos jest polaczony. Wlasne polaczenia metadanych do tej bazy

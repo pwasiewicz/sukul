@@ -280,6 +280,13 @@ export function AppLayout({
     [updateTab, createTab]
   );
 
+  const handleOpenScript = useCallback(
+    (sql: string, workspaceId: string) => {
+      createTab(workspaceId, { sql });
+    },
+    [createTab]
+  );
+
   const handleNewQuery = useCallback(
     (workspaceId: string, database?: string) => {
       createTab(workspaceId, { initialDatabase: database });
@@ -811,6 +818,7 @@ export function AppLayout({
                 onServerClick={handleServerClick}
                 onNewQuery={handleNewQuery}
                 onTableSelect={handleTableSelect}
+                onOpenScript={handleOpenScript}
                 onExecuteQuery={executeDirectQuery}
                 onSaveConnection={onSaveConnection}
                 onEditConnection={handleTreeEditConnection}

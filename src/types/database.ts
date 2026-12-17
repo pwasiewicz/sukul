@@ -165,3 +165,87 @@ export interface DbTreeNode {
     color?: string;
   };
 }
+
+// Restore (SQL Server .bak)
+
+export interface FsRoot {
+  path: string;
+  free_mb: number | null;
+}
+
+export interface RestoreServerInfo {
+  /** "\\" (Windows) albo "/" (Linux) */
+  separator: string;
+  roots: FsRoot[];
+  default_data_dir: string | null;
+  default_log_dir: string | null;
+  default_backup_dir: string | null;
+  machine_name: string | null;
+}
+
+export interface FsEntry {
+  name: string;
+  is_dir: boolean;
+  size: number | null;
+  modified: string | null;
+}
+
+export interface DirListing {
+  path: string;
+  entries: FsEntry[];
+  /** Rozmiary i daty plikow dostepne */
+  detailed: boolean;
+  /** Dlaczego bez rozmiarow/dat */
+  details_unavailable: "subfolders" | "permissions" | null;
+  dir_count: number;
+  /** Pliki ukryte filtrem (nie-backupy) */
+  hidden_files: number;
+  truncated: boolean;
+}
+
+export interface TargetInfo {
+  /** Baza istnieje na serwerze (takze systemowa) */
+  exists: boolean;
+  files: BackupFile[];
+}
+
+export interface BackupSet {
+  position: number;
+  /** 1 = pelny, 2 = log, 5 = roznicowy */
+  backup_type: number;
+  database_name: string | null;
+  server_name: string | null;
+  backup_name: string | null;
+  start_date: string | null;
+  finish_date: string | null;
+  size: number | null;
+  compressed_size: number | null;
+  software_version: string | null;
+  recovery_model: string | null;
+  is_copy_only: boolean;
+}
+
+export interface BackupFile {
+  logical_name: string;
+  physical_name: string;
+  /** D = dane, L = log, F = full-text, S = FILESTREAM */
+  file_type: string;
+  filegroup: string | null;
+  size: number | null;
+}
+
+export interface RestoreOptions {
+  backup_path: string;
+  position: number;
+  database: string;
+  files: { logical_name: string; physical_name: string }[];
+  replace: boolean;
+  close_connections: boolean;
+  recovery: boolean;
+}
+
+export interface RestoreProgressEvent {
+  restore_id: string;
+  percent: number;
+  eta_ms: number | null;
+}

@@ -243,3 +243,53 @@ export const FilePlusIcon = (p: IconProps) => (
     <path d="M14 3.5V8h4.5M12 11v6M9 14h6" />
   </Svg>
 );
+
+export const ArrowLeftIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M19 12H5.5M11 6l-6 6 6 6" />
+  </Svg>
+);
+
+export const ArrowRightIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M5 12h13.5M13 6l6 6-6 6" />
+  </Svg>
+);
+
+export const ArrowUpIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 19V5.5M6 11l6-6 6 6" />
+  </Svg>
+);
+
+export const RefreshIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" />
+    <path d="M19.5 4.5v4h-4" />
+  </Svg>
+);
+
+export const HardDriveIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3.5 13.5 6 6.2A1.5 1.5 0 0 1 7.4 5.2h9.2A1.5 1.5 0 0 1 18 6.2l2.5 7.3" />
+    <rect x="3.5" y="13.5" width="17" height="5.5" rx="1.5" />
+    <path d="M7.5 16.25h.01M10.5 16.25h.01" strokeWidth={2.2} />
+  </Svg>
+);
+
+/** Plik kopii zapasowej (.bak): dokument z cylindrem bazy */
+export const BackupFileIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M14 3.5H7A1.5 1.5 0 0 0 5.5 5v14A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8z" />
+    <path d="M14 3.5V8h4.5" />
+    <ellipse cx="12" cy="12.2" rx="3.2" ry="1.3" />
+    <path d="M8.8 12.2v3.8c0 .7 1.4 1.3 3.2 1.3s3.2-.6 3.2-1.3v-3.8" />
+  </Svg>
+);
+
+export const ArchiveIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="3.5" y="4.5" width="17" height="4.5" rx="1" />
+    <path d="M5 9v9.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V9M10 13h4" />
+  </Svg>
+);

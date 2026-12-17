@@ -12,6 +12,9 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use super::types::*;
 use super::DatabaseBackend;
 
+mod restore;
+pub use restore::{build_restore_sql, BackupSet, BackupFile, DirListing, RestoreOptions, RestoreServerInfo, TargetInfo};
+
 type MssqlClient = Client<Compat<TcpStream>>;
 
 const MAINTENANCE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -29,10 +32,19 @@ struct Session {
     needs_reconnect: AtomicBool,
 }
 
+/// Zapytanie w toku (karta albo restore), ktore mozna przerwac KILL-em.
+struct RunningQuery {
+    spid: i16,
+    /// Trzymany przez cancel_query od sprawdzenia, ze zapytanie trwa, do wyslania KILL.
+    /// Wykonujacy czeka na niego przed zwolnieniem polaczenia - inaczej SPID moglby
+    /// trafic do cudzej sesji, zanim KILL dojdzie (laczenie trwa setki ms).
+    kill_lock: Arc<Mutex<()>>,
+}
+
 pub struct MssqlBackend {
     connection_string: String,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
-    running_spids: Mutex<HashMap<String, i16>>,
+    running_spids: Mutex<HashMap<String, RunningQuery>>,
     /// Jedno wspoldzielone polaczenie na metadane (drzewo, autocomplete) - frontend
     /// laduje je sekwencyjnie, wiec nie ma sensu otwierac TCP+TLS+login na kazde.
     meta: Mutex<Option<MssqlClient>>,
@@ -45,17 +57,22 @@ impl MssqlBackend {
         open_client(&self.connection_string).await
     }
 
-    /// Nowe polaczenie w kontekscie `master` (DROP DATABASE), z limitem czasu laczenia -
-    /// niedostepny host nie moze zawiesic operacji na czas TCP.
-    async fn maintenance_client(&self) -> Result<MssqlClient, DbError> {
-        let mut client = tokio::time::timeout(MAINTENANCE_CONNECT_TIMEOUT, self.fresh_client())
+    /// Nowe polaczenie z limitem czasu laczenia - niedostepny host nie moze zawiesic
+    /// operacji na czas TCP.
+    async fn quick_client(&self) -> Result<MssqlClient, DbError> {
+        tokio::time::timeout(MAINTENANCE_CONNECT_TIMEOUT, self.fresh_client())
             .await
             .map_err(|_| {
                 DbError::from(format!(
                     "Connection timed out after {} s",
                     MAINTENANCE_CONNECT_TIMEOUT.as_secs()
                 ))
-            })??;
+            })?
+    }
+
+    /// Nowe polaczenie w kontekscie `master` (DROP DATABASE, RESTORE).
+    async fn maintenance_client(&self) -> Result<MssqlClient, DbError> {
+        let mut client = self.quick_client().await?;
         client
             .execute("USE [master]", &[])
             .await
@@ -80,6 +97,44 @@ impl MssqlBackend {
             self.meta_broken.store(true, Ordering::Relaxed);
         }
         map_tiberius_error(e)
+    }
+
+    /// Po operacji, ktora rozlaczyla wszystkich w bazie (SINGLE_USER): karty, ktorych
+    /// SPID byl na liscie, polacza sie od nowa zamiast zwracac blad zerwanego polaczenia.
+    async fn mark_sessions_for_reconnect(&self, spids: &[i16]) {
+        if spids.is_empty() {
+            return;
+        }
+        for session in self.sessions.lock().await.values() {
+            // Zajeta = zapytanie w toku; samo oznaczy needs_reconnect po bledzie polaczenia
+            if let Ok(slot) = session.conn.try_lock() {
+                if slot.as_ref().and_then(|c| c.spid).is_some_and(|s| spids.contains(&s)) {
+                    session.needs_reconnect.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    async fn register_running(&self, query_id: &str, spid: i16) -> Arc<Mutex<()>> {
+        let kill_lock = Arc::new(Mutex::new(()));
+        self.running_spids
+            .lock()
+            .await
+            .insert(query_id.to_string(), RunningQuery { spid, kill_lock: kill_lock.clone() });
+        kill_lock
+    }
+
+    /// Wyrejestrowanie po zakonczeniu zapytania. Czeka na KILL, ktory juz jest w drodze,
+    /// zeby polaczenie (a z nim SPID) zylo, dopoki KILL nie dotrze.
+    async fn finish_running(&self, query_id: &str, kill_lock: Option<Arc<Mutex<()>>>) {
+        let Some(kill_lock) = kill_lock else { return };
+        {
+            let mut map = self.running_spids.lock().await;
+            if map.get(query_id).is_some_and(|r| Arc::ptr_eq(&r.kill_lock, &kill_lock)) {
+                map.remove(query_id);
+            }
+        }
+        let _in_flight_kill = kill_lock.lock().await;
     }
 
     async fn session(&self, query_id: &str) -> Arc<Session> {
@@ -111,6 +166,37 @@ fn quote_ident(name: &str) -> String {
 /// Literal `N'...'` z escapowaniem `'`.
 fn sql_string(value: &str) -> String {
     format!("N'{}'", value.replace('\'', "''"))
+}
+
+async fn current_spid(client: &mut MssqlClient) -> Option<i16> {
+    client
+        .query("SELECT CAST(@@SPID AS smallint)", &[])
+        .await
+        .ok()?
+        .into_row()
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.try_get::<i16, _>(0).ok().flatten())
+}
+
+/// SPID-y sesji w bazie (sys.dm_exec_sessions wymaga VIEW SERVER STATE - bez tego pusto).
+async fn sessions_in_database(client: &mut MssqlClient, database: &str) -> Vec<i16> {
+    match client
+        .query(
+            "SELECT CAST(session_id AS smallint) FROM sys.dm_exec_sessions \
+             WHERE database_id = DB_ID(@P1)",
+            &[&database],
+        )
+        .await
+    {
+        Ok(stream) => stream
+            .into_first_result()
+            .await
+            .map(|rows| rows.iter().filter_map(|r| r.get::<i16, _>(0)).collect())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
 }
 
 fn is_connection_error(e: &tiberius::error::Error) -> bool {
@@ -191,9 +277,10 @@ impl DatabaseBackend for MssqlBackend {
         }
         let conn = slot.as_mut().expect("session connection");
 
-        if let Some(spid) = conn.spid {
-            self.running_spids.lock().await.insert(query_id.to_string(), spid);
-        }
+        let kill_lock = match conn.spid {
+            Some(spid) => Some(self.register_running(query_id, spid).await),
+            None => None,
+        };
 
         let start = Instant::now();
 
@@ -251,7 +338,7 @@ impl DatabaseBackend for MssqlBackend {
         }
         .await;
 
-        self.running_spids.lock().await.remove(query_id);
+        self.finish_running(query_id, kill_lock).await;
 
         result.map_err(|e| {
             if is_connection_error(&e) {
@@ -263,16 +350,29 @@ impl DatabaseBackend for MssqlBackend {
     }
 
     async fn cancel_query(&self, query_id: &str) -> Result<(), DbError> {
-        let spid = {
-            let lock = self.running_spids.lock().await;
-            lock.get(query_id).copied()
-        };
-        let spid = spid.ok_or_else(|| {
+        let (spid, kill_lock) = {
+            let map = self.running_spids.lock().await;
+            map.get(query_id).map(|r| (r.spid, r.kill_lock.clone()))
+        }
+        .ok_or_else(|| {
             DbError::from(format!(
                 "No running SQL Server query to cancel for query_id '{}'",
                 query_id
             ))
         })?;
+
+        // Od tej chwili wykonujacy nie zwolni polaczenia. Jesli zapytanie skonczylo sie
+        // w miedzyczasie (wpis zniknal), SPID moze juz nie byc nasz - nic nie zabijamy.
+        let _guard = kill_lock.lock().await;
+        let still_running = self
+            .running_spids
+            .lock()
+            .await
+            .get(query_id)
+            .is_some_and(|r| Arc::ptr_eq(&r.kill_lock, &kill_lock));
+        if !still_running {
+            return Ok(());
+        }
 
         log::info!("MSSQL: killing SPID {} for query_id '{}'", spid, query_id);
 
@@ -663,6 +763,10 @@ impl DatabaseBackend for MssqlBackend {
         })
     }
 
+    fn as_mssql(&self) -> Option<&MssqlBackend> {
+        Some(self)
+    }
+
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
         format!("SELECT TOP {} * FROM {}.{};", limit, quote_ident(schema), quote_ident(table))
     }
@@ -682,24 +786,8 @@ impl DatabaseBackend for MssqlBackend {
             return Ok(());
         }
 
-        // SPID-y naszych kart w tej bazie - po udanym DROP beda rozlaczone, wiec karta
-        // polaczy od nowa zamiast zwracac blad zerwanego polaczenia.
-        // (sys.dm_exec_sessions wymaga VIEW SERVER STATE - bez tego pomijamy.)
-        let spids: Vec<i16> = match client
-            .query(
-                "SELECT CAST(session_id AS smallint) FROM sys.dm_exec_sessions \
-                 WHERE database_id = DB_ID(@P1)",
-                &[&database],
-            )
-            .await
-        {
-            Ok(stream) => stream
-                .into_first_result()
-                .await
-                .map(|rows| rows.iter().filter_map(|r| r.get::<i16, _>(0)).collect())
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
+        // SPID-y naszych kart w tej bazie - po udanym DROP beda rozlaczone
+        let spids = sessions_in_database(&mut client, database).await;
 
         // Jak SSMS "Close existing connections": SINGLE_USER wycofuje transakcje
         // i rozlacza wszystkich; DROP w tym samym batchu, zanim ktos zajmie jedyne miejsce.
@@ -739,14 +827,7 @@ impl DatabaseBackend for MssqlBackend {
         }
 
         // Dopiero po sukcesie: nieudany DROP nie moze wycofac transakcji otwartych w kartach
-        for session in self.sessions.lock().await.values() {
-            // Zajeta = zapytanie w toku; samo oznaczy needs_reconnect po bledzie polaczenia
-            if let Ok(slot) = session.conn.try_lock() {
-                if slot.as_ref().and_then(|c| c.spid).is_some_and(|s| spids.contains(&s)) {
-                    session.needs_reconnect.store(true, Ordering::Relaxed);
-                }
-            }
-        }
+        self.mark_sessions_for_reconnect(&spids).await;
         Ok(())
     }
 }
@@ -909,6 +990,45 @@ fn mssql_value_to_json(row: &Row, idx: usize) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn backend() -> MssqlBackend {
+        MssqlBackend {
+            connection_string: String::new(),
+            sessions: Mutex::new(HashMap::new()),
+            running_spids: Mutex::new(HashMap::new()),
+            meta: Mutex::new(None),
+            meta_broken: AtomicBool::new(false),
+        }
+    }
+
+    /// Koniec zapytania czeka na KILL w drodze (polaczenie i SPID zyja do jego wyslania).
+    #[tokio::test]
+    async fn finish_running_waits_for_in_flight_kill() {
+        let b = Arc::new(backend());
+        let lock = b.register_running("q", 51).await;
+        let in_flight_kill = lock.clone().lock_owned().await;
+
+        let b2 = b.clone();
+        let lock2 = lock.clone();
+        let finished = tokio::spawn(async move { b2.finish_running("q", Some(lock2)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!finished.is_finished(), "finish must wait for the KILL");
+        // Wpis zniknal od razu - nowy cancel juz go nie znajdzie
+        assert!(b.running_spids.lock().await.get("q").is_none());
+
+        drop(in_flight_kill);
+        finished.await.unwrap();
+    }
+
+    /// Spozniony finish starego zapytania nie usuwa wpisu nowego z tym samym id.
+    #[tokio::test]
+    async fn finish_running_keeps_newer_entry() {
+        let b = backend();
+        let old = b.register_running("q", 51).await;
+        let _new = b.register_running("q", 52).await;
+        b.finish_running("q", Some(old)).await;
+        assert_eq!(b.running_spids.lock().await.get("q").map(|r| r.spid), Some(52));
+    }
 
     #[cfg(not(windows))]
     #[test]

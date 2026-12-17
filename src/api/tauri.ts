@@ -12,6 +12,12 @@ import type {
   TableColumns,
   ColumnMeta,
   DatabaseEngine,
+  RestoreServerInfo,
+  DirListing,
+  BackupSet,
+  BackupFile,
+  RestoreOptions,
+  TargetInfo,
 } from "../types/database";
 import { getMaxRows } from "../utils/querySettings";
 
@@ -82,6 +88,39 @@ export async function getDatabases(connectionId: string): Promise<string[]> {
 /** `force` = tryb wylaczny: najpierw zamyka wszystkie polaczenia do bazy. */
 export async function dropDatabase(connectionId: string, database: string, force: boolean): Promise<void> {
   return invoke<void>("drop_database", { connectionId, database, force });
+}
+
+// Restore z .bak (tylko SQL Server). Sciezki sa sciezkami na serwerze.
+
+export async function restoreServerInfo(connectionId: string): Promise<RestoreServerInfo> {
+  return invoke<RestoreServerInfo>("restore_server_info", { connectionId });
+}
+
+/** Jeden poziom katalogu; `allFiles = false` = tylko katalogi i pliki backupu (filtr na serwerze). */
+export async function restoreListDir(connectionId: string, path: string, allFiles: boolean): Promise<DirListing> {
+  return invoke<DirListing>("restore_list_dir", { connectionId, path, allFiles });
+}
+
+export async function restoreReadHeaders(connectionId: string, backupPath: string): Promise<BackupSet[]> {
+  return invoke<BackupSet[]>("restore_read_headers", { connectionId, backupPath });
+}
+
+export async function restoreReadFiles(connectionId: string, backupPath: string, position: number): Promise<BackupFile[]> {
+  return invoke<BackupFile[]>("restore_read_files", { connectionId, backupPath, position });
+}
+
+/** Czy baza istnieje (wg serwera, takze systemowe) i jej pliki. */
+export async function restoreTargetInfo(connectionId: string, database: string): Promise<TargetInfo> {
+  return invoke<TargetInfo>("restore_target_info", { connectionId, database });
+}
+
+export async function buildRestoreScript(options: RestoreOptions): Promise<string> {
+  return invoke<string>("build_restore_script", { options });
+}
+
+/** Postep: zdarzenie `restore-progress`; przerwanie: `cancelQuery(connectionId, restoreId)`. */
+export async function restoreDatabase(connectionId: string, restoreId: string, options: RestoreOptions): Promise<void> {
+  await invoke("restore_database", { connectionId, restoreId, options });
 }
 
 export async function getSchemas(connectionId: string, database: string): Promise<string[]> {

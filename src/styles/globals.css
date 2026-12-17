@@ -296,3 +296,12 @@ body {
   from { opacity: 1; }
   to { opacity: 0; }
 }
+
+/* Pasek postepu bez znanego % (restore: przygotowanie plikow) */
+@keyframes restore-indeterminate {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
+}
+.restore-indeterminate {
+  animation: restore-indeterminate 1.4s ease-in-out infinite;
+}
