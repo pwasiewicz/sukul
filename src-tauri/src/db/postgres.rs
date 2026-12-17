@@ -33,6 +33,8 @@ pub struct PostgresBackend {
     db_pools: Mutex<HashMap<String, Pool>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     running: Mutex<HashMap<String, CancelToken>>,
+    /// server_version_num (Script as: kolumny/funkcje zalezne od wersji), raz na polaczenie.
+    server_version: std::sync::OnceLock<i32>,
 }
 
 impl PostgresBackend {
@@ -195,6 +197,7 @@ impl DatabaseBackend for PostgresBackend {
             tls,
             db_pools: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            server_version: std::sync::OnceLock::new(),
             running: Mutex::new(HashMap::new()),
         }))
     }

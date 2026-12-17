@@ -164,6 +164,8 @@ export const DatabaseTree = memo(function DatabaseTree({
   const [loadingNodes, setLoadingNodes] = useState<Set<string>>(new Set());
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [openSubmenu, setOpenSubmenu] = useState<string | null>(null);
+  /** Wezly, dla ktorych generuje sie "Script as" — drugie klikniecie nie otwiera drugiej karty. */
+  const scriptingRef = useRef<Set<string>>(new Set());
   const [dropTarget, setDropTarget] = useState<DbTreeNode | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
   // Ostatnio klikniety wiersz (podswietlenie + cel klawisza Delete)
@@ -696,6 +698,10 @@ export const DatabaseTree = memo(function DatabaseTree({
       if (action.startsWith("script:")) {
         const meta = node?.meta;
         if (!node || !meta?.connectionId || !meta.workspaceId || !meta.database) return;
+        if (scriptingRef.current.has(node.id)) return;
+        scriptingRef.current.add(node.id);
+        // Spinner na wierszu: na MSSQL skrypt moze czekac w kolejce za ladowaniem podpowiedzi
+        setLoadingNodes((prev) => new Set(prev).add(node.id));
         try {
           const sql = await run("scriptObject", () =>
             scriptObject(
@@ -710,6 +716,13 @@ export const DatabaseTree = memo(function DatabaseTree({
           onOpenScript(sql, meta.workspaceId, meta.database);
         } catch {
           // toast z useTauriCommand
+        } finally {
+          scriptingRef.current.delete(node.id);
+          setLoadingNodes((prev) => {
+            const next = new Set(prev);
+            next.delete(node.id);
+            return next;
+          });
         }
         return;
       }

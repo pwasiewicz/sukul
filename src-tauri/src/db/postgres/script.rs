@@ -1,12 +1,21 @@
 //! Script as CREATE dla PostgreSQL: tabela skladana z pg_catalog (definicje ograniczen
 //! i indeksow z pg_get_constraintdef/pg_get_indexdef), widok z pg_get_viewdef.
+//!
+//! Dwa zapytania na skrypt (obiekt + kolumny) - przez tunel SSH kazda runda sie liczy.
 
 use super::{map_query_error, quote_ident, PostgresBackend};
 use crate::db::types::{DbError, ScriptColumn};
 
-/// Literal tekstowy (standard_conforming_strings = on, domyslnie od 9.1).
+/// Literal tekstowy bezpieczny niezaleznie od `standard_conforming_strings`: z `\`
+/// w tekscie forma `E'...'` (inaczej przy wylaczonym ustawieniu `\'` konczyloby
+/// literal i reszta komentarza wykonalaby sie jako SQL).
 fn pg_string(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let escaped = s.replace('\'', "''");
+    if s.contains('\\') {
+        format!("E'{}'", escaped.replace('\\', "\\\\"))
+    } else {
+        format!("'{}'", escaped)
+    }
 }
 
 struct PgColumn {
@@ -18,16 +27,21 @@ struct PgColumn {
     /// '' | 's' (STORED) | 'v' (VIRTUAL, PG 18)
     generated: String,
     default: Option<String>,
+    /// Sekwencja z DEFAULT nalezy do kolumny (pg_depend 'a' - tak jak tworzy ja `serial`).
+    owns_sequence: bool,
     collation: Option<String>,
     comment: Option<String>,
     is_pk: bool,
 }
 
 impl PgColumn {
-    /// Kolumna `serial`: integer z domyslnym nextval(...) - pokazujemy jako serial,
-    /// bo sam DEFAULT nextval wymagalby istniejacej sekwencji.
+    /// `serial` tylko gdy kolumna jest wlascicielem swojej sekwencji. Wspolna albo cudza
+    /// sekwencja zostaje jako DEFAULT nextval(...) - serial utworzylby nowa i zaczal od 1.
     fn serial_type(&self) -> Option<&'static str> {
-        if !self.identity.is_empty() || !self.default.as_deref().is_some_and(|d| d.starts_with("nextval(")) {
+        if !self.identity.is_empty() || !self.owns_sequence {
+            return None;
+        }
+        if !self.default.as_deref().is_some_and(|d| d.starts_with("nextval(")) {
             return None;
         }
         match self.data_type.as_str() {
@@ -45,7 +59,8 @@ impl PgColumn {
     }
 
     fn definition(&self) -> String {
-        let mut line = format!("{} {}", quote_ident(&self.name), self.serial_type().unwrap_or(&self.data_type));
+        let serial = self.serial_type();
+        let mut line = format!("{} {}", quote_ident(&self.name), serial.unwrap_or(&self.data_type));
         if let Some(c) = &self.collation {
             line.push_str(&format!(" COLLATE {}", quote_ident(c)));
         }
@@ -57,73 +72,124 @@ impl PgColumn {
         match (self.generated.as_str(), &self.default) {
             ("s", Some(expr)) => line.push_str(&format!(" GENERATED ALWAYS AS ({expr}) STORED")),
             ("v", Some(expr)) => line.push_str(&format!(" GENERATED ALWAYS AS ({expr}) VIRTUAL")),
-            (_, Some(expr)) if self.serial_type().is_none() => line.push_str(&format!(" DEFAULT {expr}")),
+            (_, Some(expr)) if serial.is_none() => line.push_str(&format!(" DEFAULT {expr}")),
             _ => {}
         }
-        if self.not_null && self.serial_type().is_none() {
+        if self.not_null && serial.is_none() {
             line.push_str(" NOT NULL");
         }
         line
     }
 }
 
+/// Obiekt ze wszystkim poza kolumnami - jedno zapytanie.
+struct PgRelation {
+    oid: u32,
+    relkind: String,
+    comment: Option<String>,
+    view_def: Option<String>,
+    partition_key: Option<String>,
+    constraints: Vec<String>,
+    indexes: Vec<String>,
+}
+
 type PgClient = deadpool_postgres::Object;
 
-async fn relation(client: &PgClient, schema: &str, name: &str) -> Result<(u32, String), DbError> {
-    let row = client
-        .query_opt(
-            "SELECT c.oid, c.relkind::text FROM pg_class c \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1 AND c.relname = $2",
-            &[&schema, &name],
-        )
-        .await
-        .map_err(map_query_error)?
-        .ok_or_else(|| DbError::from(format!("{}.{} not found", quote_ident(schema), quote_ident(name))))?;
-    Ok((row.get(0), row.get(1)))
-}
-
-async fn columns(client: &PgClient, oid: u32) -> Result<Vec<PgColumn>, DbError> {
-    // attidentity (10+) i attgenerated (12+) tylko gdy serwer je ma
-    let version: i32 = client
-        .query_one("SELECT current_setting('server_version_num')::int", &[])
-        .await
-        .map_err(map_query_error)?
-        .get(0);
-    let identity = if version >= 100_000 { "a.attidentity::text" } else { "''::text" };
-    let generated = if version >= 120_000 { "a.attgenerated::text" } else { "''::text" };
-    let sql = format!(
-        "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull, \
-                {identity}, {generated}, pg_get_expr(d.adbin, d.adrelid), \
-                CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation THEN co.collname::text END, \
-                col_description(a.attrelid, a.attnum), \
-                EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary \
-                        AND a.attnum = ANY (i.indkey)) \
-         FROM pg_attribute a \
-         JOIN pg_type t ON t.oid = a.atttypid \
-         LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
-         LEFT JOIN pg_collation co ON co.oid = a.attcollation \
-         WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped \
-         ORDER BY a.attnum"
-    );
-    let rows = client.query(sql.as_str(), &[&oid]).await.map_err(map_query_error)?;
-    Ok(rows
-        .iter()
-        .map(|r| PgColumn {
-            name: r.get(0),
-            data_type: r.get(1),
-            not_null: r.get(2),
-            identity: r.get::<_, Option<String>>(3).unwrap_or_default().trim_matches('\0').to_string(),
-            generated: r.get::<_, Option<String>>(4).unwrap_or_default().trim_matches('\0').to_string(),
-            default: r.get(5),
-            collation: r.get(6),
-            comment: r.get(7),
-            is_pk: r.get(8),
-        })
-        .collect())
-}
-
 impl PostgresBackend {
+    /// server_version_num, pobierany raz na polaczenie (ten sam serwer dla kazdej bazy).
+    async fn server_version(&self, client: &PgClient) -> Result<i32, DbError> {
+        if let Some(v) = self.server_version.get() {
+            return Ok(*v);
+        }
+        let v: i32 = client
+            .query_one("SELECT current_setting('server_version_num')::int", &[])
+            .await
+            .map_err(map_query_error)?
+            .get(0);
+        Ok(*self.server_version.get_or_init(|| v))
+    }
+
+    async fn relation(&self, client: &PgClient, schema: &str, name: &str) -> Result<PgRelation, DbError> {
+        let version = self.server_version(client).await?;
+        // pg_get_partkeydef od 10 - na starszych sama nazwa funkcji w SQL bylaby bledem
+        let partkey = if version >= 100_000 {
+            "CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END"
+        } else {
+            "NULL::text"
+        };
+        let sql = format!(
+            "SELECT c.oid, c.relkind::text, obj_description(c.oid, 'pg_class'), \
+                    CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) END, \
+                    {partkey}, \
+                    ARRAY(SELECT format('CONSTRAINT %I %s', con.conname, pg_get_constraintdef(con.oid, true)) \
+                          FROM pg_constraint con \
+                          WHERE con.conrelid = c.oid AND con.contype IN ('p', 'u', 'x', 'c', 'f') \
+                          ORDER BY CASE con.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'x' THEN 2 \
+                                                    WHEN 'c' THEN 3 ELSE 4 END, con.conname), \
+                    ARRAY(SELECT pg_get_indexdef(i.indexrelid) \
+                          FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid \
+                          WHERE i.indrelid = c.oid AND NOT EXISTS ( \
+                              SELECT 1 FROM pg_constraint x WHERE x.conindid = i.indexrelid \
+                              AND x.conrelid = i.indrelid AND x.contype IN ('p', 'u', 'x')) \
+                          ORDER BY ic.relname) \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2"
+        );
+        let row = client
+            .query_opt(sql.as_str(), &[&schema, &name])
+            .await
+            .map_err(map_query_error)?
+            .ok_or_else(|| DbError::from(format!("{}.{} not found", quote_ident(schema), quote_ident(name))))?;
+        Ok(PgRelation {
+            oid: row.get(0),
+            relkind: row.get(1),
+            comment: row.get(2),
+            view_def: row.get(3),
+            partition_key: row.get(4),
+            constraints: row.get(5),
+            indexes: row.get(6),
+        })
+    }
+
+    async fn columns(&self, client: &PgClient, oid: u32) -> Result<Vec<PgColumn>, DbError> {
+        // attidentity (10+) i attgenerated (12+) tylko gdy serwer je ma
+        let version = self.server_version(client).await?;
+        let identity = if version >= 100_000 { "a.attidentity::text" } else { "''::text" };
+        let generated = if version >= 120_000 { "a.attgenerated::text" } else { "''::text" };
+        let sql = format!(
+            "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull, \
+                    {identity}, {generated}, pg_get_expr(d.adbin, d.adrelid), \
+                    EXISTS (SELECT 1 FROM pg_depend dep JOIN pg_class s ON s.oid = dep.objid AND s.relkind = 'S' \
+                            WHERE dep.refobjid = a.attrelid AND dep.refobjsubid = a.attnum AND dep.deptype = 'a'), \
+                    CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation THEN co.collname::text END, \
+                    col_description(a.attrelid, a.attnum), \
+                    EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary \
+                            AND a.attnum = ANY (i.indkey)) \
+             FROM pg_attribute a \
+             JOIN pg_type t ON t.oid = a.atttypid \
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             LEFT JOIN pg_collation co ON co.oid = a.attcollation \
+             WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY a.attnum"
+        );
+        let rows = client.query(sql.as_str(), &[&oid]).await.map_err(map_query_error)?;
+        Ok(rows
+            .iter()
+            .map(|r| PgColumn {
+                name: r.get(0),
+                data_type: r.get(1),
+                not_null: r.get(2),
+                identity: r.get::<_, Option<String>>(3).unwrap_or_default().trim_matches('\0').to_string(),
+                generated: r.get::<_, Option<String>>(4).unwrap_or_default().trim_matches('\0').to_string(),
+                default: r.get(5),
+                owns_sequence: r.get(6),
+                collation: r.get(7),
+                comment: r.get(8),
+                is_pk: r.get(9),
+            })
+            .collect())
+    }
+
     pub(super) async fn create_script(
         &self,
         database: &str,
@@ -131,93 +197,61 @@ impl PostgresBackend {
         name: &str,
     ) -> Result<String, DbError> {
         let client = self.client_for_db(database).await?;
-        let (oid, relkind) = relation(&client, schema, name).await?;
+        let rel = self.relation(&client, schema, name).await?;
         let qname = format!("{}.{}", quote_ident(schema), quote_ident(name));
-        let cols = columns(&client, oid).await?;
 
-        let table_comment: Option<String> = client
-            .query_one("SELECT obj_description($1::oid, 'pg_class')", &[&oid])
-            .await
-            .map_err(map_query_error)?
-            .get(0);
-        let comments = |kind: &str, out: &mut String| {
-            if let Some(c) = &table_comment {
-                out.push_str(&format!("\n\nCOMMENT ON {kind} {qname} IS {};", pg_string(c)));
+        let kind = match rel.relkind.as_str() {
+            "r" | "p" => "TABLE",
+            "v" => "VIEW",
+            "m" => "MATERIALIZED VIEW",
+            // Tabela obca, sekwencja, indeks, typ zlozony - CREATE TABLE bylby zly
+            other => {
+                let what = match other {
+                    "f" => "a foreign table",
+                    "S" => "a sequence",
+                    "i" | "I" => "an index",
+                    "c" => "a composite type",
+                    _ => "an unsupported object",
+                };
+                return Err(DbError::from(format!(
+                    "{qname} is {what}; Script as CREATE supports tables, views and materialized views."
+                )));
             }
-            for c in &cols {
-                if let Some(text) = &c.comment {
-                    out.push_str(&format!(
-                        "\nCOMMENT ON COLUMN {qname}.{} IS {};",
-                        quote_ident(&c.name),
-                        pg_string(text)
-                    ));
+        };
+        let cols = self.columns(&client, rel.oid).await?;
+
+        let mut out = match (kind, &rel.view_def) {
+            ("VIEW", Some(def)) => format!("CREATE OR REPLACE VIEW {qname} AS\n{};", def.trim().trim_end_matches(';')),
+            ("MATERIALIZED VIEW", Some(def)) => format!(
+                "CREATE MATERIALIZED VIEW {qname} AS\n{}\nWITH DATA;",
+                def.trim().trim_end_matches(';')
+            ),
+            _ => {
+                let mut lines: Vec<String> = cols.iter().map(PgColumn::definition).collect();
+                lines.extend(rel.constraints.iter().cloned());
+                let mut table = format!("CREATE TABLE {qname} (\n    {}\n)", lines.join(",\n    "));
+                if let Some(key) = &rel.partition_key {
+                    table.push_str(&format!("\nPARTITION BY {key}"));
                 }
+                table.push(';');
+                if !rel.indexes.is_empty() {
+                    table.push('\n');
+                    for idx in &rel.indexes {
+                        table.push_str(&format!("\n{idx};"));
+                    }
+                }
+                table
             }
         };
 
-        if relkind == "v" || relkind == "m" {
-            let def: String = client
-                .query_one("SELECT pg_get_viewdef($1::oid, true)", &[&oid])
-                .await
-                .map_err(map_query_error)?
-                .get(0);
-            let body = def.trim().trim_end_matches(';').to_string();
-            let mut out = if relkind == "m" {
-                format!("CREATE MATERIALIZED VIEW {qname} AS\n{body}\nWITH DATA;")
-            } else {
-                format!("CREATE OR REPLACE VIEW {qname} AS\n{body};")
-            };
-            comments(if relkind == "m" { "MATERIALIZED VIEW" } else { "VIEW" }, &mut out);
-            return Ok(out);
+        if let Some(c) = &rel.comment {
+            out.push_str(&format!("\n\nCOMMENT ON {kind} {qname} IS {};", pg_string(c)));
         }
-
-        let mut lines: Vec<String> = cols.iter().map(PgColumn::definition).collect();
-        let constraints = client
-            .query(
-                "SELECT conname::text, pg_get_constraintdef(oid, true) FROM pg_constraint \
-                 WHERE conrelid = $1::oid AND contype IN ('p', 'u', 'x', 'c', 'f') \
-                 ORDER BY CASE contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'x' THEN 2 WHEN 'c' THEN 3 ELSE 4 END, conname",
-                &[&oid],
-            )
-            .await
-            .map_err(map_query_error)?;
-        for r in &constraints {
-            lines.push(format!("CONSTRAINT {} {}", quote_ident(&r.get::<_, String>(0)), r.get::<_, String>(1)));
-        }
-
-        let mut out = format!("CREATE TABLE {qname} (\n    {}\n)", lines.join(",\n    "));
-        if relkind == "p" {
-            let key: Option<String> = client
-                .query_one("SELECT pg_get_partkeydef($1::oid)", &[&oid])
-                .await
-                .map_err(map_query_error)?
-                .get(0);
-            if let Some(key) = key {
-                out.push_str(&format!("\nPARTITION BY {key}"));
+        for c in &cols {
+            if let Some(text) = &c.comment {
+                out.push_str(&format!("\nCOMMENT ON COLUMN {qname}.{} IS {};", quote_ident(&c.name), pg_string(text)));
             }
         }
-        out.push(';');
-
-        // Indeksy poza tymi, ktore tworza same ograniczenia (PK, UNIQUE, EXCLUDE)
-        let indexes = client
-            .query(
-                "SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i \
-                 JOIN pg_class ic ON ic.oid = i.indexrelid \
-                 WHERE i.indrelid = $1::oid AND NOT EXISTS ( \
-                     SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid \
-                     AND c.conrelid = i.indrelid AND c.contype IN ('p', 'u', 'x')) \
-                 ORDER BY ic.relname",
-                &[&oid],
-            )
-            .await
-            .map_err(map_query_error)?;
-        if !indexes.is_empty() {
-            out.push('\n');
-            for r in &indexes {
-                out.push_str(&format!("\n{};", r.get::<_, String>(0)));
-            }
-        }
-        comments("TABLE", &mut out);
         Ok(out)
     }
 
@@ -228,8 +262,18 @@ impl PostgresBackend {
         name: &str,
     ) -> Result<Vec<ScriptColumn>, DbError> {
         let client = self.client_for_db(database).await?;
-        let (oid, _) = relation(&client, schema, name).await?;
-        Ok(columns(&client, oid)
+        let oid: u32 = client
+            .query_opt(
+                "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2",
+                &[&schema, &name],
+            )
+            .await
+            .map_err(map_query_error)?
+            .ok_or_else(|| DbError::from(format!("{}.{} not found", quote_ident(schema), quote_ident(name))))?
+            .get(0);
+        Ok(self
+            .columns(&client, oid)
             .await?
             .into_iter()
             .map(|c| ScriptColumn {
@@ -247,14 +291,15 @@ impl PostgresBackend {
 mod tests {
     use super::*;
 
-    fn col(data_type: &str, identity: &str, generated: &str, default: Option<&str>, not_null: bool) -> PgColumn {
+    fn col(data_type: &str, identity: &str, generated: &str, default: Option<&str>, owns: bool) -> PgColumn {
         PgColumn {
             name: "c".into(),
             data_type: data_type.into(),
-            not_null,
+            not_null: true,
             identity: identity.into(),
             generated: generated.into(),
             default: default.map(str::to_string),
+            owns_sequence: owns,
             collation: None,
             comment: None,
             is_pk: false,
@@ -263,15 +308,24 @@ mod tests {
 
     #[test]
     fn column_definitions() {
+        let seq = Some("nextval('t_c_seq'::regclass)");
+        assert_eq!(col("integer", "", "", seq, true).definition(), "\"c\" serial");
+        // Cudza/wspolna sekwencja: zostaje DEFAULT nextval (serial zaczalby od 1)
         assert_eq!(
-            col("integer", "", "", Some("nextval('t_c_seq'::regclass)"), true).definition(),
-            "\"c\" serial"
+            col("integer", "", "", Some("nextval('shared_seq'::regclass)"), false).definition(),
+            "\"c\" integer DEFAULT nextval('shared_seq'::regclass) NOT NULL"
         );
-        assert_eq!(col("bigint", "d", "", None, true).definition(), "\"c\" bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL");
+        assert_eq!(col("bigint", "d", "", None, false).definition(), "\"c\" bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL");
         assert_eq!(
             col("numeric(10,2)", "", "s", Some("(a * b)"), false).definition(),
-            "\"c\" numeric(10,2) GENERATED ALWAYS AS ((a * b)) STORED"
+            "\"c\" numeric(10,2) GENERATED ALWAYS AS ((a * b)) STORED NOT NULL"
         );
-        assert_eq!(col("text", "", "", Some("'x'::text"), true).definition(), "\"c\" text DEFAULT 'x'::text NOT NULL");
+    }
+
+    #[test]
+    fn string_literals_are_safe_without_standard_conforming_strings() {
+        assert_eq!(pg_string("it's"), "'it''s'");
+        // \' nie moze zamknac literalu: E'' z podwojonym \ i ''
+        assert_eq!(pg_string(r"x\'; DROP TABLE y; --"), r"E'x\\''; DROP TABLE y; --'");
     }
 }
