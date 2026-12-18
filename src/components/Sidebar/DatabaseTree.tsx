@@ -281,6 +281,8 @@ export const DatabaseTree = memo(function DatabaseTree({
   const [openSubmenu, setOpenSubmenu] = useState<string | null>(null);
   /** Wezly, dla ktorych generuje sie "Script as" — drugie klikniecie nie otwiera drugiej karty. */
   const scriptingRef = useRef<Set<string>>(new Set());
+  /** Te same wezly jako stan — etykieta "Scripting…" na wierszu (wolny serwer = kilka sekund). */
+  const [scriptingNodes, setScriptingNodes] = useState<Set<string>>(new Set());
   const [dropTarget, setDropTarget] = useState<DbTreeNode | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
   // Ostatnio klikniety wiersz (podswietlenie + cel klawisza Delete)
@@ -750,7 +752,7 @@ export const DatabaseTree = memo(function DatabaseTree({
       if (!child || !meta.connectionId || !meta.workspaceId || !meta.database || !meta.schema || !meta.table) return;
       if (scriptingRef.current.has(node.id)) return;
       scriptingRef.current.add(node.id);
-      setLoadingNodes((prev) => new Set(prev).add(node.id));
+      setScriptingNodes((prev) => new Set(prev).add(node.id));
       try {
         const sql = await run("scriptTableChild", () =>
           scriptTableChild(meta.connectionId!, meta.database!, meta.schema!, meta.table!, child.kind, child.name, action)
@@ -760,7 +762,7 @@ export const DatabaseTree = memo(function DatabaseTree({
         // toast z useTauriCommand
       } finally {
         scriptingRef.current.delete(node.id);
-        setLoadingNodes((prev) => {
+        setScriptingNodes((prev) => {
           const next = new Set(prev);
           next.delete(node.id);
           return next;
@@ -841,7 +843,7 @@ export const DatabaseTree = memo(function DatabaseTree({
         if (scriptingRef.current.has(node.id)) return;
         scriptingRef.current.add(node.id);
         // Spinner na wierszu: na MSSQL skrypt moze czekac w kolejce za ladowaniem podpowiedzi
-        setLoadingNodes((prev) => new Set(prev).add(node.id));
+        setScriptingNodes((prev) => new Set(prev).add(node.id));
         try {
           const sql = await run("scriptObject", () =>
             scriptObject(
@@ -858,7 +860,7 @@ export const DatabaseTree = memo(function DatabaseTree({
           // toast z useTauriCommand
         } finally {
           scriptingRef.current.delete(node.id);
-          setLoadingNodes((prev) => {
+          setScriptingNodes((prev) => {
             const next = new Set(prev);
             next.delete(node.id);
             return next;
@@ -1309,6 +1311,7 @@ export const DatabaseTree = memo(function DatabaseTree({
                 depth={depth}
                 isOpen={isOpen}
                 isLoading={loadingNodes.has(node.id)}
+                isScripting={scriptingNodes.has(node.id)}
                 isSelected={
                   node.id === highlightedId ||
                   ((node.type === "server" || node.type === "folder") && node.meta?.workspaceId === highlightedId)
@@ -1485,6 +1488,8 @@ interface TreeRowProps {
   depth: number;
   isOpen: boolean;
   isLoading: boolean;
+  /** Trwa "Script as" dla tego wezla. */
+  isScripting: boolean;
   isSelected: boolean;
   isDropTarget: boolean;
   query: string;
@@ -1499,6 +1504,7 @@ const TreeRow = memo(function TreeRow({
   depth,
   isOpen,
   isLoading,
+  isScripting,
   isSelected,
   isDropTarget,
   query,
@@ -1513,7 +1519,7 @@ const TreeRow = memo(function TreeRow({
 
   return (
     <div
-      className={`flex items-center gap-1.5 h-[26px] pr-2 cursor-pointer text-[12.5px] select-none rounded-md
+      className={`flex items-center gap-1.5 h-[26px] pr-2 ${isScripting ? "cursor-progress" : "cursor-pointer"} text-[12.5px] select-none rounded-md
         ${isDisconnectedServer ? "text-text-muted" : "text-text-primary"}
         ${isSelected ? "bg-accent/20" : "hover:bg-text-primary/5"}
         ${isDropTarget ? "bg-accent/20 outline outline-1 outline-accent" : ""}`}
@@ -1526,7 +1532,7 @@ const TreeRow = memo(function TreeRow({
       onContextMenu={(e) => onContextMenu(node, e)}
       onMouseDown={(e) => onMouseDown(e, node)}
     >
-      {isLoading ? (
+      {isLoading || isScripting ? (
         <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
           <span className="w-2.5 h-2.5 border-[1.5px] border-accent border-t-transparent rounded-full animate-spin" />
         </span>
@@ -1545,6 +1551,9 @@ const TreeRow = memo(function TreeRow({
           className="w-2 h-2 rounded-full shrink-0"
           style={{ backgroundColor: connectionColorHex(node.meta?.color), opacity: node.meta?.isConnected ? 1 : 0.5 }}
         />
+      )}
+      {isScripting && (
+        <span className="ml-auto pl-2 shrink-0 text-[11px] text-accent animate-pulse">Scripting…</span>
       )}
       {isCategory && node.children && node.children.length > 0 && (
         <span className="ml-auto pl-2 text-[11px] text-text-muted">{node.children.length}</span>
