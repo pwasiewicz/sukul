@@ -102,6 +102,8 @@ impl DatabaseBackend for MysqlBackend {
             .insert(query_id.to_string(), conn.id());
 
         let start = Instant::now();
+        let mut results: Vec<QueryResult> = Vec::new();
+        let mut messages: Vec<QueryMessage> = Vec::new();
         let result = async {
             // Switch database context if requested
             if let Some(db) = database {
@@ -109,10 +111,10 @@ impl DatabaseBackend for MysqlBackend {
             }
 
             let mut query_result = conn.query_iter(sql).await?;
-            let mut results: Vec<QueryResult> = Vec::new();
             let mut set_idx = 0usize;
 
-            loop {
+            // Wynik petli: ostrzezenia ostatniej instrukcji — SHOW WARNINGS po calym wsadzie widzi tylko ja
+            let last_warnings = loop {
                 let columns: Vec<ColumnMeta> = query_result
                     .columns_ref()
                     .iter()
@@ -135,6 +137,27 @@ impl DatabaseBackend for MysqlBackend {
                 }
 
                 let affected = query_result.affected_rows();
+                if columns.is_empty() {
+                    // OK packet: jak klient mysql — "Query OK, N rows affected" + info serwera
+                    let info = query_result.info();
+                    let mut text = rows_affected_text(affected);
+                    if !info.is_empty() {
+                        text.push_str(&format!(" \u{2014} {}", info.trim()));
+                    }
+                    messages.push(QueryMessage::rows(text, None));
+                } else {
+                    let n = result_rows.len();
+                    messages.push(QueryMessage::rows(
+                        format!(
+                            "({} row{} returned{})",
+                            n,
+                            if n == 1 { "" } else { "s" },
+                            if truncated { ", truncated to row limit" } else { "" }
+                        ),
+                        None,
+                    ));
+                }
+                let warnings = query_result.warnings();
                 let row_count = if !result_rows.is_empty() {
                     result_rows.len()
                 } else {
@@ -161,26 +184,70 @@ impl DatabaseBackend for MysqlBackend {
                 }
 
                 if query_result.is_empty() {
-                    break;
+                    break warnings;
+                }
+                if warnings > 0 {
+                    // Szczegoly sa juz nadpisane przez nastepna instrukcje — tylko liczba
+                    messages.push(QueryMessage::new(
+                        MessageKind::Warning,
+                        None,
+                        format!("{} warning{}", warnings, if warnings == 1 { "" } else { "s" }),
+                        None,
+                    ));
+                }
+            };
+            drop(query_result);
+
+            if last_warnings > 0 {
+                // Best effort: brak szczegolow nie psuje wyniku. get_opt — `query::<(..)>` panikuje
+                // przy niezgodnym typie kolumny
+                match conn.query::<mysql_async::Row, _>("SHOW WARNINGS").await {
+                    Ok(rows) => {
+                        for row in rows {
+                            let level: String = row.get_opt(0).and_then(Result::ok).unwrap_or_default();
+                            let code: u32 = row.get_opt(1).and_then(Result::ok).unwrap_or_default();
+                            let message: String = row.get_opt(2).and_then(Result::ok).unwrap_or_default();
+                            let kind = match level.as_str() {
+                                "Error" => MessageKind::Error,
+                                "Warning" => MessageKind::Warning,
+                                _ => MessageKind::Info,
+                            };
+                            messages.push(QueryMessage::new(kind, Some(format!("{} {}", level, code)), message, None));
+                        }
+                    }
+                    Err(e) => log::warn!("MySQL SHOW WARNINGS failed: {}", e),
                 }
             }
-
-            let total_execution_time_ms = start.elapsed().as_millis() as u64;
-            Ok::<_, mysql_async::Error>(MultiQueryResult {
-                results,
-                total_execution_time_ms,
-            })
+            Ok::<_, mysql_async::Error>(())
         }
         .await;
 
         self.running_connection_ids.lock().await.remove(query_id);
 
-        result.map_err(|e| {
-            if !matches!(e, mysql_async::Error::Server(_)) {
+        // Blad serwera konczy wsad; wyniki instrukcji przed nim zostaja
+        let error = match result {
+            Ok(()) => None,
+            Err(mysql_async::Error::Server(e)) => {
+                messages.push(QueryMessage::new(
+                    MessageKind::Error,
+                    Some(format!("Error {} ({})", e.code, e.state)),
+                    e.message.clone(),
+                    None,
+                ));
+                Some(map_mysql_error(mysql_async::Error::Server(e)))
+            }
+            Err(e) => {
                 // Polaczenie w nieznanym stanie - nastepne uruchomienie wezmie nowe z puli
                 *slot = None;
+                return Err(map_mysql_error(e));
             }
-            map_mysql_error(e)
+        };
+
+        Ok(MultiQueryResult {
+            results,
+            total_execution_time_ms: start.elapsed().as_millis() as u64,
+            messages,
+            error,
         })
     }
 

@@ -15,6 +15,23 @@ export interface QueryResult {
 export interface MultiQueryResult {
   results: QueryResult[];
   total_execution_time_ms: number;
+  /** Zakladka Messages w kolejnosci nadejscia: PRINT/NOTICE, ostrzezenia, bledy, "(N rows affected)" */
+  messages?: QueryMessage[];
+  /** Blad serwera, na ktorym skonczylo sie wykonanie — wyniki sprzed niego sa w `results` */
+  error?: DbError | null;
+}
+
+export type QueryMessageKind = "info" | "warning" | "error" | "rows";
+
+export interface QueryMessage {
+  kind: QueryMessageKind;
+  /** Naglowek silnika: "Msg 208, Level 16, State 1, Line 3", "NOTICE", "Warning 1265" */
+  prefix?: string;
+  text: string;
+  /** Linia (od 1) w wyslanym SQL */
+  line?: number;
+  /** Frontend: linia w edytorze karty (wyslany fragment nie musi zaczynac sie w 1. linii) */
+  editorLine?: number;
 }
 
 export interface TableInfo {
@@ -174,6 +191,7 @@ export interface EditorTab {
   executedSql?: string;
   queryResults: QueryResult[] | null;
   queryError: DbError | null;
+  queryMessages: QueryMessage[] | null;
   explainResult: ExplainResult | null;
   totalExecutionTimeMs: number;
   isExecuting: boolean;

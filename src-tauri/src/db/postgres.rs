@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
-use futures_util::{pin_mut, TryStreamExt};
+use futures_util::{pin_mut, StreamExt, TryStreamExt};
 use postgres_native_tls::MakeTlsConnector;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use std::time::Instant;
 use tokio::sync::Mutex;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::{CancelToken, Client};
+use tokio_postgres::{AsyncMessage, CancelToken, Client};
 
 use super::types::*;
 use super::DatabaseBackend;
@@ -24,6 +24,27 @@ struct Session {
     client: Client,
     /// Serializuje zapytania w obrebie karty.
     exec_lock: Mutex<()>,
+    /// NOTICE/WARNING od serwera (RAISE NOTICE, DROP ... IF EXISTS) — wpisuje task polaczenia.
+    notices: Arc<std::sync::Mutex<NoticeBuffer>>,
+}
+
+/// Najwiecej NOTICE trzymanych miedzy odczytami — petla z RAISE NOTICE nie zje pamieci.
+const MAX_NOTICES: usize = 100_000;
+
+#[derive(Default)]
+struct NoticeBuffer {
+    notices: Vec<tokio_postgres::error::DbError>,
+    dropped: u64,
+}
+
+impl NoticeBuffer {
+    fn push(&mut self, notice: tokio_postgres::error::DbError) {
+        if self.notices.len() < MAX_NOTICES {
+            self.notices.push(notice);
+        } else {
+            self.dropped += 1;
+        }
+    }
 }
 
 pub struct PostgresBackend {
@@ -77,13 +98,30 @@ impl PostgresBackend {
         if let Some(db) = database {
             config.dbname(db);
         }
-        let (client, connection) = config
+        let (client, mut connection) = config
             .connect(self.tls.clone())
             .await
             .map_err(map_query_error)?;
+        // Zamiast `connection.await` (ten po cichu gubi NOTICE): komunikaty asynchroniczne do bufora.
+        // Polaczenie czyta odpowiedz po kolei, wiec NOTICE instrukcji jest w buforze, zanim klient
+        // dostanie jej CommandComplete.
+        let notices = Arc::new(std::sync::Mutex::new(NoticeBuffer::default()));
+        let sink = notices.clone();
         tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                log::warn!("PG session connection closed: {}", e);
+            let mut messages = futures_util::stream::poll_fn(move |cx| connection.poll_message(cx));
+            while let Some(message) = messages.next().await {
+                match message {
+                    Ok(AsyncMessage::Notice(notice)) => {
+                        if let Ok(mut buffer) = sink.lock() {
+                            buffer.push(notice);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        log::warn!("PG session connection closed: {}", e);
+                        break;
+                    }
+                }
             }
         });
 
@@ -91,6 +129,7 @@ impl PostgresBackend {
             database: wanted,
             client,
             exec_lock: Mutex::new(()),
+            notices,
         });
         sessions.insert(query_id.to_string(), session.clone());
         Ok(session)
@@ -232,22 +271,37 @@ impl DatabaseBackend for PostgresBackend {
             .insert(query_id.to_string(), client.cancel_token());
 
         let start = Instant::now();
+        // NOTICE sprzed tego uruchomienia (np. z poprzedniego, przerwanego) nie naleza do niego
+        session.drain_notices();
 
-        let result = async {
+        let mut results: Vec<QueryResult> = Vec::new();
+        let mut messages: Vec<QueryMessage> = Vec::new();
+        // Linia (od 1) w `sql`, na ktorej zaczyna sie biezaca instrukcja — dla NOTICE i bledow
+        let mut stmt_line = 1u32;
+        let mut stmt_text = "";
+        // Przyrostowo: instrukcje ida po kolei, wiec liczymy tylko '\n' od poprzedniej. Skan od
+        // poczatku skryptu dla kazdej instrukcji byl O(n^2) — plik z 50k INSERT-ow liczylby minutami
+        let mut counted_to = 0usize;
+
+        let result: Result<(), tokio_postgres::Error> = async {
             let statements = split_sql_statements(sql);
             log::info!(
                 "PG execute_query: split into {} statement(s)",
                 statements.len()
             );
-            let mut results: Vec<QueryResult> = Vec::new();
 
             for stmt_sql in &statements {
                 let trimmed = stmt_sql.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
+                // Wycinki `sql` (split nie kopiuje) — offset z roznicy wskaznikow
+                let offset = trimmed.as_ptr() as usize - sql.as_ptr() as usize;
+                stmt_line += line_at_offset(&sql[counted_to..offset], usize::MAX) - 1;
+                counted_to = offset;
+                stmt_text = trimmed;
 
-                let stmt = client.prepare(trimmed).await.map_err(map_query_error)?;
+                let stmt = client.prepare(trimmed).await?;
 
                 let columns: Vec<ColumnMeta> = stmt
                     .columns()
@@ -260,7 +314,11 @@ impl DatabaseBackend for PostgresBackend {
 
                 if columns.is_empty() {
                     // DML statement (INSERT/UPDATE/DELETE/CREATE/etc.)
-                    let affected = client.execute(&stmt, &[]).await.map_err(map_query_error)?;
+                    let affected = client.execute(&stmt, &[]).await?;
+                    session.take_notices(&mut messages, stmt_line);
+                    if reports_row_count(trimmed) {
+                        messages.push(QueryMessage::rows(rows_affected_text(affected), Some(stmt_line)));
+                    }
                     results.push(QueryResult {
                         columns: Vec::new(),
                         rows: Vec::new(),
@@ -274,13 +332,12 @@ impl DatabaseBackend for PostgresBackend {
                     // odrzuca reszte odpowiedzi serwera.
                     let stream = client
                         .query_raw(&stmt, std::iter::empty::<&(dyn ToSql + Sync)>())
-                        .await
-                        .map_err(map_query_error)?;
+                        .await?;
                     pin_mut!(stream);
 
                     let mut result_rows: Vec<Vec<serde_json::Value>> = Vec::new();
                     let mut truncated = false;
-                    while let Some(row) = stream.try_next().await.map_err(map_query_error)? {
+                    while let Some(row) = stream.try_next().await? {
                         if result_rows.len() >= max_rows {
                             truncated = true;
                             break;
@@ -294,27 +351,57 @@ impl DatabaseBackend for PostgresBackend {
                         );
                     }
 
+                    session.take_notices(&mut messages, stmt_line);
+                    let n = result_rows.len();
+                    messages.push(QueryMessage::rows(
+                        format!(
+                            "({} row{} returned{})",
+                            n,
+                            if n == 1 { "" } else { "s" },
+                            if truncated { ", truncated to row limit" } else { "" }
+                        ),
+                        Some(stmt_line),
+                    ));
                     results.push(QueryResult {
                         columns,
-                        row_count: result_rows.len(),
+                        row_count: n,
                         rows: result_rows,
                         execution_time_ms: 0,
                         truncated,
                     });
                 }
             }
-
-            let total_execution_time_ms = start.elapsed().as_millis() as u64;
-            Ok(MultiQueryResult {
-                results,
-                total_execution_time_ms,
-            })
+            Ok(())
         }
         .await;
 
         self.running.lock().await.remove(query_id);
+        session.take_notices(&mut messages, stmt_line);
 
-        result
+        // Blad serwera konczy skrypt, ale wyniki poprzednich instrukcji zostaja (jak w psql/SSMS).
+        // Bez DbError (zerwane polaczenie itp.) — zwykly Err.
+        let error = match result {
+            Ok(()) => None,
+            Err(e) => match e.as_db_error() {
+                Some(db) => {
+                    let position = match db.position() {
+                        Some(tokio_postgres::error::ErrorPosition::Original(p)) => Some(*p),
+                        _ => None,
+                    };
+                    let line = error_line(position, stmt_text, stmt_line);
+                    messages.push(pg_message(db, MessageKind::Error, Some(line)));
+                    Some(map_query_error(e))
+                }
+                None => return Err(map_query_error(e)),
+            },
+        };
+
+        Ok(MultiQueryResult {
+            results,
+            total_execution_time_ms: start.elapsed().as_millis() as u64,
+            messages,
+            error,
+        })
     }
 
     async fn cancel_query(&self, query_id: &str) -> Result<(), DbError> {
@@ -746,6 +833,89 @@ fn map_query_error(e: tokio_postgres::Error) -> DbError {
             code: e.code().map(|c| c.code().to_string()),
         }
     }
+}
+
+impl Session {
+    fn drain_notices(&self) {
+        if let Ok(mut buffer) = self.notices.lock() {
+            *buffer = NoticeBuffer::default();
+        }
+    }
+
+    /// NOTICE zebrane od ostatniego odczytu → Messages (z linia instrukcji, ktora je wywolala).
+    fn take_notices(&self, out: &mut Vec<QueryMessage>, line: u32) {
+        let Ok(mut buffer) = self.notices.lock() else { return };
+        let buffer = std::mem::take(&mut *buffer);
+        for notice in &buffer.notices {
+            let kind = match notice.severity() {
+                "WARNING" => MessageKind::Warning,
+                _ => MessageKind::Info,
+            };
+            out.push(pg_message(notice, kind, Some(line)));
+        }
+        if buffer.dropped > 0 {
+            out.push(QueryMessage::new(
+                MessageKind::Info,
+                None,
+                format!("... {} more notice(s) not shown", buffer.dropped),
+                None,
+            ));
+        }
+    }
+}
+
+/// NOTICE/WARNING/ERROR → wiersz Messages: naglowek "NOTICE" / "ERROR 42P01", tekst z DETAIL/HINT/CONTEXT.
+fn pg_message(db: &tokio_postgres::error::DbError, kind: MessageKind, line: Option<u32>) -> QueryMessage {
+    let code = db.code().code();
+    let prefix = if code == "00000" {
+        db.severity().to_string()
+    } else {
+        format!("{} {}", db.severity(), code)
+    };
+    let mut text = db.message().to_string();
+    if let Some(detail) = db.detail() {
+        text.push_str(&format!("\nDETAIL: {}", detail));
+    }
+    if let Some(hint) = db.hint() {
+        text.push_str(&format!("\nHINT: {}", hint));
+    }
+    if let Some(where_) = db.where_() {
+        text.push_str(&format!("\nCONTEXT: {}", where_));
+    }
+    QueryMessage::new(kind, Some(prefix), text, line)
+}
+
+/// Linia bledu w wyslanym SQL: `position` (znaki od 1, w tekscie instrukcji) albo poczatek instrukcji.
+fn error_line(position: Option<u32>, stmt_text: &str, stmt_line: u32) -> u32 {
+    let Some(pos) = position else { return stmt_line };
+    let byte = stmt_text
+        .char_indices()
+        .nth((pos as usize).saturating_sub(1))
+        .map(|(i, _)| i)
+        .unwrap_or(stmt_text.len());
+    stmt_line + line_at_offset(stmt_text, byte) - 1
+}
+
+/// Instrukcja bez kolumn, dla ktorej liczba wierszy ma sens ("(N rows affected)" takze dla 0).
+/// DDL/SET/BEGIN tez zwracaja 0 — dla nich bez komunikatu. WITH bez kolumn = CTE z DML.
+fn reports_row_count(stmt: &str) -> bool {
+    let mut rest = stmt;
+    loop {
+        rest = rest.trim_start();
+        if let Some(r) = rest.strip_prefix("--") {
+            rest = r.split_once('\n').map(|(_, t)| t).unwrap_or("");
+        } else if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.split_once("*/").map(|(_, t)| t).unwrap_or("");
+        } else {
+            break;
+        }
+    }
+    let word: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    matches!(word.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "WITH")
 }
 
 /// Converts .NET/ADO.NET style connection strings to tokio-postgres format.
@@ -1374,5 +1544,41 @@ impl<'a> EwkbReader<'a> {
         };
 
         Some((wkt, srid))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_count_only_for_dml() {
+        assert!(reports_row_count("UPDATE t SET a = 1"));
+        assert!(reports_row_count("  -- comment\n/* x */ delete from t"));
+        assert!(reports_row_count("WITH d AS (DELETE FROM t RETURNING 1) INSERT INTO u SELECT 1"));
+        assert!(!reports_row_count("CREATE TABLE t (a int)"));
+        assert!(!reports_row_count("SET search_path = x"));
+        assert!(!reports_row_count("-- only a comment"));
+    }
+
+    #[test]
+    fn error_line_from_position() {
+        let stmt = "SELECT 1,\n  źle FROM\n  nope";
+        // position liczy znaki (nie bajty) od 1: "nope" zaczyna sie w 3. linii instrukcji
+        let pos = stmt.chars().position(|c| c == 'n').unwrap() as u32 + 1;
+        assert_eq!(error_line(Some(pos), stmt, 5), 7);
+        assert_eq!(error_line(Some(1), stmt, 5), 5);
+        assert_eq!(error_line(None, stmt, 5), 5);
+        // poza tekstem (np. "unexpected end") — ostatnia linia
+        assert_eq!(error_line(Some(10_000), stmt, 5), 7);
+    }
+
+    #[test]
+    fn statement_line_from_slice_offset() {
+        let sql = "SELECT 1;\n\n  SELECT 2;";
+        let stmts = split_sql_statements(sql);
+        let second = stmts.iter().map(|s| s.trim()).find(|s| s.starts_with("SELECT 2")).unwrap();
+        let offset = second.as_ptr() as usize - sql.as_ptr() as usize;
+        assert_eq!(line_at_offset(sql, offset), 3);
     }
 }

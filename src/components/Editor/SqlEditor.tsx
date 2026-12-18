@@ -5,7 +5,7 @@ import { useRef, useState, useCallback, useEffect, useMemo, memo, forwardRef, us
 import Editor, { type OnMount } from "@monaco-editor/react";
 import type { editor } from "monaco-editor";
 import type * as monacoNs from "monaco-editor";
-import type { ExplainResult, DbError, DatabaseEngine, MultiQueryResult } from "../../types/database";
+import type { ExplainResult, DbError, DatabaseEngine, MultiQueryResult, QueryMessage } from "../../types/database";
 import { normalizeError } from "../../utils/errors";
 import { EngineBadge } from "../ui/EngineBadge";
 import { ChevronDownIcon, ChevronRightIcon, DatabaseIcon } from "../ui/Icons";
@@ -32,6 +32,28 @@ export interface SqlEditorHandle {
   /** Caly skrypt (albo zaznaczenie) — F5 / Ctrl+Shift+Enter */
   executeAll?: () => void;
   explain?: () => void;
+  /** Zaznacza linie i przewija do niej (dwuklik na komunikacie w Messages) */
+  revealLine?: (line: number) => void;
+}
+
+/** Wlasciciel markerow bledow/ostrzezen z ostatniego uruchomienia (setModelMarkers per model karty). */
+const MESSAGE_MARKER_OWNER = "sukul-messages";
+/** Wiecej markerow nic nie wnosi, a petla z bledami w skrypcie dalaby ich tysiace */
+const MAX_MESSAGE_MARKERS = 500;
+
+/** Uruchamiany tekst + linia edytora, od ktorej sie zaczyna (linie komunikatow sa wzgledem niego). */
+interface ResolvedQuery {
+  text: string;
+  startLine: number;
+}
+
+/** Linie komunikatow (wzgledem wyslanego tekstu) → linie edytora. */
+function withEditorLines(result: MultiQueryResult, startLine: number): MultiQueryResult {
+  if (!result.messages?.some((m) => m.line != null)) return result;
+  return {
+    ...result,
+    messages: result.messages.map((m) => (m.line != null ? { ...m, editorLine: startLine + m.line - 1 } : m)),
+  };
 }
 
 const SQL_DIALECT_MAP: Record<DatabaseEngine, string> = {
@@ -139,6 +161,15 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
     execute: () => executeRef.current(),
     executeAll: () => executeAllRef.current(),
     explain: () => explainRef.current(),
+    revealLine: (line: number) => {
+      const ed = editorRef.current;
+      const model = ed?.getModel();
+      if (!ed || !model) return;
+      const l = Math.min(Math.max(1, line), model.getLineCount());
+      ed.setSelection({ startLineNumber: l, startColumn: 1, endLineNumber: l, endColumn: model.getLineMaxColumn(l) });
+      ed.revealLineInCenterIfOutsideViewport(l);
+      ed.focus();
+    },
   }));
 
   const handleBeforeMount = useCallback((monaco: typeof monacoNs) => {
@@ -251,7 +282,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
 
   /** SQL do uruchomienia: zaznaczenie > (tryb "statement") zapytanie pod kursorem > caly dokument.
    *  Uruchamiany fragment jest na chwile podswietlany. Parametry :name — okno z wartosciami. */
-  const resolveQuery = useCallback(async (mode: "statement" | "all"): Promise<string | null> => {
+  const resolveQuery = useCallback(async (mode: "statement" | "all"): Promise<ResolvedQuery | null> => {
     const editor = editorRef.current;
     const model = editor?.getModel();
     if (!editor || !model) return null;
@@ -275,6 +306,9 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       range = { startLineNumber: a.lineNumber, startColumn: a.column, endLineNumber: b.lineNumber, endColumn: b.column };
     }
     if (!text.trim()) return null;
+    // Wyslany tekst jest przycinany — puste linie na poczatku przesuwaja numeracje
+    const leading = text.slice(0, text.length - text.trimStart().length);
+    const startLine = (range?.startLineNumber ?? 1) + (leading.match(/\n/g)?.length ?? 0);
 
     if (range) {
       const deco = editor.createDecorationsCollection([
@@ -305,8 +339,31 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
         text = substituteParams(text, tokens, values);
       }
     }
-    return text.trim();
+    return { text: text.trim(), startLine };
   }, [isLargeFile]);
+
+  /** Bledy i ostrzezenia z linia → podkreslenia w modelu karty (ten, ktory uruchomil zapytanie —
+   *  uzytkownik mogl w miedzyczasie przelaczyc karte). Puste `messages` czysci. */
+  const setMessageMarkers = useCallback((tabId: string, messages: QueryMessage[] | undefined) => {
+    const monaco = monacoRef.current;
+    const model = monaco?.editor.getModel(monaco.Uri.parse(tabModelPath(tabId)));
+    if (!monaco || !model) return;
+    const markers: monacoNs.editor.IMarkerData[] = [];
+    for (const m of messages ?? []) {
+      if (markers.length >= MAX_MESSAGE_MARKERS) break;
+      if (m.editorLine == null || (m.kind !== "error" && m.kind !== "warning")) continue;
+      const line = Math.min(Math.max(1, m.editorLine), model.getLineCount());
+      markers.push({
+        severity: m.kind === "error" ? monaco.MarkerSeverity.Error : monaco.MarkerSeverity.Warning,
+        message: m.prefix ? `${m.prefix}\n${m.text}` : m.text,
+        startLineNumber: line,
+        startColumn: model.getLineFirstNonWhitespaceColumn(line) || 1,
+        endLineNumber: line,
+        endColumn: model.getLineMaxColumn(line),
+      });
+    }
+    monaco.editor.setModelMarkers(model, MESSAGE_MARKER_OWNER, markers);
+  }, []);
 
   const runQuery = useCallback(async (mode: "statement" | "all") => {
     if (!connectionId) {
@@ -314,26 +371,30 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       return;
     }
     const tabId = queryId;
-    const queryText = await resolveQuery(mode);
-    if (!queryText) return;
+    const resolved = await resolveQuery(mode);
+    if (!resolved) return;
+    const { text: queryText, startLine } = resolved;
 
     onExecutingChange(tabId, true);
     onQueryError(tabId, null);
     onQueryResult(tabId, null);
     onExplainResult(tabId, null);
+    setMessageMarkers(tabId, undefined);
 
     try {
-      const result = await runSilent(
+      const raw = await runSilent(
         "executeQuery",
         () => executeQuery(connectionId, tabId, queryText, selectedDbRef.current ?? null)
       );
+      const result = withEditorLines(raw, startLine);
+      setMessageMarkers(tabId, result.messages);
       onQueryResult(tabId, result, queryText);
     } catch (e) {
       onQueryError(tabId, normalizeError(e, "Query failed"));
     } finally {
       onExecutingChange(tabId, false);
     }
-  }, [connectionId, queryId, resolveQuery, onQueryResult, onQueryError, onExplainResult, onExecutingChange, onRequestConnect, runSilent]);
+  }, [connectionId, queryId, resolveQuery, setMessageMarkers, onQueryResult, onQueryError, onExplainResult, onExecutingChange, onRequestConnect, runSilent]);
 
   const handleExecute = useCallback(() => runQuery("statement"), [runQuery]);
   const handleExecuteAll = useCallback(() => runQuery("all"), [runQuery]);
@@ -344,7 +405,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       return;
     }
     const tabId = queryId;
-    const queryText = await resolveQuery("statement");
+    const queryText = (await resolveQuery("statement"))?.text;
     if (!queryText) return;
 
     onExecutingChange(tabId, true);

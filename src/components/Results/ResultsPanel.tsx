@@ -1,7 +1,7 @@
 import { memo, useState, useEffect, useMemo, useRef, lazy, Suspense, type ReactNode } from "react";
 import { guessSourceTables } from "../../utils/sqlLexer";
 import { ListIcon, MessageIcon, PlanIcon, ChevronRightIcon } from "../ui/Icons";
-import type { QueryResult, DbError, ExplainResult, DatabaseEngine } from "../../types/database";
+import type { QueryResult, QueryMessage, DbError, ExplainResult, DatabaseEngine } from "../../types/database";
 import { ResultsGrid } from "./ResultsGrid";
 import { MessagesPanel } from "./MessagesPanel";
 
@@ -12,9 +12,12 @@ type BottomTab = "results" | "messages" | "plan";
 
 interface ResultsPanelProps {
   results: QueryResult[] | null;
+  messages?: QueryMessage[] | null;
   totalExecutionTimeMs: number;
   error: DbError | null;
   explainResult?: ExplainResult | null;
+  /** Dwuklik na komunikacie z linia — przejscie do niej w edytorze */
+  onGoToLine?: (line: number) => void;
   /** Uruchomiony SQL — do zgadniecia tabeli przy Copy as INSERT */
   executedSql?: string;
   engine?: DatabaseEngine;
@@ -27,9 +30,11 @@ const MIN_SECTION_HEIGHT = 150;
 
 export const ResultsPanel = memo(function ResultsPanel({
   results,
+  messages = null,
   totalExecutionTimeMs,
   error,
   explainResult,
+  onGoToLine,
   executedSql,
   engine,
   isLoading,
@@ -53,13 +58,15 @@ export const ResultsPanel = memo(function ResultsPanel({
     } else if (explainResult && explainResult !== prevExplainRef.current) {
       setActiveTab("plan");
     } else if (results && results !== prevResultsRef.current) {
-      setActiveTab("results");
+      // Bez siatek (DML, PRINT, DDL) — od razu Messages, jak w SSMS
+      const hasGrid = results.some((r) => r.columns.length > 0);
+      setActiveTab(hasGrid || !messages?.length ? "results" : "messages");
       setCollapsedSections(new Set());
     }
     prevResultsRef.current = results;
     prevErrorRef.current = error;
     prevExplainRef.current = explainResult;
-  }, [results, error, explainResult]);
+  }, [results, error, explainResult, messages]);
 
   const toggleSection = (index: number) => {
     setCollapsedSections((prev) => {
@@ -73,6 +80,11 @@ export const ResultsPanel = memo(function ResultsPanel({
   // Count how many result sets have SELECT data (columns)
   const selectResults = results?.filter((r) => r.columns.length > 0) ?? [];
   const hasMultipleResults = (results?.length ?? 0) > 1;
+  // Skrypt potrafi dac 100k komunikatow — skan raz na wynik, nie na kazdy render panelu
+  const { hasErrorMessage, hasWarning } = useMemo(() => {
+    const err = !!error || !!messages?.some((m) => m.kind === "error");
+    return { hasErrorMessage: err, hasWarning: !err && !!messages?.some((m) => m.kind === "warning") };
+  }, [messages, error]);
 
   return (
     <div className="h-full flex flex-col">
@@ -87,7 +99,8 @@ export const ResultsPanel = memo(function ResultsPanel({
         </PanelTab>
         <PanelTab active={activeTab === "messages"} onClick={() => setActiveTab("messages")} icon={<MessageIcon size={14} />}>
           Messages
-          {error && <span className="ml-1.5 w-1.5 h-1.5 rounded-full bg-error inline-block" />}
+          {hasErrorMessage && <span className="ml-1.5 w-1.5 h-1.5 rounded-full bg-error inline-block" />}
+          {hasWarning && <span className="ml-1.5 w-1.5 h-1.5 rounded-full bg-warning inline-block" />}
         </PanelTab>
         <PanelTab active={activeTab === "plan"} onClick={() => setActiveTab("plan")} icon={<PlanIcon size={14} />}>
           Plan
@@ -120,7 +133,10 @@ export const ResultsPanel = memo(function ResultsPanel({
           )
         ) : activeTab === "messages" ? (
           <MessagesPanel
-            results={results}
+            messages={messages}
+            completed={results != null}
+            engine={engine}
+            onGoToLine={onGoToLine}
             totalExecutionTimeMs={totalExecutionTimeMs}
             error={error}
             isLoading={isLoading}

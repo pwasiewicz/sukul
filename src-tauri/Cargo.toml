@@ -76,3 +76,7 @@ strip = true
 # (TLS, drivery DB, serde) — kompiluja sie raz i sa cache'owane
 [profile.dev.package."*"]
 opt-level = 2
+
+# tiberius z latka: komunikaty serwera (PRINT/RAISERROR/rows affected) — vendor/tiberius/SUKUL_PATCH.md
+[patch.crates-io]
+tiberius = { path = "vendor/tiberius" }

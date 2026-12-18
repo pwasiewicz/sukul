@@ -203,6 +203,9 @@ export function AppLayout({
     (id: string, result: MultiQueryResult | null, executedSql?: string) => {
       updateTab(id, {
         queryResults: result?.results ?? null,
+        queryMessages: result?.messages ?? null,
+        // Blad serwera w trakcie skryptu — wyniki sprzed niego zostaja, blad idzie do Messages
+        ...(result?.error ? { queryError: result.error } : {}),
         totalExecutionTimeMs: result?.total_execution_time_ms ?? 0,
         // Tylko krotki SQL — sluzy do zgadniecia tabeli (Copy as INSERT); skrypt z pliku nie bedzie
         // trzymany drugi raz w stanie ani leksowany przy kazdej zmianie wynikow
@@ -225,6 +228,11 @@ export function AppLayout({
     },
     [updateTab]
   );
+
+  // Dwuklik w Messages: komunikat z linia → zaznacz ja w edytorze (wyniki sa zawsze aktywnej karty)
+  const handleGoToLine = useCallback((line: number) => {
+    sqlEditorRef.current?.revealLine?.(line);
+  }, []);
 
   const handleExplainResult = useCallback(
     (id: string, result: import("../../types/database").ExplainResult | null) => {
@@ -318,7 +326,14 @@ export function AppLayout({
           () => executeQuery(connId, tabId, sql, database ?? null),
           { toastOnError: false }
         );
-        updateTab(tabId, { queryResults: result.results, totalExecutionTimeMs: result.total_execution_time_ms, isExecuting: false, executedSql: sql });
+        updateTab(tabId, {
+          queryResults: result.results,
+          queryMessages: result.messages ?? null,
+          queryError: result.error ?? null,
+          totalExecutionTimeMs: result.total_execution_time_ms,
+          isExecuting: false,
+          executedSql: sql,
+        });
       } catch (e) {
         updateTab(tabId, { queryError: normalizeError(e, "Query failed"), isExecuting: false });
       }
@@ -949,8 +964,10 @@ export function AppLayout({
               <div className="island flex-1 min-h-0 mb-1.5">
                 <ResultsPanel
                   results={activeTab.queryResults}
+                  messages={activeTab.queryMessages}
                   totalExecutionTimeMs={activeTab.totalExecutionTimeMs}
                   error={activeTab.queryError}
+                  onGoToLine={handleGoToLine}
                   explainResult={activeTab.explainResult}
                   executedSql={activeTab.executedSql}
                   engine={tabEngine}
@@ -1013,7 +1030,9 @@ export function AppLayout({
             ) : activeTab.queryError ? (
               <>
                 <AlertIcon size={13} className="text-error" />
-                <span className="text-error">Query failed</span>
+                <span className="text-error">
+                  {activeTab.queryResults?.length ? "Completed with errors" : "Query failed"}
+                </span>
               </>
             ) : activeTab.queryResults ? (
               <>

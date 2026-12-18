@@ -33,6 +33,58 @@ pub fn effective_max_rows(max_rows: Option<u32>) -> usize {
 pub struct MultiQueryResult {
     pub results: Vec<QueryResult>,
     pub total_execution_time_ms: u64,
+    /// Zakladka Messages w kolejnosci nadejscia: PRINT/NOTICE, ostrzezenia, bledy, "(N rows affected)"
+    #[serde(default)]
+    pub messages: Vec<QueryMessage>,
+    /// Blad serwera, na ktorym skonczylo sie wykonanie. Wyniki sprzed niego (MSSQL: takze po nim —
+    /// wiele bledow nie przerywa wsadu) zostaja w `results`. Bledy polaczenia ida jako `Err`.
+    #[serde(default)]
+    pub error: Option<DbError>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageKind {
+    /// PRINT, RAISERROR severity <= 10, NOTICE/INFO/LOG, MySQL Note
+    Info,
+    Warning,
+    Error,
+    /// "(N rows affected)" i podobne podsumowania instrukcji
+    Rows,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryMessage {
+    pub kind: MessageKind,
+    /// Naglowek w stylu silnika, np. "Msg 208, Level 16, State 1, Line 3", "NOTICE", "Warning 1265"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    pub text: String,
+    /// Linia (od 1) w WYSLANYM tekscie SQL — frontend przelicza na linie edytora.
+    /// None, gdy nieznana albo komunikat pochodzi z wnetrza procedury.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+impl QueryMessage {
+    pub fn new(kind: MessageKind, prefix: Option<String>, text: impl Into<String>, line: Option<u32>) -> Self {
+        QueryMessage { kind, prefix, text: text.into(), line }
+    }
+
+    pub fn rows(text: impl Into<String>, line: Option<u32>) -> Self {
+        Self::new(MessageKind::Rows, None, text, line)
+    }
+}
+
+/// "(1 row affected)" / "(N rows affected)" jak w SSMS.
+pub fn rows_affected_text(n: u64) -> String {
+    format!("({} row{} affected)", n, if n == 1 { "" } else { "s" })
+}
+
+/// Linia (od 1) bajtowego offsetu w `text`.
+pub fn line_at_offset(text: &str, offset: usize) -> u32 {
+    let end = offset.min(text.len());
+    text.as_bytes()[..end].iter().filter(|&&b| b == b'\n').count() as u32 + 1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

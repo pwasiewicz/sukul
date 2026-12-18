@@ -1,24 +1,57 @@
-import { memo } from "react";
-import type { QueryResult, DbError } from "../../types/database";
+import { memo, useMemo, useState } from "react";
+import type { QueryMessage, DbError, DatabaseEngine } from "../../types/database";
 import { formatError } from "../../utils/errors";
 
 interface MessagesPanelProps {
-  results: QueryResult[] | null;
+  messages: QueryMessage[] | null;
   totalExecutionTimeMs: number;
   error: DbError | null;
+  /** Zapytanie zakonczone (sa wyniki) — bez wynikow i bledu nie ma czego pokazac */
+  completed: boolean;
+  engine?: DatabaseEngine;
   isLoading: boolean;
   onCancel?: () => void;
   isCancelling?: boolean;
+  /** Dwuklik na komunikacie z linia edytora */
+  onGoToLine?: (line: number) => void;
 }
 
+/** Skrypt z PRINT w petli potrafi dac dziesiatki tysiecy komunikatow — DOM dostaje je porcjami. */
+const INITIAL_VISIBLE = 2000;
+const MORE_STEP = 10000;
+
+const EMPTY: QueryMessage[] = [];
+
+const KIND_CLASS: Record<QueryMessage["kind"], string> = {
+  info: "text-text-primary",
+  warning: "text-warning",
+  error: "text-error",
+  rows: "text-text-secondary",
+};
+
 export const MessagesPanel = memo(function MessagesPanel({
-  results,
+  messages,
   totalExecutionTimeMs,
   error,
+  completed,
+  engine,
   isLoading,
   onCancel,
   isCancelling = false,
+  onGoToLine,
 }: MessagesPanelProps) {
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE);
+  // Nowe uruchomienie = nowa tablica komunikatow → od poczatku z limitem
+  const [seen, setSeen] = useState(messages);
+  if (seen !== messages) {
+    setSeen(messages);
+    setVisibleCount(INITIAL_VISIBLE);
+  }
+
+  const list = messages ?? EMPTY;
+  // Blad bez komunikatu (zerwane polaczenie, blad przed wyslaniem) — pokazany osobno na koncu
+  const errorShown = useMemo(() => list.some((m) => m.kind === "error"), [list]);
+
   if (isLoading) {
     return (
       <div className="h-full flex flex-col items-center justify-center bg-bg-tertiary gap-3">
@@ -36,55 +69,49 @@ export const MessagesPanel = memo(function MessagesPanel({
     );
   }
 
-  if (error) {
+  if (!completed && !error && list.length === 0) {
     return (
-      <div className="h-full overflow-auto bg-bg-tertiary p-4">
-        <pre className="text-error text-sm font-mono whitespace-pre-wrap leading-relaxed">
-          {formatError(error)}
-        </pre>
+      <div className="h-full flex items-center justify-center bg-bg-tertiary">
+        <span className="text-text-muted text-sm">No messages</span>
       </div>
     );
   }
 
-  if (results && results.length > 0) {
-    if (results.length === 1) {
-      const r = results[0];
-      const isDml = r.columns.length === 0 && r.row_count > 0;
-      const label = isDml
-        ? `${r.row_count} row${r.row_count !== 1 ? "s" : ""} affected`
-        : `${r.row_count} row${r.row_count !== 1 ? "s" : ""} returned${r.truncated ? " (truncated to row limit)" : ""}`;
-      return (
-        <div className="h-full flex items-start bg-bg-tertiary p-4">
-          <span className="text-success text-sm font-mono">
-            Query executed successfully: {label} ({totalExecutionTimeMs}ms)
-          </span>
-        </div>
-      );
-    }
-
-    return (
-      <div className="h-full overflow-auto bg-bg-tertiary p-4 flex flex-col gap-1">
-        <span className="text-success text-sm font-mono">
-          {results.length} statements executed successfully ({totalExecutionTimeMs}ms)
-        </span>
-        {results.map((r, i) => {
-          const isDml = r.columns.length === 0 && r.row_count > 0;
-          const label = isDml
-            ? `${r.row_count} row${r.row_count !== 1 ? "s" : ""} affected`
-            : `${r.row_count} row${r.row_count !== 1 ? "s" : ""} returned${r.truncated ? " (truncated to row limit)" : ""}`;
-          return (
-            <span key={i} className="text-text-secondary text-xs font-mono ml-4">
-              Statement {i + 1}: {label}
-            </span>
-          );
-        })}
-      </div>
-    );
-  }
+  // SSMS: naglowek "Msg ..., Line N" w osobnej linii; NOTICE/Warning jako "NOTICE: tekst"
+  const prefixOnOwnLine = engine === "mssql";
+  const visible = list.length > visibleCount ? list.slice(0, visibleCount) : list;
 
   return (
-    <div className="h-full flex items-center justify-center bg-bg-tertiary">
-      <span className="text-text-muted text-sm">No messages</span>
+    <div className="h-full overflow-auto bg-bg-tertiary px-4 py-3 font-mono text-[12.5px] leading-relaxed select-text">
+      {visible.map((m, i) => {
+        const goTo = m.editorLine != null && onGoToLine ? m.editorLine : null;
+        return (
+          <div
+            key={i}
+            className={`whitespace-pre-wrap break-words ${KIND_CLASS[m.kind]} ${m.kind === "error" || m.kind === "warning" ? "my-1" : ""} ${goTo != null ? "cursor-pointer hover:bg-text-primary/5 rounded-sm" : ""}`}
+            title={goTo != null ? `Double-click to go to line ${goTo}` : undefined}
+            onDoubleClick={goTo != null ? () => onGoToLine?.(goTo) : undefined}
+          >
+            {m.prefix && (prefixOnOwnLine ? <div>{m.prefix}</div> : <span className="font-semibold">{m.prefix}: </span>)}
+            {m.text}
+          </div>
+        );
+      })}
+
+      {list.length > visible.length && (
+        <button
+          className="my-2 px-2 py-0.5 text-xs rounded border border-border text-text-secondary hover:text-text-primary hover:bg-text-primary/5 cursor-pointer font-sans"
+          onClick={() => setVisibleCount((n) => n + MORE_STEP)}
+        >
+          Show more ({(list.length - visible.length).toLocaleString()} hidden)
+        </button>
+      )}
+
+      {error && !errorShown && <div className="whitespace-pre-wrap text-error my-1">{formatError(error)}</div>}
+
+      {list.length === 0 && !error && <div className="text-text-primary">Commands completed successfully.</div>}
+
+      {completed && <div className="mt-3 text-text-muted">Total execution time: {totalExecutionTimeMs} ms</div>}
     </div>
   );
 });

@@ -52,7 +52,8 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 ### execute_query — sesja per karta, multi-result, limit wierszy
 - **Sesja per karta**: `query_id` = id karty = klucz dedykowanego polaczenia. `SET`, tabele tymczasowe, `USE` i otwarte transakcje zyja miedzy uruchomieniami w karcie i nie przeciekaja do innych. Zamkniecie karty → `close_query_session`. PG: zmiana bazy w karcie = nowa sesja.
 - **Limit wierszy**: `max_rows` z frontendu (Settings, localStorage `sukul-max-rows`, domyslnie 10 000, 0 = bez limitu). Wyniki sa streamowane; po limicie `QueryResult.truncated = true`. PG porzuca stream (tokio-postgres odrzuca reszte), MSSQL/MySQL doczytuja i odrzucaja (protokol tego wymaga).
-- Zwraca `MultiQueryResult { results: Vec<QueryResult>, total_execution_time_ms }`
+- Zwraca `MultiQueryResult { results, total_execution_time_ms, messages: Vec<QueryMessage>, error: Option<DbError> }`. Blad SERWERA nie jest `Err` — wyniki sprzed niego (MSSQL: takze po nim, wiele bledow nie przerywa wsadu) zostaja, blad w `error` + komunikat. `Err` tylko dla bledow polaczenia
+- **Messages** (`QueryMessage { kind: info|warning|error|rows, prefix, text, line }`, `line` = linia w WYSLANYM tekscie): MSSQL — INFO/ERROR/DONE z latki tiberius (`client.collect_messages`/`take_messages`, format SSMS `Msg N, Level, State, Line`, linia tylko poza procedura, 5701/5703 pomijane); PG — `AsyncMessage::Notice` z taska polaczenia sesji (bufor `Session.notices`, linia instrukcji; blad: linia z `position`), "(N rows affected)" tylko dla DML (`reports_row_count`); MySQL — OK packet (`affected_rows` + `info()`), `SHOW WARNINGS` tylko dla ostatniej instrukcji (wczesniejsze: sama liczba), bez linii. Frontend: `SqlEditor` przelicza `line` → `editorLine` (start uruchomionego fragmentu), markery Monaco (`sukul-messages`) dla bledow/ostrzezen, dwuklik w Messages = `revealLine`. Bez siatek (DML/PRINT) wyniki otwieraja sie na zakladce Messages
 - **PG**: `split_sql_statements()` (respektuje stringi, `E'\''`, komentarze, $$dollar$$, `$1`), kazdy osobno `prepare()` + `query_raw()`
 - **MSSQL**: `QueryStream` po `QueryItem` (Metadata = nowy result set, takze pusty), `USE [db]` osobno przez `execute()`
 - **MySQL**: `conn.query_iter()` + `next()` po wierszach, `` USE `db` ``
@@ -143,6 +144,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 
 ## Gotchas — tiberius (MSSQL)
 
+- **Vendor z latka**: `src-tauri/vendor/tiberius` (`[patch.crates-io]`), zmiany oznaczone `[Sukul patch]`, opis w `vendor/tiberius/SUKUL_PATCH.md` — komunikaty serwera zbierane na polaczeniu (upstream gubi INFO). Podbicie tiberius = przeniesc latke
 - `ColumnType::DatetimeOffsetn` (z `n`!), nie `DatetimeOffset`
 - `Config::from_ado_string()` — natywne parsowanie ADO.NET
 - **Windows auth** (`Integrated Security=true`): feature `winauth` tylko dla `cfg(windows)` (SSPI, biezace konto). Poza Windows `parse_mssql_config` odrzuca to z czytelnym bledem (tiberius po cichu zrobilby logowanie SQL z pustym loginem). Formularz: pole Authentication; `Trusted_Connection` parsowane jako integrated, skladane jako `Integrated Security=true`

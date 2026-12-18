@@ -287,14 +287,19 @@ impl DatabaseBackend for MssqlBackend {
 
         let start = Instant::now();
 
-        let result: Result<MultiQueryResult, tiberius::error::Error> = async {
-            let client = &mut conn.client;
+        let client = &mut conn.client;
+        let mut results: Vec<QueryResult> = Vec::new();
+        let mut messages: Vec<QueryMessage> = Vec::new();
+
+        let result: Result<(), tiberius::error::Error> = async {
+            // Komunikaty zbiera polaczenie (latka tiberius, vendor/tiberius/SUKUL_PATCH.md):
+            // query() przewija do pierwszego result setu, wiec PRINT/bledy przed nim zgubilby strumien.
+            // Od USE — jego blad (brak bazy) tez trafia do Messages
+            client.collect_messages(true);
             if let Some(db) = database {
                 client.execute(format!("USE {}", quote_ident(db)), &[]).await?;
             }
-
             let mut stream = client.query(sql, &[]).await?;
-            let mut results: Vec<QueryResult> = Vec::new();
 
             // Strumieniowo: Metadata otwiera nowy result set (takze pusty - kolumny
             // widac nawet przy 0 wierszy). Ponad limit wiersze sa tylko czytane
@@ -333,22 +338,51 @@ impl DatabaseBackend for MssqlBackend {
             }
 
             log::info!("MSSQL execute_query: {} result set(s)", results.len());
-
-            Ok(MultiQueryResult {
-                results,
-                total_execution_time_ms: start.elapsed().as_millis() as u64,
-            })
+            Ok(())
         }
         .await;
 
+        let (raw, dropped) = client.take_messages();
+        client.collect_messages(false);
+        messages.extend(raw.into_iter().filter_map(server_message));
+        if dropped > 0 {
+            messages.push(QueryMessage::new(
+                MessageKind::Info,
+                None,
+                format!("... {} more message(s) not shown", dropped),
+                None,
+            ));
+        }
+
         self.finish_running(query_id, kill_lock).await;
 
-        result.map_err(|e| {
-            if is_connection_error(&e) {
+        let error = match result {
+            Ok(()) => None,
+            // Blad serwera: odpowiedz jest doczytana do konca (tiberius zwraca pierwszy blad
+            // dopiero na EOF), polaczenie czyste. Wiele bledow nie przerywa wsadu — wyniki
+            // i komunikaty innych instrukcji zostaja, jak w SSMS.
+            Err(tiberius::error::Error::Server(token)) => {
+                // Severity 20+ = blad krytyczny, serwer zamyka polaczenie
+                if token.class() >= 20 {
+                    session.needs_reconnect.store(true, Ordering::Relaxed);
+                }
+                Some(DbError {
+                    message: token.message().to_string(),
+                    code: Some(token.code().to_string()),
+                })
+            }
+            Err(e) => {
                 // Polaczenie w nieznanym stanie (zerwane, KILL, blad protokolu)
                 session.needs_reconnect.store(true, Ordering::Relaxed);
+                return Err(map_tiberius_error(e));
             }
-            map_tiberius_error(e)
+        };
+
+        Ok(MultiQueryResult {
+            results,
+            total_execution_time_ms: start.elapsed().as_millis() as u64,
+            messages,
+            error,
         })
     }
 
@@ -882,6 +916,34 @@ fn uses_integrated_security(input: &str) -> bool {
     })
 }
 
+/// Komunikat TDS → wiersz zakladki Messages w formacie SSMS. Linia tylko dla wsadu
+/// (w procedurze liczona od poczatku jej tresci, nie mapuje sie na edytor).
+fn server_message(m: tiberius::ServerMessage) -> Option<QueryMessage> {
+    use tiberius::ServerMessage as SM;
+    let batch_line = |d: &tiberius::MessageDetails| {
+        (d.procedure.is_empty() && d.line > 0).then_some(d.line)
+    };
+    match m {
+        // 5701/5703: "Changed database context/language setting" — SSMS tez ich nie pokazuje
+        SM::Info(d) if d.number == 5701 || d.number == 5703 => None,
+        // PRINT, RAISERROR <= 10, STATISTICS IO/TIME, DBCC — sam tekst, jak w SSMS
+        SM::Info(d) => {
+            let line = batch_line(&d);
+            Some(QueryMessage::new(MessageKind::Info, None, d.message, line))
+        }
+        SM::Error(d) => {
+            let line = batch_line(&d);
+            let mut prefix = format!("Msg {}, Level {}, State {}", d.number, d.class, d.state);
+            if !d.procedure.is_empty() {
+                prefix.push_str(&format!(", Procedure {}", d.procedure));
+            }
+            prefix.push_str(&format!(", Line {}", d.line));
+            Some(QueryMessage::new(MessageKind::Error, Some(prefix), d.message, line))
+        }
+        SM::RowCount(n) => Some(QueryMessage::rows(rows_affected_text(n), None)),
+    }
+}
+
 fn map_tiberius_error(e: tiberius::error::Error) -> DbError {
     DbError {
         message: format!("{}", e),
@@ -978,6 +1040,41 @@ fn mssql_value_to_json(row: &Row, idx: usize) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn details(number: u32, class: u8, procedure: &str, line: u32) -> tiberius::MessageDetails {
+        tiberius::MessageDetails {
+            number,
+            state: 1,
+            class,
+            message: "m".into(),
+            server: "srv".into(),
+            procedure: procedure.into(),
+            line,
+        }
+    }
+
+    #[test]
+    fn server_messages_like_ssms() {
+        use tiberius::ServerMessage as SM;
+        let print = server_message(SM::Info(details(0, 0, "", 4))).unwrap();
+        assert_eq!(print.kind, MessageKind::Info);
+        assert_eq!(print.prefix, None);
+        assert_eq!(print.line, Some(4));
+
+        assert!(server_message(SM::Info(details(5701, 0, "", 1))).is_none());
+
+        let err = server_message(SM::Error(details(208, 16, "", 3))).unwrap();
+        assert_eq!(err.prefix.as_deref(), Some("Msg 208, Level 16, State 1, Line 3"));
+        assert_eq!(err.line, Some(3));
+
+        // Linia w procedurze nie mapuje sie na edytor
+        let in_proc = server_message(SM::Error(details(50000, 16, "dbo.p", 7))).unwrap();
+        assert_eq!(in_proc.prefix.as_deref(), Some("Msg 50000, Level 16, State 1, Procedure dbo.p, Line 7"));
+        assert_eq!(in_proc.line, None);
+
+        let rows = server_message(SM::RowCount(1)).unwrap();
+        assert_eq!(rows.text, "(1 row affected)");
+    }
 
     fn backend() -> MssqlBackend {
         MssqlBackend {

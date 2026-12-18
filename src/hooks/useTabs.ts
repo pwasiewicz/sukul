@@ -47,6 +47,7 @@ export function useTabs({ workspace, activeConnections, onActiveConnectionChange
         sqlContent: sql,
         queryResults: null,
         queryError: null,
+        queryMessages: null,
         explainResult: null,
         totalExecutionTimeMs: 0,
         isExecuting,
