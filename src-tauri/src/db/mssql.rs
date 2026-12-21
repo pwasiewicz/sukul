@@ -16,6 +16,7 @@ mod details;
 mod restore;
 mod rows;
 mod script;
+mod security;
 pub use restore::{build_restore_sql, BackupSet, BackupFile, DirListing, RestoreOptions, RestoreServerInfo, TargetInfo};
 
 type MssqlClient = Client<Compat<TcpStream>>;
@@ -851,6 +852,32 @@ impl DatabaseBackend for MssqlBackend {
         // Dopiero po sukcesie: nieudany DROP nie moze wycofac transakcji otwartych w kartach
         self.mark_sessions_for_reconnect(&spids).await;
         Ok(())
+    }
+    async fn security_list(
+        &self,
+        folder: crate::db::security::SecurityFolder,
+        database: Option<&str>,
+    ) -> Result<Vec<crate::db::security::PrincipalItem>, DbError> {
+        self.mssql_security_list(folder, database).await
+    }
+
+    async fn security_load(
+        &self,
+        target: &crate::db::security::PrincipalRef,
+    ) -> Result<crate::db::security::PrincipalEditor, DbError> {
+        self.mssql_security_load(target).await
+    }
+
+    async fn security_apply(
+        &self,
+        original: Option<&crate::db::security::Principal>,
+        desired: &crate::db::security::Principal,
+    ) -> Result<(), DbError> {
+        self.mssql_security_apply(original, desired).await
+    }
+
+    async fn security_drop(&self, target: &crate::db::security::PrincipalRef) -> Result<(), DbError> {
+        self.mssql_security_drop(target).await
     }
 }
 

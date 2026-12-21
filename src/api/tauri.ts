@@ -19,6 +19,11 @@ import type {
   BackupFile,
   RestoreOptions,
   TargetInfo,
+  SecurityFolder,
+  PrincipalItem,
+  PrincipalRef,
+  PrincipalEditor,
+  Principal,
 } from "../types/database";
 import { getMaxRows } from "../utils/querySettings";
 
@@ -89,6 +94,45 @@ export async function getDatabases(connectionId: string): Promise<string[]> {
 /** `force` = tryb wylaczny: najpierw zamyka wszystkie polaczenia do bazy. */
 export async function dropDatabase(connectionId: string, database: string, force: boolean): Promise<void> {
   return invoke<void>("drop_database", { connectionId, database, force });
+}
+
+// Security: konta i role
+
+export async function securityList(
+  connectionId: string,
+  folder: SecurityFolder,
+  database: string | null
+): Promise<PrincipalItem[]> {
+  return invoke<PrincipalItem[]>("security_list", { connectionId, folder, database });
+}
+
+export async function securityLoad(connectionId: string, target: PrincipalRef): Promise<PrincipalEditor> {
+  return invoke<PrincipalEditor>("security_load", { connectionId, target });
+}
+
+/** Skrypt zmian `original` → `desired` (hasla zamaskowane). */
+export async function securityScript(original: Principal | null, desired: Principal): Promise<string> {
+  return invoke<string>("security_script", { original, desired });
+}
+
+export async function securityApply(
+  connectionId: string,
+  original: Principal | null,
+  desired: Principal
+): Promise<void> {
+  await invoke("security_apply", { connectionId, original, desired });
+}
+
+export async function securityDrop(connectionId: string, target: PrincipalRef): Promise<void> {
+  await invoke("security_drop", { connectionId, target });
+}
+
+export async function securityScriptObject(
+  connectionId: string,
+  target: PrincipalRef,
+  action: "create" | "drop"
+): Promise<string> {
+  return invoke<string>("security_script_object", { connectionId, target, action });
 }
 
 // Restore z .bak (tylko SQL Server). Sciezki sa sciezkami na serwerze.

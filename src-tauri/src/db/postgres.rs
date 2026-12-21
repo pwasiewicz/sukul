@@ -15,6 +15,7 @@ use super::DatabaseBackend;
 
 mod details;
 mod script;
+mod security;
 
 /// Dedykowane polaczenie jednej karty edytora. Dzieki temu `SET`, tabele tymczasowe
 /// i otwarte transakcje zyja miedzy kolejnymi uruchomieniami w tej samej karcie
@@ -719,6 +720,33 @@ impl DatabaseBackend for PostgresBackend {
         name: &str,
     ) -> Result<Vec<ScriptColumn>, DbError> {
         self.script_columns(database, schema, name).await
+    }
+
+    async fn security_list(
+        &self,
+        folder: crate::db::security::SecurityFolder,
+        _database: Option<&str>,
+    ) -> Result<Vec<crate::db::security::PrincipalItem>, DbError> {
+        self.pg_security_list(folder).await
+    }
+
+    async fn security_load(
+        &self,
+        target: &crate::db::security::PrincipalRef,
+    ) -> Result<crate::db::security::PrincipalEditor, DbError> {
+        self.pg_security_load(target).await
+    }
+
+    async fn security_apply(
+        &self,
+        original: Option<&crate::db::security::Principal>,
+        desired: &crate::db::security::Principal,
+    ) -> Result<(), DbError> {
+        self.pg_security_apply(original, desired).await
+    }
+
+    async fn security_drop(&self, target: &crate::db::security::PrincipalRef) -> Result<(), DbError> {
+        self.pg_security_drop(target).await
     }
 }
 

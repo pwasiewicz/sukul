@@ -218,7 +218,11 @@ export type TreeNodeType =
   | "routine"
   | "column"
   /** Klucz, ograniczenie, indeks albo trigger tabeli — `meta.child` */
-  | "child";
+  | "child"
+  /** Folder kont/rol pod Security (ladowany leniwie) — `meta.security` */
+  | "security"
+  /** Login, uzytkownik albo rola — `meta.security` + `meta.principal` */
+  | "principal";
 
 export interface DbTreeNode {
   id: string;
@@ -242,7 +246,166 @@ export interface DbTreeNode {
     isForeignKey?: boolean;
     /** Klucz/ograniczenie/indeks/trigger tabeli */
     child?: TableChild;
+    /** Folder Security (folder i jego wpisy) */
+    security?: SecurityFolder;
+    principal?: PrincipalItem;
+    /** Id folderu Security wpisu (do przeladowania po zmianie) */
+    parentId?: string;
+    /** Kategoria bez licznika dzieci (Security) */
+    hideCount?: boolean;
   };
+}
+
+// Security: konta i role (folder Security w drzewie, okno wlasciwosci)
+
+export type SecurityFolder =
+  | "logins"
+  | "server_roles"
+  | "db_users"
+  | "db_roles"
+  | "login_roles"
+  | "group_roles"
+  | "users"
+  | "roles";
+
+export interface PrincipalItem {
+  name: string;
+  /** MySQL: host konta ("" = rola MariaDB) */
+  host: string | null;
+  detail: string | null;
+  disabled: boolean;
+  /** Stala rola / konto systemowe: bez zmiany nazwy i DROP */
+  builtin: boolean;
+}
+
+/** `name = null` = nowy obiekt w folderze */
+export interface PrincipalRef {
+  folder: SecurityFolder;
+  name: string | null;
+  host: string | null;
+  database: string | null;
+}
+
+export interface MssqlMapping {
+  database: string;
+  user: string;
+  default_schema: string | null;
+  roles: string[];
+}
+
+export interface MssqlLogin {
+  kind: "mssql_login";
+  name: string;
+  /** "sql" | "windows" | "windows_group" | "other" */
+  login_type: string;
+  /** Nowe haslo; null = bez zmian */
+  password: string | null;
+  must_change: boolean;
+  check_policy: boolean;
+  check_expiration: boolean;
+  default_database: string;
+  enabled: boolean;
+  server_roles: string[];
+  mappings: MssqlMapping[];
+}
+
+export interface MssqlRole {
+  kind: "mssql_server_role" | "mssql_db_role";
+  name: string;
+  database: string | null;
+  builtin: boolean;
+  owner: string | null;
+  members: string[];
+}
+
+export interface MssqlDbUser {
+  kind: "mssql_db_user";
+  database: string;
+  name: string;
+  /** "login" | "without_login" | "other" */
+  user_type: string;
+  login: string | null;
+  default_schema: string | null;
+  roles: string[];
+  builtin: boolean;
+}
+
+export interface PgMembership {
+  role: string;
+  admin: boolean;
+}
+
+export interface PgDatabaseAccess {
+  database: string;
+  connect: boolean;
+  create: boolean;
+  temporary: boolean;
+}
+
+export interface PgRole {
+  kind: "pg_role";
+  name: string;
+  password: string | null;
+  can_login: boolean;
+  superuser: boolean;
+  create_db: boolean;
+  create_role: boolean;
+  inherit: boolean;
+  replication: boolean;
+  bypass_rls: boolean;
+  /** -1 = bez limitu */
+  connection_limit: number;
+  valid_until: string | null;
+  member_of: PgMembership[];
+  databases: PgDatabaseAccess[];
+  builtin: boolean;
+}
+
+export interface MysqlRoleRef {
+  name: string;
+  host: string;
+}
+
+export interface MysqlSchemaAccess {
+  database: string;
+  privileges: string[];
+}
+
+export interface MysqlAccount {
+  kind: "mysql_account";
+  name: string;
+  host: string;
+  password: string | null;
+  plugin: string | null;
+  locked: boolean;
+  is_role: boolean;
+  mariadb: boolean;
+  global_privileges: string[];
+  grant_option: boolean;
+  roles: MysqlRoleRef[];
+  schemas: MysqlSchemaAccess[];
+}
+
+export type Principal = MssqlLogin | MssqlRole | MssqlDbUser | PgRole | MysqlAccount;
+
+export interface SecurityOptions {
+  databases: string[];
+  roles: string[];
+  members: string[];
+  owners: string[];
+  logins: string[];
+  schemas: string[];
+  mapping_databases: { database: string; roles: string[] }[];
+  mysql_roles: MysqlRoleRef[];
+  global_privileges: string[];
+  schema_privileges: string[];
+  supports_roles: boolean;
+}
+
+export interface PrincipalEditor {
+  principal: Principal;
+  options: SecurityOptions;
+  is_new: boolean;
 }
 
 // Restore (SQL Server .bak)

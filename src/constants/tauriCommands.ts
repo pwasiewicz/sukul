@@ -107,6 +107,30 @@ export const TAURI_COMMANDS = {
     logPrefix: "export_xlsx",
     errorMessage: "Failed to export XLSX",
   },
+  securityList: {
+    logPrefix: "security_list",
+    errorMessage: "Failed to load accounts",
+  },
+  securityLoad: {
+    logPrefix: "security_load",
+    errorMessage: "Failed to load properties",
+  },
+  securityScript: {
+    logPrefix: "security_script",
+    errorMessage: "Failed to generate script",
+  },
+  securityApply: {
+    logPrefix: "security_apply",
+    errorMessage: "Failed to apply changes",
+  },
+  securityDrop: {
+    logPrefix: "security_drop",
+    errorMessage: "Failed to drop",
+  },
+  securityScriptObject: {
+    logPrefix: "security_script_object",
+    errorMessage: "Failed to generate script",
+  },
   importDbeaver: {
     logPrefix: "import_dbeaver",
     errorMessage: "Failed to import from DBeaver",

@@ -15,11 +15,11 @@ use super::{map_mysql_error, quote_ident, MysqlBackend};
 use crate::db::types::{ChildScript, DbError, TableChild, TableChildKind, TableDetails, TreeColumn};
 
 // get_opt zamiast get: get panikuje, gdy wartosci nie da sie skonwertowac
-fn opt(r: &Row, i: usize) -> Option<String> {
+pub(super) fn opt(r: &Row, i: usize) -> Option<String> {
     r.get_opt::<Option<String>, _>(i).and_then(Result::ok).flatten()
 }
 
-fn s(r: &Row, i: usize) -> String {
+pub(super) fn s(r: &Row, i: usize) -> String {
     opt(r, i).unwrap_or_default()
 }
 
@@ -27,12 +27,12 @@ fn opt_num(r: &Row, i: usize) -> Option<i64> {
     r.get_opt::<Option<i64>, _>(i).and_then(Result::ok).flatten()
 }
 
-fn num(r: &Row, i: usize) -> i64 {
+pub(super) fn num(r: &Row, i: usize) -> i64 {
     opt_num(r, i).unwrap_or(0)
 }
 
 /// Literal tekstowy z samych cyfr hex - nie da sie z niego wyjsc niezaleznie od sql_mode.
-fn literal(value: &str) -> String {
+pub(super) fn literal(value: &str) -> String {
     let hex: String = value.bytes().map(|b| format!("{b:02X}")).collect();
     format!("_utf8mb4 X'{hex}'")
 }
