@@ -1,3 +1,4 @@
+use crate::db::postgres::format_pg_kv;
 use crate::db::types::{DatabaseEngine, SavedConnectionConfig};
 use aes::cipher::{BlockModeDecrypt, KeyIvInit};
 use std::collections::HashMap;
@@ -10,62 +11,19 @@ const DBEAVER_KEY: [u8; 16] = [
     0xba, 0xbb, 0x4a, 0x9f, 0x77, 0x4a, 0xb8, 0x53,
     0xc9, 0x6c, 0x2d, 0x65, 0x3d, 0xfe, 0x54, 0x4a,
 ];
-const DBEAVER_IV: [u8; 16] = [0u8; 16];
 
-fn decrypt_dbeaver_credentials(encrypted_base64: &str) -> Option<String> {
-    let data = base64_decode(encrypted_base64)?;
-    if data.is_empty() {
+/// `credentials-config.json` to plik binarny: 16 bajtow IV + JSON zaszyfrowany AES-128-CBC (PKCS#7)
+/// stalym kluczem DBeavera (`ContentEncrypter`: IV zapisywany przed szyfrogramem).
+fn decrypt_dbeaver_credentials(data: &[u8]) -> Option<String> {
+    if data.len() < 32 || !data.len().is_multiple_of(16) {
         return None;
     }
-
-    let mut buf = data;
-    let decryptor = Aes128CbcDec::new(&DBEAVER_KEY.into(), &DBEAVER_IV.into());
+    let (iv, ciphertext) = data.split_at(16);
+    let iv: [u8; 16] = iv.try_into().ok()?;
+    let mut buf = ciphertext.to_vec();
+    let decryptor = Aes128CbcDec::new(&DBEAVER_KEY.into(), &iv.into());
     let decrypted = decryptor.decrypt_padded::<aes::cipher::block_padding::Pkcs7>(&mut buf).ok()?;
     String::from_utf8(decrypted.to_vec()).ok()
-}
-
-/// Simple base64 decoder (no external dep needed for this)
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let input = input.trim();
-    if input.is_empty() {
-        return Some(Vec::new());
-    }
-
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut lookup = [255u8; 256];
-    for (i, &c) in TABLE.iter().enumerate() {
-        lookup[c as usize] = i as u8;
-    }
-
-    let bytes: Vec<u8> = input.bytes().filter(|&b| b != b'\n' && b != b'\r' && b != b' ').collect();
-    let len = bytes.len();
-    if len % 4 != 0 {
-        return None;
-    }
-
-    let mut output = Vec::with_capacity(len / 4 * 3);
-    for chunk in bytes.chunks(4) {
-        let mut vals = [0u8; 4];
-        for (i, &b) in chunk.iter().enumerate() {
-            if b == b'=' {
-                vals[i] = 0;
-            } else {
-                let v = lookup[b as usize];
-                if v == 255 {
-                    return None;
-                }
-                vals[i] = v;
-            }
-        }
-        output.push((vals[0] << 2) | (vals[1] >> 4));
-        if chunk[2] != b'=' {
-            output.push((vals[1] << 4) | (vals[2] >> 2));
-        }
-        if chunk[3] != b'=' {
-            output.push((vals[2] << 6) | vals[3]);
-        }
-    }
-    Some(output)
 }
 
 fn map_provider(provider: &str) -> Option<DatabaseEngine> {
@@ -92,8 +50,13 @@ fn url_encode_component(s: &str) -> String {
     result
 }
 
-fn escape_pg_value(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "\\'")
+/// Wartosc ADO.NET: ze znakami specjalnymi w '...' z podwojonym ' (jak `adoQuote` w connectionParams.ts).
+fn ado_quote(v: &str) -> String {
+    if v.chars().any(|c| matches!(c, ';' | '\'' | '"' | '=' | '{' | '}') || c.is_whitespace()) {
+        format!("'{}'", v.replace('\'', "''"))
+    } else {
+        v.to_string()
+    }
 }
 
 fn build_connection_string(
@@ -106,20 +69,22 @@ fn build_connection_string(
 ) -> String {
     match engine {
         DatabaseEngine::Postgres => {
-            let mut parts = vec![
-                format!("host={}", host),
-                format!("port={}", port),
-            ];
-            if !database.is_empty() {
-                parts.push(format!("dbname={}", database));
+            // Backend czyta kazdy string PG z ';' jako format .NET - wtedy URL
+            if [host, port, database, user, password].iter().any(|v| v.contains(';')) {
+                let auth = match (user.is_empty(), password.is_empty()) {
+                    (true, true) => String::new(),
+                    (_, true) => format!("{}@", url_encode_component(user)),
+                    _ => format!("{}:{}@", url_encode_component(user), url_encode_component(password)),
+                };
+                return format!("postgresql://{}{}:{}/{}", auth, host, port, url_encode_component(database));
             }
-            if !user.is_empty() {
-                parts.push(format!("user='{}'", escape_pg_value(user)));
+            let mut pairs = vec![("host".to_string(), host.to_string()), ("port".to_string(), port.to_string())];
+            for (key, value) in [("dbname", database), ("user", user), ("password", password)] {
+                if !value.is_empty() {
+                    pairs.push((key.to_string(), value.to_string()));
+                }
             }
-            if !password.is_empty() {
-                parts.push(format!("password='{}'", escape_pg_value(password)));
-            }
-            parts.join(" ")
+            format_pg_kv(&pairs)
         }
         DatabaseEngine::Mysql => {
             let user_part = if !user.is_empty() {
@@ -139,19 +104,13 @@ fn build_connection_string(
             format!("mysql://{}{}:{}{}", user_part, host, port, db_part)
         }
         DatabaseEngine::Mssql => {
-            let mut parts = vec![
-                format!("Server=tcp:{},{}", host, port),
-            ];
-            if !database.is_empty() {
-                parts.push(format!("Database={}", database));
+            let mut parts = vec![format!("Server=tcp:{},{}", host, port)];
+            for (key, value) in [("Database", database), ("User Id", user), ("Password", password)] {
+                if !value.is_empty() {
+                    parts.push(format!("{}={}", key, ado_quote(value)));
+                }
             }
-            if !user.is_empty() {
-                parts.push(format!("User Id={}", user));
-            }
-            if !password.is_empty() {
-                parts.push(format!("Password={}", password));
-            }
-            parts.join(";")
+            parts.join(";") + ";"
         }
     }
 }
@@ -283,8 +242,8 @@ async fn load_credentials(
         return None;
     }
 
-    let encrypted = tokio::fs::read_to_string(&creds_path).await.ok()?;
-    let decrypted = decrypt_dbeaver_credentials(encrypted.trim())?;
+    let encrypted = tokio::fs::read(&creds_path).await.ok()?;
+    let decrypted = decrypt_dbeaver_credentials(&encrypted)?;
     let creds_json: serde_json::Value = serde_json::from_str(&decrypted).ok()?;
 
     let creds_map = creds_json.as_object()?;
@@ -312,4 +271,111 @@ async fn load_credentials(
     }
 
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::BlockModeEncrypt;
+    use crate::db::postgres::{kv_get, parse_pg_kv};
+
+    /// Plik w formacie DBeavera: IV + AES-128-CBC(PKCS#7) stalym kluczem.
+    fn encrypt_like_dbeaver(plain: &str, iv: [u8; 16]) -> Vec<u8> {
+        let mut buf = plain.as_bytes().to_vec();
+        let len = buf.len();
+        buf.resize(len + 16, 0);
+        let enc = cbc::Encryptor::<aes::Aes128>::new(&DBEAVER_KEY.into(), &iv.into());
+        let ciphertext = enc.encrypt_padded::<aes::cipher::block_padding::Pkcs7>(&mut buf, len).unwrap().to_vec();
+        [iv.to_vec(), ciphertext].concat()
+    }
+
+    #[test]
+    fn decrypts_credentials_file() {
+        let json = r##"{"postgres-jdbc-1":{"#connection":{"user":"app","password":"s3cr3t"}}}"##;
+        let file = encrypt_like_dbeaver(json, *b"0123456789abcdef");
+        assert_eq!(decrypt_dbeaver_credentials(&file).as_deref(), Some(json));
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert_eq!(decrypt_dbeaver_credentials(b""), None);
+        assert_eq!(decrypt_dbeaver_credentials(&[0u8; 20]), None);
+        assert_eq!(decrypt_dbeaver_credentials(&[7u8; 48]), None); // zly padding
+    }
+
+    #[test]
+    fn maps_providers() {
+        assert!(matches!(map_provider("postgresql"), Some(DatabaseEngine::Postgres)));
+        assert!(matches!(map_provider("mssql"), Some(DatabaseEngine::Mssql)));
+        assert!(matches!(map_provider("sqlserver"), Some(DatabaseEngine::Mssql)));
+        assert!(matches!(map_provider("mysql"), Some(DatabaseEngine::Mysql)));
+        assert!(map_provider("oracle").is_none());
+    }
+
+    #[test]
+    fn postgres_connection_string_quotes_values() {
+        let cs = build_connection_string(&DatabaseEngine::Postgres, "h", "5432", "my db", "u", "p a'ss\\");
+        let pairs = parse_pg_kv(&cs);
+        assert_eq!(kv_get(&pairs, "dbname").as_deref(), Some("my db"));
+        assert_eq!(kv_get(&pairs, "password").as_deref(), Some("p a'ss\\"));
+        assert_eq!(kv_get(&pairs, "host").as_deref(), Some("h"));
+    }
+
+    #[test]
+    fn postgres_connection_string_with_semicolon_is_a_url() {
+        let cs = build_connection_string(&DatabaseEngine::Postgres, "h", "5432", "db", "u", "a;b");
+        assert_eq!(cs, "postgresql://u:a%3Bb@h:5432/db");
+        let cfg: tokio_postgres::Config = cs.parse().unwrap();
+        assert_eq!(cfg.get_password(), Some(&b"a;b"[..]));
+    }
+
+    #[test]
+    fn mssql_connection_string_quotes_values() {
+        let cs = build_connection_string(&DatabaseEngine::Mssql, "sql", "1433", "db", "u", "a;b'c");
+        assert_eq!(cs, "Server=tcp:sql,1433;Database=db;User Id=u;Password='a;b''c';");
+        let cfg = tiberius::Config::from_ado_string(&cs).unwrap();
+        assert_eq!(cfg.get_addr(), "sql:1433");
+    }
+
+    #[test]
+    fn mysql_connection_string_encodes_credentials() {
+        let cs = build_connection_string(&DatabaseEngine::Mysql, "h", "3306", "my db", "u@x", "p:w/");
+        assert_eq!(cs, "mysql://u%40x:p%3Aw%2F@h:3306/my%20db");
+        let opts = mysql_async::Opts::from_url(&cs).unwrap();
+        assert_eq!(opts.pass(), Some("p:w/"));
+        assert_eq!(opts.user(), Some("u@x"));
+    }
+
+    #[tokio::test]
+    async fn imports_connections_with_credentials() {
+        let dir = std::env::temp_dir().join(format!("sukul-dbeaver-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data_sources = r#"{
+            "connections": {
+                "pg-1": { "provider": "postgresql", "name": "Prod PG",
+                          "configuration": { "host": "db", "port": "5433", "database": "app", "type": "prod" } },
+                "ms-1": { "provider": "sqlserver",
+                          "configuration": { "host": "sql", "database": "crm", "type": "test" } },
+                "ora-1": { "provider": "oracle", "configuration": { "host": "ora" } },
+                "no-host": { "provider": "mysql", "configuration": { "database": "x" } }
+            }
+        }"#;
+        std::fs::write(dir.join("data-sources.json"), data_sources).unwrap();
+        let creds = r##"{"pg-1":{"#connection":{"user":"app","password":"pw"}}}"##;
+        std::fs::write(dir.join("credentials-config.json"), encrypt_like_dbeaver(creds, [9u8; 16])).unwrap();
+
+        let result = import_dbeaver(dir.join("data-sources.json").to_string_lossy().into_owned()).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(result.len(), 2);
+        let by_name = |name: &str| result.iter().find(|c| c.display_name == name).unwrap();
+        let ms = by_name("ms-1"); // bez nazwy = id polaczenia
+        assert_eq!(ms.connection_string, "Server=tcp:sql,1433;Database=crm;");
+        assert_eq!(ms.color.as_deref(), Some("orange"));
+        let pg = by_name("Prod PG");
+        assert_eq!(pg.color.as_deref(), Some("red"));
+        let pairs = parse_pg_kv(&pg.connection_string);
+        assert_eq!(kv_get(&pairs, "port").as_deref(), Some("5433"));
+        assert_eq!(kv_get(&pairs, "user").as_deref(), Some("app"));
+        assert_eq!(kv_get(&pairs, "password").as_deref(), Some("pw"));
+    }
 }

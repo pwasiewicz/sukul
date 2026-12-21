@@ -204,6 +204,8 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 ```bash
 pnpm tauri dev                  # Dev (Windows: z Windows, nie WSL)
 pnpm tauri build                # Release
+pnpm test                       # Testy frontendu (Vitest, `src/**/*.test.ts`, srodowisko node, localStorage w pamieci z `src/test/setup.ts`)
+cd src-tauri && cargo test      # Testy Rust (moduly `#[cfg(test)]`, bez serwerow baz)
 scripts/install-linux.sh        # Linux: build + instalacja/aktualizacja w ~/.local (launcher)
 sukul-update                    # Linux: git pull + build + reinstalacja (instalowane przez skrypt wyzej)
 ```

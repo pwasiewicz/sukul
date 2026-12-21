@@ -292,7 +292,8 @@ function parseMssql(s: string): ConnParams | null {
   if (!pairs) return null;
   const p = emptyParams();
   for (const [k, v] of pairs) {
-    switch (k.toLowerCase().replace(/\s+/g, "")) {
+    // Jak uses_integrated_security w mssql.rs: bez spacji i `_` (Trusted_Connection)
+    switch (k.toLowerCase().replace(/[\s_]+/g, "")) {
       case "server": case "datasource": case "address": case "addr": case "networkaddress": {
         const hostPort = v.replace(/^tcp:/i, "");
         const comma = hostPort.lastIndexOf(",");

@@ -278,7 +278,7 @@ fn redact_connection_string(cs: &str) -> String {
 
 /// Dzieli ADO.NET po `;` poza cudzyslowami. Cudzyslow otwiera sie tylko na poczatku wartosci
 /// (zaraz po `=`), podwojony znak cudzyslowu w srodku to literal - jak w tiberius/ADO.NET.
-fn split_ado_pairs(cs: &str) -> Vec<&str> {
+pub(crate) fn split_ado_pairs(cs: &str) -> Vec<&str> {
     let bytes = cs.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0;

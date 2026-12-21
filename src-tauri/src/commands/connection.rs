@@ -6,6 +6,7 @@ use crate::db::mssql::MssqlBackend;
 use crate::db::mysql::MysqlBackend;
 use crate::db::postgres::{format_pg_kv, kv_get, normalize_connection_string, parse_pg_kv, PostgresBackend};
 use crate::db::types::{DbError, SshTunnelConfig, DatabaseEngine};
+use crate::commands::workspace::split_ado_pairs;
 use crate::db::DatabaseBackend;
 use crate::ssh_tunnel::SshTunnel;
 use crate::state::AppState;
@@ -209,25 +210,34 @@ fn rewrite_connection_string(
     }
 }
 
-/// Extract an ADO.NET parameter (semicolon-delimited, key=value)
+/// Extract an ADO.NET parameter (semicolon-delimited, key=value; `;` w wartosci w '...'/"..." nie dzieli)
 fn extract_ado_param(s: &str, key: &str) -> Option<String> {
     let lower_key = key.to_lowercase();
-    for part in s.split(';') {
-        let part = part.trim();
-        if let Some((k, v)) = part.split_once('=') {
+    for part in split_ado_pairs(s) {
+        if let Some((k, v)) = part.trim().split_once('=') {
             if k.trim().to_lowercase() == lower_key {
-                return Some(v.trim().to_string());
+                return Some(unquote_ado(v.trim()));
             }
         }
     }
     None
 }
 
+/// Wartosc ADO.NET w '...' albo "..." (podwojony cudzyslow = literal) → tekst.
+fn unquote_ado(v: &str) -> String {
+    for q in ['\'', '"'] {
+        if v.len() >= 2 && v.starts_with(q) && v.ends_with(q) {
+            return v[1..v.len() - 1].replace(&format!("{q}{q}"), &q.to_string());
+        }
+    }
+    v.to_string()
+}
+
 /// Usuwa z connection stringa ADO.NET klucze `drop_keys` (bez wielkosci liter)
 /// i dopisuje `add` na poczatku.
 fn replace_ado_params(s: &str, drop_keys: &[&str], add: &[(&str, String)]) -> String {
     let mut parts: Vec<String> = add.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
-    for part in s.split(';') {
+    for part in split_ado_pairs(s) {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
@@ -239,4 +249,114 @@ fn replace_ado_params(s: &str, drop_keys: &[&str], add: &[(&str, String)]) -> St
         parts.push(trimmed.to_string());
     }
     parts.join(";") + ";"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PG: DatabaseEngine = DatabaseEngine::Postgres;
+    const MS: DatabaseEngine = DatabaseEngine::Mssql;
+    const MY: DatabaseEngine = DatabaseEngine::Mysql;
+
+    fn host_port(cs: &str, engine: &DatabaseEngine) -> (String, u16) {
+        extract_host_port(cs, engine).unwrap()
+    }
+
+    #[test]
+    fn host_port_postgres() {
+        assert_eq!(host_port("postgresql://u:p@db.example:6543/x", &PG), ("db.example".into(), 6543));
+        assert_eq!(host_port("postgres://db.example/x", &PG), ("db.example".into(), 5432));
+        assert_eq!(host_port("host=db.example port=6000 dbname=x", &PG), ("db.example".into(), 6000));
+        assert_eq!(host_port("Host=db.example;Port=6001;Database=x", &PG), ("db.example".into(), 6001));
+        assert_eq!(host_port("dbname=x", &PG), ("localhost".into(), 5432));
+        assert!(extract_host_port("postgresql://[bad", &PG).is_err());
+    }
+
+    #[test]
+    fn host_port_mssql() {
+        assert_eq!(host_port("Server=tcp:sql.local,1444;Database=x;", &MS), ("sql.local".into(), 1444));
+        assert_eq!(host_port("Data Source=sql.local;User Id=u", &MS), ("sql.local".into(), 1433));
+        assert_eq!(host_port("server = sql.local , 1500 ;", &MS), ("sql.local ".into(), 1500));
+        assert_eq!(host_port("Server='tcp:sql.local,1444';", &MS), ("sql.local".into(), 1444));
+    }
+
+    #[test]
+    fn host_port_mysql() {
+        assert_eq!(host_port("mysql://u@my.local:3307/db", &MY), ("my.local".into(), 3307));
+        assert_eq!(host_port("mysql://my.local", &MY), ("my.local".into(), 3306));
+        assert_eq!(host_port("Server=my.local;Port=3310;Database=db", &MY), ("my.local".into(), 3310));
+    }
+
+    #[test]
+    fn rewrite_postgres_url_keeps_credentials_and_options() {
+        let out = rewrite_connection_string("postgresql://u:p%3Bw@db.example:6543/x?sslmode=require", &PG, "localhost", 40000);
+        assert_eq!(out, "postgresql://u:p%3Bw@localhost:40000/x?sslmode=require");
+    }
+
+    #[test]
+    fn rewrite_postgres_key_value_replaces_host_and_hostaddr() {
+        let out = rewrite_connection_string(
+            "host=db.example hostaddr=10.0.0.1 port=6543 dbname=x password='a b\\'c'",
+            &PG,
+            "localhost",
+            40000,
+        );
+        let pairs = parse_pg_kv(&out);
+        assert_eq!(kv_get(&pairs, "host").as_deref(), Some("localhost"));
+        assert_eq!(kv_get(&pairs, "port").as_deref(), Some("40000"));
+        assert_eq!(kv_get(&pairs, "hostaddr"), None);
+        assert_eq!(kv_get(&pairs, "password").as_deref(), Some("a b'c"));
+        assert_eq!(kv_get(&pairs, "dbname").as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn rewrite_postgres_dotnet_becomes_key_value() {
+        let out = rewrite_connection_string("Host=db.example;Port=6543;Database=x;Password=p w", &PG, "localhost", 40000);
+        let pairs = parse_pg_kv(&out);
+        assert_eq!(kv_get(&pairs, "host").as_deref(), Some("localhost"));
+        assert_eq!(kv_get(&pairs, "port").as_deref(), Some("40000"));
+        assert_eq!(kv_get(&pairs, "password").as_deref(), Some("p w"));
+    }
+
+    #[test]
+    fn rewrite_mssql_replaces_every_server_synonym() {
+        let out = rewrite_connection_string(
+            "Data Source=sql.local,1444;Address=x;Database=db;User Id=u;Password=p;",
+            &MS,
+            "localhost",
+            40000,
+        );
+        assert_eq!(out, "Server=tcp:localhost,40000;Database=db;User Id=u;Password=p;");
+    }
+
+    #[test]
+    fn rewrite_mssql_keeps_quoted_password_intact() {
+        // Formularz cytuje hasla z `;` ('...' z podwojonym ')
+        let cs = "Server=tcp:sql.local,1433;Password='a; b''c';Database=db;";
+        let out = rewrite_connection_string(cs, &MS, "localhost", 40000);
+        assert_eq!(out, "Server=tcp:localhost,40000;Password='a; b''c';Database=db;");
+        let cfg = tiberius::Config::from_ado_string(&out).unwrap();
+        assert_eq!(cfg.get_addr(), "localhost:40000");
+    }
+
+    #[test]
+    fn rewrite_mssql_ignores_server_inside_quoted_value() {
+        let cs = "Server=tcp:sql.local,1433;Password='x;Server=evil';";
+        assert_eq!(host_port(cs, &MS), ("sql.local".into(), 1433));
+        let out = rewrite_connection_string(cs, &MS, "localhost", 40000);
+        assert_eq!(out, "Server=tcp:localhost,40000;Password='x;Server=evil';");
+    }
+
+    #[test]
+    fn rewrite_mysql_url_and_key_value() {
+        assert_eq!(
+            rewrite_connection_string("mysql://u:p%40@my.local:3307/db?require_ssl=true", &MY, "localhost", 40000),
+            "mysql://u:p%40@localhost:40000/db?require_ssl=true"
+        );
+        assert_eq!(
+            rewrite_connection_string("Server=my.local;Port=3307;Database=db;Uid=u", &MY, "localhost", 40000),
+            "Server=localhost;Port=40000;Database=db;Uid=u;"
+        );
+    }
 }
