@@ -7,7 +7,7 @@ use tauri::State;
 
 use crate::db::security::{
     alter_statements, drop_statements, script_text, PasswordChange, Principal, PrincipalEditor, PrincipalItem,
-    PrincipalRef, ScriptOpts, Secret, SecurityFolder,
+    MssqlUserType, PrincipalRef, ScriptOpts, Secret, SecurityFolder, Statement,
 };
 use crate::db::types::DbError;
 use crate::db::DatabaseBackend;
@@ -89,11 +89,24 @@ pub async fn security_script_object(
 ) -> Result<String, DbError> {
     let statements = match action {
         PrincipalScriptAction::Create => {
-            let editor = backend(&state, &connection_id).await?.security().load(&target).await?;
+            let mut principal = backend(&state, &connection_id).await?.security().load(&target).await?.principal;
+            // Osierocony uzytkownik (np. baza odtworzona z innego serwera): SID nie pasuje do zadnego
+            // loginu. Okno wymaga wyboru loginu, skrypt zaklada login o nazwie uzytkownika (jak po
+            // przeniesieniu bazy) i mowi o tym w komentarzu.
+            let mut notes = Vec::new();
+            if let Principal::MssqlDbUser(u) = &mut principal {
+                if u.user_type == MssqlUserType::Login && u.login.as_deref().is_none_or(str::is_empty) {
+                    notes.push(Statement::from(format!(
+                        "-- Orphaned user: no login on this server matches its SID. Assuming a login named {}.",
+                        u.name
+                    )));
+                    u.login = Some(u.name.clone());
+                }
+            }
             // Hasla nie da sie odczytac - maska tylko tam, gdzie CREATE bez hasla nie przejdzie
-            let password =
-                if editor.principal.requires_password() { PasswordChange::Masked } else { PasswordChange::Keep };
-            alter_statements(None, &editor.principal, password, &ScriptOpts::default())?
+            let password = if principal.requires_password() { PasswordChange::Masked } else { PasswordChange::Keep };
+            notes.extend(alter_statements(None, &principal, password, &ScriptOpts::default())?);
+            notes
         }
         PrincipalScriptAction::Drop => drop_statements(&target)?,
     };
