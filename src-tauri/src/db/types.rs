@@ -40,6 +40,38 @@ pub struct MultiQueryResult {
     /// wiele bledow nie przerywa wsadu) zostaja w `results`. Bledy polaczenia ida jako `Err`.
     #[serde(default)]
     pub error: Option<DbError>,
+    /// Stan transakcji sesji karty po wykonaniu. `None` = nie udalo sie ustalic.
+    #[serde(default)]
+    pub transaction: Option<TxStatus>,
+}
+
+/// Stan transakcji sesji karty (otwarta transakcja zyje miedzy uruchomieniami w karcie).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TxStatus {
+    /// Brak otwartej transakcji (autocommit)
+    #[default]
+    Idle,
+    /// Otwarta transakcja — zmiany niezatwierdzone, blokady trzymane
+    Active,
+    /// Transakcja po bledzie: PG "current transaction is aborted", MSSQL XACT_STATE() = -1.
+    /// Zostaje tylko ROLLBACK
+    Failed,
+}
+
+/// Wynik COMMIT/ROLLBACK z karty. Blad serwera (np. odroczony klucz obcy przy COMMIT w PG)
+/// nie jest `Err`: transakcja mogla sie przy nim skonczyc, wiec stan po operacji jest zawsze.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndTransactionResult {
+    pub status: TxStatus,
+    #[serde(default)]
+    pub error: Option<DbError>,
+}
+
+impl EndTransactionResult {
+    pub fn ok(status: TxStatus) -> Self {
+        Self { status, error: None }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

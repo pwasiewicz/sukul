@@ -31,6 +31,10 @@ export const TAURI_COMMANDS = {
     logPrefix: "close_query_session",
     errorMessage: "Failed to close query session",
   },
+  endTransaction: {
+    logPrefix: "end_transaction",
+    errorMessage: "Failed to end transaction",
+  },
   explainQuery: {
     logPrefix: "explain_query",
     errorMessage: "Failed to generate execution plan",

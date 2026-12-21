@@ -21,6 +21,17 @@ pub struct MysqlBackend {
     security_flavor: tokio::sync::OnceCell<security::Flavor>,
 }
 
+/// Stan transakcji z flagi SERVER_STATUS_IN_TRANS pakietu OK. Probka `DO 0`, bo po bledzie
+/// mysql_async nie trzyma ostatniego pakietu OK. MySQL nie ma stanu "przerwanej" transakcji.
+async fn probe_tx(conn: &mut Conn) -> Result<TxStatus, mysql_async::Error> {
+    conn.query_drop("DO 0").await?;
+    let in_trans = conn.last_ok_packet().is_some_and(|ok| {
+        ok.status_flags()
+            .contains(mysql_async::consts::StatusFlags::SERVER_STATUS_IN_TRANS)
+    });
+    Ok(if in_trans { TxStatus::Active } else { TxStatus::Idle })
+}
+
 impl MysqlBackend {
     async fn session(&self, query_id: &str) -> Arc<Mutex<Option<Conn>>> {
         self.sessions
@@ -84,6 +95,31 @@ impl DatabaseBackend for MysqlBackend {
 
     async fn close_session(&self, query_id: &str) {
         self.sessions.lock().await.remove(query_id);
+    }
+
+    async fn end_transaction(&self, query_id: &str, commit: bool) -> Result<EndTransactionResult, DbError> {
+        let idle = Ok(EndTransactionResult::ok(TxStatus::Idle));
+        let session = self.sessions.lock().await.get(query_id).cloned();
+        let Some(session) = session else { return idle };
+        let mut slot = session.lock().await;
+        let Some(conn) = slot.as_mut() else { return idle };
+        let error = match conn.query_drop(if commit { "COMMIT" } else { "ROLLBACK" }).await {
+            Ok(()) => None,
+            Err(e @ mysql_async::Error::Server(_)) => Some(map_mysql_error(e)),
+            Err(e) => {
+                // Polaczenie w nieznanym stanie — wynik COMMIT niepewny, sesja od nowa
+                *slot = None;
+                return Err(map_mysql_error(e));
+            }
+        };
+        match probe_tx(conn).await {
+            Ok(status) => Ok(EndTransactionResult { status, error }),
+            Err(e) => {
+                log::warn!("MySQL transaction status probe failed: {}", e);
+                *slot = None;
+                Ok(EndTransactionResult { status: TxStatus::Idle, error })
+            }
+        }
     }
 
     async fn execute_query(
@@ -247,11 +283,25 @@ impl DatabaseBackend for MysqlBackend {
             }
         };
 
+        let transaction = match probe_tx(conn).await {
+            Ok(status) => Some(status),
+            Err(e @ mysql_async::Error::Server(_)) => {
+                log::warn!("MySQL transaction status probe failed: {}", e);
+                None
+            }
+            Err(e) => {
+                log::warn!("MySQL transaction status probe failed: {}", e);
+                *slot = None;
+                Some(TxStatus::Idle)
+            }
+        };
+
         Ok(MultiQueryResult {
             results,
             total_execution_time_ms: start.elapsed().as_millis() as u64,
             messages,
             error,
+            transaction,
         })
     }
 

@@ -27,6 +27,8 @@ struct Session {
     exec_lock: Mutex<()>,
     /// NOTICE/WARNING od serwera (RAISE NOTICE, DROP ... IF EXISTS) — wpisuje task polaczenia.
     notices: Arc<std::sync::Mutex<NoticeBuffer>>,
+    /// Stan transakcji po ostatnim uruchomieniu (zmiana bazy nie moze po cichu jej wycofac).
+    tx: std::sync::Mutex<TxStatus>,
 }
 
 /// Najwiecej NOTICE trzymanych miedzy odczytami — petla z RAISE NOTICE nie zje pamieci.
@@ -93,6 +95,13 @@ impl PostgresBackend {
             if existing.database == wanted && !existing.client.is_closed() {
                 return Ok(existing.clone());
             }
+            // Nowa sesja zamknelaby stara, a z nia otwarta transakcje — bez pytania nie wolno
+            if !existing.client.is_closed() && existing.tx_status() != TxStatus::Idle {
+                return Err(DbError::from(format!(
+                    "This tab has an open transaction in database '{}'. Commit or roll it back before switching the database.",
+                    existing.database.as_deref().or(self.default_database()).unwrap_or("?")
+                )));
+            }
         }
 
         let mut config = self.base_config.clone();
@@ -131,6 +140,7 @@ impl PostgresBackend {
             client,
             exec_lock: Mutex::new(()),
             notices,
+            tx: std::sync::Mutex::new(TxStatus::Idle),
         });
         sessions.insert(query_id.to_string(), session.clone());
         Ok(session)
@@ -253,6 +263,38 @@ impl DatabaseBackend for PostgresBackend {
 
     async fn close_session(&self, query_id: &str) {
         self.sessions.lock().await.remove(query_id);
+    }
+
+    async fn end_transaction(&self, query_id: &str, commit: bool) -> Result<EndTransactionResult, DbError> {
+        let session = self.sessions.lock().await.get(query_id).cloned();
+        let Some(session) = session.filter(|s| !s.client.is_closed()) else {
+            return Ok(EndTransactionResult::ok(TxStatus::Idle));
+        };
+        let _exec = session.exec_lock.lock().await;
+        // COMMIT przerwanej transakcji PG po cichu robi ROLLBACK — uzytkownik myslalby, ze zatwierdzil
+        if commit && session.probe_tx().await == Some(TxStatus::Failed) {
+            session.set_tx_status(TxStatus::Failed);
+            return Ok(EndTransactionResult {
+                status: TxStatus::Failed,
+                error: Some(DbError::from(
+                    "The transaction was aborted by an error and cannot be committed. Roll it back.".to_string(),
+                )),
+            });
+        }
+        let result = session
+            .client
+            .simple_query(if commit { "COMMIT" } else { "ROLLBACK" })
+            .await;
+        // "there is no transaction in progress" itp. nie nalezy do nastepnego uruchomienia
+        session.drain_notices();
+        let error = match result {
+            Ok(_) => None,
+            Err(e) if e.as_db_error().is_some() => Some(map_query_error(e)),
+            Err(e) => return Err(map_query_error(e)),
+        };
+        let status = session.probe_tx().await.unwrap_or(TxStatus::Idle);
+        session.set_tx_status(status);
+        Ok(EndTransactionResult { status, error })
     }
 
     async fn execute_query(
@@ -397,11 +439,15 @@ impl DatabaseBackend for PostgresBackend {
             },
         };
 
+        let transaction = session.probe_tx().await;
+        session.set_tx_status(transaction.unwrap_or(TxStatus::Idle));
+
         Ok(MultiQueryResult {
             results,
             total_execution_time_ms: start.elapsed().as_millis() as u64,
             messages,
             error,
+            transaction,
         })
     }
 
@@ -841,6 +887,44 @@ fn map_query_error(e: tokio_postgres::Error) -> DbError {
 }
 
 impl Session {
+    /// Stan transakcji sesji. tokio-postgres nie udostepnia statusu z ReadyForQuery (jak
+    /// PQtransactionStatus), wiec probka jednym simple query: w niejawnej transakcji
+    /// (autocommit) PG ustawia jej poczatek na start pierwszej instrukcji, wiec
+    /// now() = statement_timestamp() dokladnie; w otwartym bloku now() to chwila BEGIN —
+    /// wczesniej niz ta instrukcja (osobna wiadomosc protokolu). Transakcja przerwana bledem
+    /// odrzuca kazde zapytanie z 25P02. `None` = nie wiadomo (zerwane polaczenie itp.).
+    async fn probe_tx(&self) -> Option<TxStatus> {
+        match self
+            .client
+            .simple_query("SELECT now() = statement_timestamp()")
+            .await
+        {
+            Ok(messages) => messages.iter().find_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(row) => row
+                    .get(0)
+                    .map(|v| if v == "t" { TxStatus::Idle } else { TxStatus::Active }),
+                _ => None,
+            }),
+            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION) => {
+                Some(TxStatus::Failed)
+            }
+            Err(e) => {
+                log::warn!("PG transaction status probe failed: {}", e);
+                None
+            }
+        }
+    }
+
+    fn tx_status(&self) -> TxStatus {
+        self.tx.lock().map(|t| *t).unwrap_or_default()
+    }
+
+    fn set_tx_status(&self, status: TxStatus) {
+        if let Ok(mut tx) = self.tx.lock() {
+            *tx = status;
+        }
+    }
+
     fn drain_notices(&self) {
         if let Ok(mut buffer) = self.notices.lock() {
             *buffer = NoticeBuffer::default();

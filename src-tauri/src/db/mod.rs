@@ -70,7 +70,13 @@ pub trait DatabaseBackend: Send + Sync {
     ) -> Result<MultiQueryResult, DbError>;
 
     /// Zamyka sesje karty (np. po zamknieciu karty). Brak sesji = no-op.
+    /// Otwarta transakcja jest wycofywana przez serwer (zerwane polaczenie / reset w puli).
     async fn close_session(&self, query_id: &str);
+
+    /// COMMIT albo ROLLBACK otwartej transakcji w sesji karty (MSSQL: wszystkich poziomow
+    /// zagniezdzenia). Zwraca stan po operacji (takze po bledzie serwera). Brak sesji = `Idle`.
+    /// `Err` tylko dla bledu polaczenia — wtedy wynik COMMIT jest nieznany.
+    async fn end_transaction(&self, query_id: &str, commit: bool) -> Result<EndTransactionResult, DbError>;
 
     async fn cancel_query(&self, query_id: &str) -> Result<(), DbError>;
 

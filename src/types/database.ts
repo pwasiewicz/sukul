@@ -19,6 +19,17 @@ export interface MultiQueryResult {
   messages?: QueryMessage[];
   /** Blad serwera, na ktorym skonczylo sie wykonanie — wyniki sprzed niego sa w `results` */
   error?: DbError | null;
+  /** Stan transakcji sesji karty po wykonaniu; null = nieznany */
+  transaction?: TxStatus | null;
+}
+
+/** Stan transakcji sesji karty: idle = autocommit, active = otwarta, failed = po bledzie (tylko ROLLBACK) */
+export type TxStatus = "idle" | "active" | "failed";
+
+/** Wynik COMMIT/ROLLBACK: stan po operacji takze przy bledzie serwera (np. odroczony FK przy COMMIT) */
+export interface EndTransactionResult {
+  status: TxStatus;
+  error?: DbError | null;
 }
 
 export type QueryMessageKind = "info" | "warning" | "error" | "rows";
@@ -197,6 +208,8 @@ export interface EditorTab {
   isExecuting: boolean;
   isLargeFile: boolean;
   useTextarea: boolean;
+  /** Stan transakcji sesji karty — wazny tylko dla polaczenia `connectionId` (po rozlaczeniu sesji nie ma) */
+  tx?: { status: TxStatus; connectionId: string };
 }
 
 // Tree types

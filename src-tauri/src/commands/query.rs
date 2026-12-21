@@ -1,6 +1,6 @@
 use tauri::State;
 
-use crate::db::types::{effective_max_rows, DbError, ExplainResult, MultiQueryResult};
+use crate::db::types::{effective_max_rows, DbError, ExplainResult, EndTransactionResult, MultiQueryResult};
 use crate::state::AppState;
 
 #[tauri::command]
@@ -71,4 +71,22 @@ pub async fn close_query_session(
         backend.close_session(&query_id).await;
     }
     Ok(())
+}
+
+/// COMMIT / ROLLBACK otwartej transakcji w sesji karty. Zwraca stan transakcji po operacji.
+#[tauri::command]
+pub async fn end_transaction(
+    connection_id: String,
+    query_id: String,
+    commit: bool,
+    state: State<'_, AppState>,
+) -> Result<EndTransactionResult, DbError> {
+    let backend = state
+        .connections
+        .lock()
+        .await
+        .get(&connection_id)
+        .cloned()
+        .ok_or_else(|| DbError::from(format!("No connection found with id: {}", connection_id)))?;
+    backend.end_transaction(&query_id, commit).await
 }

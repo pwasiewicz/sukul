@@ -207,6 +207,23 @@ fn is_connection_error(e: &tiberius::error::Error) -> bool {
     !matches!(e, tiberius::error::Error::Server(_))
 }
 
+/// Stan transakcji sesji: @@TRANCOUNT (takze IMPLICIT_TRANSACTIONS) i XACT_STATE() = -1
+/// (transakcja niezatwierdzalna po bledzie — zostaje tylko ROLLBACK).
+async fn probe_tx(client: &mut MssqlClient) -> Result<TxStatus, tiberius::error::Error> {
+    let row = client
+        .query("SELECT CAST(@@TRANCOUNT AS int), CAST(XACT_STATE() AS int)", &[])
+        .await?
+        .into_row()
+        .await?;
+    let get = |row: &Row, i: usize| row.try_get::<i32, _>(i).ok().flatten().unwrap_or(0);
+    let (count, state) = row.map(|r| (get(&r, 0), get(&r, 1))).unwrap_or((0, 0));
+    Ok(match state {
+        -1 => TxStatus::Failed,
+        _ if count > 0 => TxStatus::Active,
+        _ => TxStatus::Idle,
+    })
+}
+
 #[async_trait]
 impl DatabaseBackend for MssqlBackend {
     async fn test_connection(connection_string: &str) -> Result<(), DbError>
@@ -250,6 +267,54 @@ impl DatabaseBackend for MssqlBackend {
 
     async fn close_session(&self, query_id: &str) {
         self.sessions.lock().await.remove(query_id);
+    }
+
+    async fn end_transaction(&self, query_id: &str, commit: bool) -> Result<EndTransactionResult, DbError> {
+        let idle = Ok(EndTransactionResult::ok(TxStatus::Idle));
+        let session = self.sessions.lock().await.get(query_id).cloned();
+        let Some(session) = session else { return idle };
+        let mut slot = session.conn.lock().await;
+        // Po KILL / zerwaniu transakcji juz nie ma (serwer ja wycofal)
+        if session.needs_reconnect.load(Ordering::Relaxed) {
+            return idle;
+        }
+        let Some(conn) = slot.as_mut() else { return idle };
+        let client = &mut conn.client;
+
+        if commit && matches!(probe_tx(client).await, Ok(TxStatus::Failed)) {
+            return Ok(EndTransactionResult {
+                status: TxStatus::Failed,
+                error: Some(DbError::from(
+                    "The transaction is uncommittable (XACT_STATE() = -1) after an error. Roll it back.".to_string(),
+                )),
+            });
+        }
+        // COMMIT zdejmuje jeden poziom zagniezdzenia — zatwierdzamy wszystkie (jak przy zamykaniu
+        // karty w SSMS). Warunek XACT_STATE() chroni przed petla, gdyby COMMIT nie przeszedl
+        let sql = if commit {
+            "WHILE @@TRANCOUNT > 0 AND XACT_STATE() = 1 COMMIT TRANSACTION"
+        } else {
+            "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"
+        };
+        let error = match client.execute(sql, &[]).await {
+            Ok(_) => None,
+            Err(e) if is_connection_error(&e) => {
+                // Wynik COMMIT nieznany; sesja i tak do odtworzenia
+                session.needs_reconnect.store(true, Ordering::Relaxed);
+                return Err(map_tiberius_error(e));
+            }
+            Err(e) => Some(map_tiberius_error(e)),
+        };
+        let status = match probe_tx(client).await {
+            Ok(status) => status,
+            Err(e) => {
+                if is_connection_error(&e) {
+                    session.needs_reconnect.store(true, Ordering::Relaxed);
+                }
+                TxStatus::Idle
+            }
+        };
+        Ok(EndTransactionResult { status, error })
     }
 
     async fn execute_query(
@@ -379,11 +444,29 @@ impl DatabaseBackend for MssqlBackend {
             }
         };
 
+        // Po bledzie krytycznym polaczenie jest zamykane, a z nim transakcja
+        let transaction = if session.needs_reconnect.load(Ordering::Relaxed) {
+            Some(TxStatus::Idle)
+        } else {
+            match probe_tx(client).await {
+                Ok(status) => Some(status),
+                Err(e) if is_connection_error(&e) => {
+                    session.needs_reconnect.store(true, Ordering::Relaxed);
+                    Some(TxStatus::Idle)
+                }
+                Err(e) => {
+                    log::warn!("MSSQL transaction status probe failed: {}", e);
+                    None
+                }
+            }
+        };
+
         Ok(MultiQueryResult {
             results,
             total_execution_time_ms: start.elapsed().as_millis() as u64,
             messages,
             error,
+            transaction,
         })
     }
 

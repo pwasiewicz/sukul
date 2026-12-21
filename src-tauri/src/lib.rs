@@ -29,6 +29,7 @@ pub fn run() {
             commands::query::execute_query,
             commands::query::cancel_query,
             commands::query::close_query_session,
+            commands::query::end_transaction,
             commands::query::explain_query,
             commands::schema::get_databases,
             commands::schema::get_schemas,

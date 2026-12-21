@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   Workspace,
   MultiQueryResult,
+  EndTransactionResult,
   ExplainResult,
   TableInfo,
   TableChildKind,
@@ -73,6 +74,15 @@ export async function executeQuery(
 /** Zamyka dedykowana sesje DB karty (wolane przy zamknieciu karty). */
 export async function closeQuerySession(connectionId: string, queryId: string): Promise<void> {
   await invoke("close_query_session", { connectionId, queryId });
+}
+
+/** COMMIT / ROLLBACK otwartej transakcji w sesji karty; zwraca stan po operacji. */
+export async function endTransaction(
+  connectionId: string,
+  queryId: string,
+  commit: boolean
+): Promise<EndTransactionResult> {
+  return invoke<EndTransactionResult>("end_transaction", { connectionId, queryId, commit });
 }
 
 export async function cancelQuery(connectionId: string, queryId: string): Promise<void> {
