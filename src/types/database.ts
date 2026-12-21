@@ -258,15 +258,18 @@ export interface DbTreeNode {
 
 // Security: konta i role (folder Security w drzewie, okno wlasciwosci)
 
+/** Folder pod Security; foldery bazy (SQL Server) niosa baze. */
 export type SecurityFolder =
-  | "logins"
-  | "server_roles"
-  | "db_users"
-  | "db_roles"
-  | "login_roles"
-  | "group_roles"
-  | "users"
-  | "roles";
+  | { kind: "logins" }
+  | { kind: "server_roles" }
+  | { kind: "db_users"; database: string }
+  | { kind: "db_roles"; database: string }
+  | { kind: "login_roles" }
+  | { kind: "group_roles" }
+  | { kind: "users" }
+  | { kind: "roles" };
+
+export type SecurityFolderKind = SecurityFolder["kind"];
 
 export interface PrincipalItem {
   name: string;
@@ -282,8 +285,8 @@ export interface PrincipalItem {
 export interface PrincipalRef {
   folder: SecurityFolder;
   name: string | null;
+  /** MySQL: host konta */
   host: string | null;
-  database: string | null;
 }
 
 export interface MssqlMapping {
@@ -293,13 +296,13 @@ export interface MssqlMapping {
   roles: string[];
 }
 
+export type MssqlLoginType = "sql" | "windows" | "windows_group" | "other";
+
+/** Haslo nie jest czescia stanu (nie da sie go odczytac) — osobny parametr Apply. */
 export interface MssqlLogin {
   kind: "mssql_login";
   name: string;
-  /** "sql" | "windows" | "windows_group" | "other" */
-  login_type: string;
-  /** Nowe haslo; null = bez zmian */
-  password: string | null;
+  login_type: MssqlLoginType;
   must_change: boolean;
   check_policy: boolean;
   check_expiration: boolean;
@@ -318,12 +321,13 @@ export interface MssqlRole {
   members: string[];
 }
 
+export type MssqlUserType = "login" | "without_login" | "other";
+
 export interface MssqlDbUser {
   kind: "mssql_db_user";
   database: string;
   name: string;
-  /** "login" | "without_login" | "other" */
-  user_type: string;
+  user_type: MssqlUserType;
   login: string | null;
   default_schema: string | null;
   roles: string[];
@@ -345,7 +349,6 @@ export interface PgDatabaseAccess {
 export interface PgRole {
   kind: "pg_role";
   name: string;
-  password: string | null;
   can_login: boolean;
   superuser: boolean;
   create_db: boolean;
@@ -367,7 +370,10 @@ export interface MysqlRoleRef {
 }
 
 export interface MysqlSchemaAccess {
+  /** Nazwa bazy; przy `pattern` — wzorzec dokladnie jak w katalogu */
   database: string;
+  /** Wpis z `_`/`%` jako wzorcem (pasuje do wielu baz) */
+  pattern: boolean;
   privileges: string[];
 }
 
@@ -375,7 +381,6 @@ export interface MysqlAccount {
   kind: "mysql_account";
   name: string;
   host: string;
-  password: string | null;
   plugin: string | null;
   locked: boolean;
   is_role: boolean;
@@ -388,19 +393,29 @@ export interface MysqlAccount {
 
 export type Principal = MssqlLogin | MssqlRole | MssqlDbUser | PgRole | MysqlAccount;
 
-export interface SecurityOptions {
-  databases: string[];
-  roles: string[];
-  members: string[];
-  owners: string[];
-  logins: string[];
-  schemas: string[];
-  mapping_databases: { database: string; roles: string[] }[];
-  mysql_roles: MysqlRoleRef[];
-  global_privileges: string[];
-  schema_privileges: string[];
-  supports_roles: boolean;
-}
+/** Listy wyboru w oknie — wg rodzaju obiektu (`kind` jak w `Principal`). */
+export type SecurityOptions =
+  | {
+      kind: "mssql_login";
+      server_roles: string[];
+      databases: string[];
+      mapping_databases: { database: string; roles: string[] }[];
+    }
+  | { kind: "mssql_server_role"; members: string[] }
+  | { kind: "mssql_db_user"; roles: string[]; logins: string[]; schemas: string[] }
+  | { kind: "mssql_db_role"; members: string[]; owners: string[] }
+  | { kind: "pg_role"; roles: string[]; databases: string[] }
+  | {
+      kind: "mysql_account";
+      databases: string[];
+      roles: MysqlRoleRef[];
+      global_privileges: string[];
+      schema_privileges: string[];
+      supports_roles: boolean;
+    };
+
+/** Opcje dla danego rodzaju obiektu. */
+export type OptionsFor<K extends Principal["kind"]> = Extract<SecurityOptions, { kind: K }>;
 
 export interface PrincipalEditor {
   principal: Principal;

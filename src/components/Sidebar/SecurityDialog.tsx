@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
+import { ask } from "@tauri-apps/plugin-dialog";
 import type {
   MssqlDbUser,
   MssqlLogin,
@@ -6,6 +7,8 @@ import type {
   MssqlRole,
   MysqlAccount,
   MysqlRoleRef,
+  MysqlSchemaAccess,
+  OptionsFor,
   PgRole,
   Principal,
   PrincipalEditor,
@@ -14,6 +17,7 @@ import type {
 } from "../../types/database";
 import { securityApply, securityLoad, securityScript } from "../../api/tauri";
 import { formatError, normalizeError } from "../../utils/errors";
+import { folderDatabase, principalLabel } from "../../utils/principal";
 import { SearchIcon } from "../ui/Icons";
 
 interface SecurityDialogProps {
@@ -86,7 +90,7 @@ function pagesFor(p: Principal, options: SecurityOptions): Page[] {
         { id: "general", label: "General" },
         { id: "global", label: "Global Privileges" },
       ];
-      if (options.supports_roles) pages.push({ id: "roles", label: "Roles" });
+      if (options.kind === "mysql_account" && options.supports_roles) pages.push({ id: "roles", label: "Roles" });
       pages.push({ id: "schemas", label: "Schema Privileges" });
       return pages;
     }
@@ -147,24 +151,28 @@ export const SecurityDialog = memo(function SecurityDialog({
   const original = editor && !editor.is_new ? editor.principal : null;
   const pages = useMemo(() => (draft && editor ? pagesFor(draft, editor.options) : []), [draft, editor]);
 
-  /** Stan do wyslania: haslo z pol formularza; null = blad walidacji (komunikat ustawiony). */
-  const prepared = (): Principal | null => {
-    if (!draft) return null;
+  /**
+   * Nowe haslo z formularza (null = bez zmian; haslo nie jest czescia stanu obiektu).
+   * `undefined` = blad walidacji (komunikat ustawiony).
+   */
+  const newPassword = (): string | null | undefined => {
+    if (!draft) return undefined;
     if (password !== confirm) {
       setError("Passwords do not match.");
       setPage("general");
-      return null;
+      return undefined;
     }
-    return hasPassword(draft) ? ({ ...draft, password: password || null } as Principal) : draft;
+    return hasPassword(draft) && password ? password : null;
   };
 
   const runScript = async () => {
-    const p = prepared();
-    if (!p) return;
+    const pw = newPassword();
+    if (!draft || pw === undefined) return;
     setBusy("script");
     setError(null);
     try {
-      onOpenScript(await securityScript(original, p));
+      // Haslo nie opuszcza okna - skrypt dostaje maske
+      onOpenScript(await securityScript(original, draft, pw !== null));
     } catch (e) {
       setError(formatError(normalizeError(e, "Failed to generate script")));
       setBusy(null);
@@ -172,12 +180,19 @@ export const SecurityDialog = memo(function SecurityDialog({
   };
 
   const apply = async () => {
-    const p = prepared();
-    if (!p) return;
+    const pw = newPassword();
+    if (!draft || pw === undefined) return;
+    if (isProduction) {
+      const confirmed = await ask(`PRODUCTION connection.\n\nApply changes to "${draft.name}" on ${serverLabel}?`, {
+        title: "Apply changes",
+        kind: "warning",
+      });
+      if (!confirmed) return;
+    }
     setBusy("apply");
     setError(null);
     try {
-      await securityApply(connectionId, original, p);
+      await securityApply(connectionId, original, draft, pw);
       onSaved();
     } catch (e) {
       setError(formatError(normalizeError(e, "Failed to apply changes")));
@@ -190,7 +205,11 @@ export const SecurityDialog = memo(function SecurityDialog({
       ? `New ${kindLabel(draft)}`
       : `${kindLabel(draft)} Properties`
     : "Properties";
-  const subtitle = [serverLabel, target.database, editor && !editor.is_new ? principalLabel(target) : null]
+  const subtitle = [
+    serverLabel,
+    folderDatabase(target.folder),
+    editor && !editor.is_new ? principalLabel(target.name ?? "", target.host, target.folder.kind) : null,
+  ]
     .filter(Boolean)
     .join(" / ");
 
@@ -291,13 +310,6 @@ export const SecurityDialog = memo(function SecurityDialog({
   );
 });
 
-/** `user@host` dla kont MySQL, sama nazwa dla reszty (i rol MySQL z hostem %). */
-export function principalLabel(ref: { name: string | null; host: string | null; folder?: string }): string {
-  const name = ref.name ?? "";
-  if (!ref.host || (ref.folder === "roles" && ref.host === "%")) return name;
-  return `${name}@${ref.host}`;
-}
-
 interface PageProps {
   page: string;
   value: Principal;
@@ -313,23 +325,41 @@ interface PageProps {
 }
 
 function PageContent(props: PageProps) {
-  const { value } = props;
+  const { value, options } = props;
+  // Opcje sa tego samego rodzaju co obiekt (jeden odczyt z serwera)
+  if (options.kind !== value.kind) return null;
   switch (value.kind) {
     case "mssql_login":
-      return <MssqlLoginPage {...props} value={value} />;
+      return <MssqlLoginPage {...props} value={value} options={options as OptionsFor<"mssql_login">} />;
     case "mssql_server_role":
     case "mssql_db_role":
-      return <MssqlRolePage {...props} value={value} />;
+      return <MssqlRolePage {...props} value={value} options={options as OptionsFor<MssqlRole["kind"]>} />;
     case "mssql_db_user":
-      return <MssqlUserPage {...props} value={value} />;
+      return <MssqlUserPage {...props} value={value} options={options as OptionsFor<"mssql_db_user">} />;
     case "pg_role":
-      return <PgRolePage {...props} value={value} />;
+      return <PgRolePage {...props} value={value} options={options as OptionsFor<"pg_role">} />;
     case "mysql_account":
-      return <MysqlAccountPage {...props} value={value} />;
+      return <MysqlAccountPage {...props} value={value} options={options as OptionsFor<"mysql_account">} />;
   }
 }
 
-type TypedPageProps<T extends Principal> = Omit<PageProps, "value"> & { value: T };
+type TypedPageProps<T extends Principal> = Omit<PageProps, "value" | "options"> & {
+  value: T;
+  options: OptionsFor<T["kind"]>;
+};
+
+const LOGIN_TYPE_LABEL: Record<MssqlLogin["login_type"], string> = {
+  sql: "SQL Server",
+  windows: "Windows",
+  windows_group: "Windows group",
+  other: "Other (certificate, key or Entra ID)",
+};
+
+const USER_TYPE_LABEL: Record<MssqlDbUser["user_type"], string> = {
+  login: "Mapped to a login",
+  without_login: "Without login",
+  other: "Other (contained, certificate or key)",
+};
 
 // ---------------------------------------------------------------- SQL Server
 
@@ -361,12 +391,7 @@ function MssqlLoginPage({ page, value, isNew, original, options, onChange, ...pw
                 />
               </div>
             ) : (
-              <ReadOnly
-                text={
-                  { sql: "SQL Server", windows: "Windows", windows_group: "Windows group" }[value.login_type] ??
-                  "Other (certificate, key or Entra ID)"
-                }
-              />
+              <ReadOnly text={LOGIN_TYPE_LABEL[value.login_type]} />
             )}
           </Field>
           {sql && (
@@ -417,7 +442,7 @@ function MssqlLoginPage({ page, value, isNew, original, options, onChange, ...pw
       return (
         <Section title="Server roles" hint="public is granted to every login.">
           <CheckList
-            items={options.roles}
+            items={options.server_roles}
             selected={value.server_roles}
             onChange={(server_roles) => set({ server_roles })}
           />
@@ -541,6 +566,7 @@ function MssqlLoginPage({ page, value, isNew, original, options, onChange, ...pw
 
 function MssqlRolePage({ page, value, isNew, options, onChange }: TypedPageProps<MssqlRole>) {
   const set = (patch: Partial<MssqlRole>) => onChange({ ...value, ...patch });
+  const owners = options.kind === "mssql_db_role" ? options.owners : [];
   const dbRole = value.kind === "mssql_db_role";
   if (page === "members") {
     return (
@@ -568,7 +594,7 @@ function MssqlRolePage({ page, value, isNew, options, onChange }: TypedPageProps
         <Field label="Owner">
           <Select
             value={value.owner ?? ""}
-            options={["", ...options.owners]}
+            options={["", ...owners]}
             labels={{ "": "(default: dbo)" }}
             onChange={(owner) => set({ owner: owner || null })}
           />
@@ -607,12 +633,7 @@ function MssqlUserPage({ page, value, isNew, options, onChange }: TypedPageProps
             />
           </div>
         ) : (
-          <ReadOnly
-            text={
-              { login: "Mapped to a login", without_login: "Without login" }[value.user_type] ??
-              "Other (contained, certificate or key)"
-            }
-          />
+          <ReadOnly text={USER_TYPE_LABEL[value.user_type]} />
         )}
       </Field>
       {value.user_type === "login" && (
@@ -800,9 +821,16 @@ function roleKey(r: MysqlRoleRef): string {
   return r.host && r.host !== "%" ? `${r.name}@${r.host}` : r.name;
 }
 
-function MysqlAccountPage({ page, value, isNew, options, onChange, ...pw }: TypedPageProps<MysqlAccount>) {
+/** Wpis Schema Privileges: zwykla baza albo wzorzec z katalogu (ten sam tekst = rozne wpisy). */
+type SchemaEntry = Pick<MysqlSchemaAccess, "database" | "pattern">;
+
+function schemaKey(e: SchemaEntry): string {
+  return `${e.pattern ? "p" : "d"}:${e.database}`;
+}
+
+function MysqlAccountPage({ page, value, isNew, original, options, onChange, ...pw }: TypedPageProps<MysqlAccount>) {
   const set = (patch: Partial<MysqlAccount>) => onChange({ ...value, ...patch });
-  const [selectedDb, setSelectedDb] = useState<string | null>(value.schemas[0]?.database ?? null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(value.schemas[0] ? schemaKey(value.schemas[0]) : null);
 
   switch (page) {
     case "general":
@@ -861,7 +889,7 @@ function MysqlAccountPage({ page, value, isNew, options, onChange, ...pw }: Type
       );
     }
     case "roles": {
-      const keys = options.mysql_roles.map(roleKey);
+      const keys = options.roles.map(roleKey);
       const selected = value.roles.map(roleKey);
       return (
         <Section title="Granted roles" hint="MySQL 8: granted roles are active only after SET DEFAULT ROLE / SET ROLE.">
@@ -872,7 +900,7 @@ function MysqlAccountPage({ page, value, isNew, options, onChange, ...pw }: Type
               set({
                 roles: next.map(
                   (k) =>
-                    options.mysql_roles.find((r) => roleKey(r) === k) ??
+                    options.roles.find((r) => roleKey(r) === k) ??
                     value.roles.find((r) => roleKey(r) === k) ?? { name: k, host: "%" }
                 ),
               })
@@ -883,29 +911,48 @@ function MysqlAccountPage({ page, value, isNew, options, onChange, ...pw }: Type
       );
     }
     case "schemas": {
-      const dbs = union(options.databases, value.schemas.map((s) => s.database));
-      const privileges = (db: string) => value.schemas.find((s) => s.database === db)?.privileges ?? [];
-      const setPrivileges = (db: string, list: string[]) => {
-        const rest = value.schemas.filter((s) => s.database !== db);
-        set({ schemas: list.length ? [...rest, { database: db, privileges: list }] : rest });
+      // Wzorce (np. app\_%) tylko z katalogu - zostaja na liscie takze po odznaczeniu
+      const originalSchemas = original?.kind === "mysql_account" ? original.schemas : [];
+      const entries: SchemaEntry[] = [
+        ...union(
+          options.databases,
+          value.schemas.filter((x) => !x.pattern).map((x) => x.database)
+        ).map((database) => ({ database, pattern: false })),
+      ];
+      for (const x of [...originalSchemas, ...value.schemas]) {
+        if (x.pattern && !entries.some((e) => schemaKey(e) === schemaKey(x))) {
+          entries.push({ database: x.database, pattern: true });
+        }
+      }
+      const find = (key: string) => value.schemas.find((x) => schemaKey(x) === key);
+      const privileges = (key: string) => find(key)?.privileges ?? [];
+      const setPrivileges = (entry: SchemaEntry, list: string[]) => {
+        const rest = value.schemas.filter((x) => schemaKey(x) !== schemaKey(entry));
+        set({ schemas: list.length ? [...rest, { ...entry, privileges: list }] : rest });
       };
-      const current = selectedDb ? privileges(selectedDb) : [];
+      const selected = entries.find((e) => schemaKey(e) === selectedKey) ?? null;
+      const current = selected ? privileges(schemaKey(selected)) : [];
       return (
         <div className="flex gap-3 h-full min-h-0">
           <div className="w-[200px] shrink-0 flex flex-col">
             <div className="text-[11px] text-text-muted mb-1.5">Databases</div>
             <div className="flex-1 min-h-0 overflow-auto border border-border rounded-md">
-              {dbs.map((db) => {
-                const n = privileges(db).length;
+              {entries.map((entry) => {
+                const key = schemaKey(entry);
+                const n = privileges(key).length;
                 return (
                   <button
-                    key={db}
-                    onClick={() => setSelectedDb(db)}
+                    key={key}
+                    onClick={() => setSelectedKey(key)}
+                    title={entry.pattern ? "Pattern: _ and % match any characters, so it may cover several databases" : undefined}
                     className={`w-full flex items-center gap-2 text-left text-xs px-2 py-1 cursor-pointer ${
-                      selectedDb === db ? "bg-accent/20" : "hover:bg-text-primary/5"
+                      selectedKey === key ? "bg-accent/20" : "hover:bg-text-primary/5"
                     }`}
                   >
-                    <span className={`truncate ${n ? "text-text-primary font-medium" : "text-text-secondary"}`}>{db}</span>
+                    <span className={`truncate ${n ? "text-text-primary font-medium" : "text-text-secondary"}`}>
+                      {entry.database}
+                    </span>
+                    {entry.pattern && <span className="shrink-0 text-[10px] text-warning">pattern</span>}
                     {n > 0 && <span className="ml-auto text-[10px] text-text-muted">{n}</span>}
                   </button>
                 );
@@ -913,22 +960,27 @@ function MysqlAccountPage({ page, value, isNew, options, onChange, ...pw }: Type
             </div>
           </div>
           <div className="flex-1 min-w-0">
-            {selectedDb ? (
+            {selected ? (
               <Section
-                title={`Privileges on ${selectedDb}.*`}
+                title={`Privileges on ${selected.database}.*`}
+                hint={
+                  selected.pattern
+                    ? "Pattern grant from the server: _ and % match any characters, so it covers every matching database."
+                    : undefined
+                }
                 actions={
                   <>
-                    <LinkButton onClick={() => setPrivileges(selectedDb, READ_PRIVILEGES)}>Read</LinkButton>
-                    <LinkButton onClick={() => setPrivileges(selectedDb, WRITE_PRIVILEGES)}>Read/Write</LinkButton>
-                    <LinkButton onClick={() => setPrivileges(selectedDb, options.schema_privileges)}>All</LinkButton>
-                    <LinkButton onClick={() => setPrivileges(selectedDb, [])}>None</LinkButton>
+                    <LinkButton onClick={() => setPrivileges(selected, READ_PRIVILEGES)}>Read</LinkButton>
+                    <LinkButton onClick={() => setPrivileges(selected, WRITE_PRIVILEGES)}>Read/Write</LinkButton>
+                    <LinkButton onClick={() => setPrivileges(selected, options.schema_privileges)}>All</LinkButton>
+                    <LinkButton onClick={() => setPrivileges(selected, [])}>None</LinkButton>
                   </>
                 }
               >
                 <PrivilegeGrid
                   items={union(options.schema_privileges, current)}
                   selected={current}
-                  onChange={(list) => setPrivileges(selectedDb, list)}
+                  onChange={(list) => setPrivileges(selected, list)}
                   columns={2}
                 />
               </Section>

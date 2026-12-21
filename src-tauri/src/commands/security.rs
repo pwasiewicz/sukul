@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
+use serde::Deserialize;
 use tauri::State;
 
 use crate::db::security::{
-    alter_statements, drop_statements, script_text, Principal, PrincipalEditor, PrincipalItem, PrincipalRef,
-    ScriptOpts, SecurityFolder,
+    alter_statements, drop_statements, script_text, PasswordChange, Principal, PrincipalEditor, PrincipalItem,
+    PrincipalRef, ScriptOpts, Secret, SecurityFolder,
 };
 use crate::db::types::DbError;
 use crate::db::DatabaseBackend;
@@ -24,10 +25,9 @@ async fn backend(state: &State<'_, AppState>, connection_id: &str) -> Result<Arc
 pub async fn security_list(
     connection_id: String,
     folder: SecurityFolder,
-    database: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<PrincipalItem>, DbError> {
-    backend(&state, &connection_id).await?.security_list(folder, database.as_deref()).await
+    backend(&state, &connection_id).await?.security().list(&folder).await
 }
 
 #[tauri::command]
@@ -36,23 +36,31 @@ pub async fn security_load(
     target: PrincipalRef,
     state: State<'_, AppState>,
 ) -> Result<PrincipalEditor, DbError> {
-    backend(&state, &connection_id).await?.security_load(&target).await
+    backend(&state, &connection_id).await?.security().load(&target).await
 }
 
-/// Skrypt zmian (hasla zamaskowane) - podglad i "Script" do nowej karty.
+/// Skrypt zmian - podglad i "Script" do nowej karty. Haslo nie przychodzi: `password_set`
+/// = w skrypcie maska w miejscu hasla.
 #[tauri::command]
-pub fn security_script(original: Option<Principal>, desired: Principal) -> Result<String, DbError> {
-    Ok(script_text(&alter_statements(original.as_ref(), &desired, &ScriptOpts::script())?))
+pub fn security_script(original: Option<Principal>, desired: Principal, password_set: bool) -> Result<String, DbError> {
+    let password = if password_set { PasswordChange::Masked } else { PasswordChange::Keep };
+    Ok(script_text(&alter_statements(original.as_ref(), &desired, password, &ScriptOpts::default())?))
 }
 
+/// `original` - stan z okna (do wykrycia zmian w miedzyczasie); `password` - nowe haslo.
 #[tauri::command]
 pub async fn security_apply(
     connection_id: String,
     original: Option<Principal>,
     desired: Principal,
+    password: Option<Secret>,
     state: State<'_, AppState>,
 ) -> Result<(), DbError> {
-    backend(&state, &connection_id).await?.security_apply(original.as_ref(), &desired).await
+    backend(&state, &connection_id)
+        .await?
+        .security()
+        .apply(original.as_ref(), &desired, password.as_ref())
+        .await
 }
 
 #[tauri::command]
@@ -61,24 +69,33 @@ pub async fn security_drop(
     target: PrincipalRef,
     state: State<'_, AppState>,
 ) -> Result<(), DbError> {
-    backend(&state, &connection_id).await?.security_drop(&target).await
+    backend(&state, &connection_id).await?.security().drop_principal(&target).await
 }
 
-/// Script as CREATE (z aktualnego stanu serwera, haslo zamaskowane) albo DROP.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalScriptAction {
+    Create,
+    Drop,
+}
+
+/// Script as CREATE (z aktualnego stanu serwera, haslo jako maska) albo DROP.
 #[tauri::command]
 pub async fn security_script_object(
     connection_id: String,
     target: PrincipalRef,
-    action: String,
+    action: PrincipalScriptAction,
     state: State<'_, AppState>,
 ) -> Result<String, DbError> {
-    let statements = match action.as_str() {
-        "create" => {
-            let editor = backend(&state, &connection_id).await?.security_load(&target).await?;
-            alter_statements(None, &editor.principal, &ScriptOpts::script())?
+    let statements = match action {
+        PrincipalScriptAction::Create => {
+            let editor = backend(&state, &connection_id).await?.security().load(&target).await?;
+            // Hasla nie da sie odczytac - maska tylko tam, gdzie CREATE bez hasla nie przejdzie
+            let password =
+                if editor.principal.requires_password() { PasswordChange::Masked } else { PasswordChange::Keep };
+            alter_statements(None, &editor.principal, password, &ScriptOpts::default())?
         }
-        "drop" => drop_statements(&target)?,
-        other => return Err(DbError::from(format!("Unknown script action: {other}"))),
+        PrincipalScriptAction::Drop => drop_statements(&target)?,
     };
     Ok(script_text(&statements))
 }

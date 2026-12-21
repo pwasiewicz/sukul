@@ -17,6 +17,8 @@ pub struct MysqlBackend {
     /// Dedykowane polaczenie per karta (USE, SET, zmienne sesji, transakcje).
     sessions: Mutex<HashMap<String, Arc<Mutex<Option<Conn>>>>>,
     running_connection_ids: Mutex<HashMap<String, u32>>,
+    /// Katalog kont tego serwera (kolumny mysql.user, tabele rol) - raz na polaczenie.
+    security_flavor: tokio::sync::OnceCell<security::Flavor>,
 }
 
 impl MysqlBackend {
@@ -70,6 +72,7 @@ impl DatabaseBackend for MysqlBackend {
             pool,
             sessions: Mutex::new(HashMap::new()),
             running_connection_ids: Mutex::new(HashMap::new()),
+            security_flavor: tokio::sync::OnceCell::new(),
         }))
     }
 
@@ -621,31 +624,8 @@ impl DatabaseBackend for MysqlBackend {
             err
         })
     }
-    async fn security_list(
-        &self,
-        folder: crate::db::security::SecurityFolder,
-        _database: Option<&str>,
-    ) -> Result<Vec<crate::db::security::PrincipalItem>, DbError> {
-        self.mysql_security_list(folder).await
-    }
-
-    async fn security_load(
-        &self,
-        target: &crate::db::security::PrincipalRef,
-    ) -> Result<crate::db::security::PrincipalEditor, DbError> {
-        self.mysql_security_load(target).await
-    }
-
-    async fn security_apply(
-        &self,
-        original: Option<&crate::db::security::Principal>,
-        desired: &crate::db::security::Principal,
-    ) -> Result<(), DbError> {
-        self.mysql_security_apply(original, desired).await
-    }
-
-    async fn security_drop(&self, target: &crate::db::security::PrincipalRef) -> Result<(), DbError> {
-        self.mysql_security_drop(target).await
+    fn security(&self) -> &dyn crate::db::security::SecurityAdmin {
+        self
     }
 }
 

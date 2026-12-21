@@ -98,29 +98,34 @@ export async function dropDatabase(connectionId: string, database: string, force
 
 // Security: konta i role
 
-export async function securityList(
-  connectionId: string,
-  folder: SecurityFolder,
-  database: string | null
-): Promise<PrincipalItem[]> {
-  return invoke<PrincipalItem[]>("security_list", { connectionId, folder, database });
+export async function securityList(connectionId: string, folder: SecurityFolder): Promise<PrincipalItem[]> {
+  return invoke<PrincipalItem[]>("security_list", { connectionId, folder });
 }
 
 export async function securityLoad(connectionId: string, target: PrincipalRef): Promise<PrincipalEditor> {
   return invoke<PrincipalEditor>("security_load", { connectionId, target });
 }
 
-/** Skrypt zmian `original` → `desired` (hasla zamaskowane). */
-export async function securityScript(original: Principal | null, desired: Principal): Promise<string> {
-  return invoke<string>("security_script", { original, desired });
+/** Skrypt zmian `original` → `desired`. Haslo nie jest wysylane: `passwordSet` = maska w skrypcie. */
+export async function securityScript(
+  original: Principal | null,
+  desired: Principal,
+  passwordSet: boolean
+): Promise<string> {
+  return invoke<string>("security_script", { original, desired, passwordSet });
 }
 
+/**
+ * Zmiany `original` → `desired`. `original` = stan z okna: serwer odmawia, gdy obiekt
+ * zmienil sie w miedzyczasie. `password` = nowe haslo (null = bez zmian).
+ */
 export async function securityApply(
   connectionId: string,
   original: Principal | null,
-  desired: Principal
+  desired: Principal,
+  password: string | null
 ): Promise<void> {
-  await invoke("security_apply", { connectionId, original, desired });
+  await invoke("security_apply", { connectionId, original, desired, password });
 }
 
 export async function securityDrop(connectionId: string, target: PrincipalRef): Promise<void> {

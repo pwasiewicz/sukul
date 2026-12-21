@@ -1,12 +1,18 @@
 //! Role PostgreSQL (folder Security: Login Roles / Group Roles). Role sa wspolne dla
 //! klastra - zapytania na puli metadanych (domyslna baza), zmiany w jednej transakcji.
+//!
+//! Haslo idzie do serwera jako weryfikator (SCRAM-SHA-256 albo MD5 wg `password_encryption`,
+//! jak `\password` w psql) - jawne haslo nie trafia do logu serwera (`log_statement`).
 
+use async_trait::async_trait;
 use futures_util::future::try_join5;
+use tokio_postgres::GenericClient;
 
 use super::{map_pool_error, map_query_error, PostgresBackend};
 use crate::db::security::{
-    alter_statements, drop_statements, failed_at, is_comment, PgDatabaseAccess, PgMembership, PgRole, Principal,
-    PrincipalEditor, PrincipalItem, PrincipalRef, ScriptOpts, SecurityFolder, SecurityOptions,
+    alter_statements, drop_statements, failed_at, verified_original, PasswordChange, PgDatabaseAccess, PgMembership,
+    PgRole, Principal, PrincipalEditor, PrincipalItem, PrincipalRef, ScriptOpts, Secret, SecurityAdmin,
+    SecurityFolder, SecurityOptions, Statement,
 };
 use crate::db::types::DbError;
 
@@ -35,16 +41,32 @@ const DATABASES_SQL: &str = "\
     WHERE u.rolname = $1 AND NOT d.datistemplate \
     ORDER BY 1";
 
-fn unsupported() -> DbError {
-    DbError::from("This folder is not available for PostgreSQL".to_string())
+const ENGINE: &str = "PostgreSQL";
+
+/// Weryfikator hasla tak, jak zapisalby go serwer (`password_encryption`); nieznana
+/// wartosc - haslo jawne (serwer sam je zaszyfruje).
+async fn encode_password<C: GenericClient>(client: &C, role: &str, password: &Secret) -> Result<Secret, DbError> {
+    let method: String = client
+        .query_one("SELECT current_setting('password_encryption')", &[])
+        .await
+        .map_err(map_query_error)?
+        .get(0);
+    let raw = password.expose().as_bytes();
+    Ok(match method.as_str() {
+        "scram-sha-256" => Secret::new(postgres_protocol::password::scram_sha_256(raw)),
+        // PG < 10: on = MD5; MD5 jest solone nazwa roli (po RENAME - nowa nazwa)
+        "md5" | "on" => Secret::new(postgres_protocol::password::md5(raw, role)),
+        _ => password.clone(),
+    })
 }
 
-impl PostgresBackend {
-    pub(super) async fn pg_security_list(&self, folder: SecurityFolder) -> Result<Vec<PrincipalItem>, DbError> {
+#[async_trait]
+impl SecurityAdmin for PostgresBackend {
+    async fn list(&self, folder: &SecurityFolder) -> Result<Vec<PrincipalItem>, DbError> {
         let login = match folder {
             SecurityFolder::LoginRoles => true,
             SecurityFolder::GroupRoles => false,
-            _ => return Err(unsupported()),
+            other => return Err(other.unsupported(ENGINE)),
         };
         let client = self.pool.get().await.map_err(map_pool_error)?;
         let rows = client
@@ -77,9 +99,9 @@ impl PostgresBackend {
             .collect())
     }
 
-    pub(super) async fn pg_security_load(&self, target: &PrincipalRef) -> Result<PrincipalEditor, DbError> {
+    async fn load(&self, target: &PrincipalRef) -> Result<PrincipalEditor, DbError> {
         if !matches!(target.folder, SecurityFolder::LoginRoles | SecurityFolder::GroupRoles) {
-            return Err(unsupported());
+            return Err(target.folder.unsupported(ENGINE));
         }
         let name = target.name.clone().unwrap_or_default();
         let client = self.pool.get().await.map_err(map_pool_error)?;
@@ -94,10 +116,9 @@ impl PostgresBackend {
         .await
         .map_err(map_query_error)?;
 
-        let options = SecurityOptions {
+        let options = SecurityOptions::PgRole {
             roles: role_names.iter().map(|r| r.get(0)).collect(),
             databases: databases.iter().map(|r| r.get(0)).collect(),
-            ..Default::default()
         };
 
         let role = if target.name.is_none() {
@@ -128,7 +149,6 @@ impl PostgresBackend {
             }
             PgRole {
                 name: r.get(0),
-                password: None,
                 superuser: r.get(1),
                 inherit: r.get(2),
                 create_role: r.get(3),
@@ -149,31 +169,43 @@ impl PostgresBackend {
         Ok(PrincipalEditor { principal: Principal::PgRole(role), options, is_new: target.name.is_none() })
     }
 
-    /// Instrukcje w jednej transakcji - role i GRANT-y w PG sa transakcyjne.
-    async fn pg_security_run(&self, statements: &[String]) -> Result<(), DbError> {
-        if statements.is_empty() {
-            return Ok(());
-        }
-        let mut client = self.pool.get().await.map_err(map_pool_error)?;
-        let tx = client.transaction().await.map_err(map_query_error)?;
-        for stmt in statements.iter().filter(|s| !is_comment(s)) {
-            tx.batch_execute(stmt)
-                .await
-                .map_err(|e| failed_at(map_query_error(e), stmt, 0, true))?;
-        }
-        tx.commit().await.map_err(map_query_error)
-    }
-
-    pub(super) async fn pg_security_apply(
+    async fn apply(
         &self,
         original: Option<&Principal>,
         desired: &Principal,
+        password: Option<&Secret>,
     ) -> Result<(), DbError> {
-        let statements = alter_statements(original, desired, &ScriptOpts::default())?;
-        self.pg_security_run(&statements).await
+        let current = verified_original(self, original).await?;
+        let mut client = self.pool.get().await.map_err(map_pool_error)?;
+        let encoded = match (desired, PasswordChange::from_option(password)) {
+            (Principal::PgRole(role), PasswordChange::Set(pw)) => Some(encode_password(&**client, &role.name, pw).await?),
+            _ => None,
+        };
+        let statements = alter_statements(
+            current.as_ref(),
+            desired,
+            PasswordChange::from_option(encoded.as_ref()),
+            &ScriptOpts::default(),
+        )?;
+        run_in_transaction(&mut client, &statements).await
     }
 
-    pub(super) async fn pg_security_drop(&self, target: &PrincipalRef) -> Result<(), DbError> {
-        self.pg_security_run(&drop_statements(target)?).await
+    async fn drop_principal(&self, target: &PrincipalRef) -> Result<(), DbError> {
+        let mut client = self.pool.get().await.map_err(map_pool_error)?;
+        run_in_transaction(&mut client, &drop_statements(target)?).await
     }
+}
+
+/// Instrukcje w jednej transakcji - role i GRANT-y w PG sa transakcyjne.
+async fn run_in_transaction(client: &mut deadpool_postgres::Object, statements: &[Statement]) -> Result<(), DbError> {
+    if statements.is_empty() {
+        return Ok(());
+    }
+    let tx = client.transaction().await.map_err(map_query_error)?;
+    for stmt in statements.iter().filter(|s| !s.is_comment()) {
+        tx.batch_execute(stmt.sql())
+            .await
+            .map_err(|e| failed_at(map_query_error(e), stmt, 0, true))?;
+    }
+    tx.commit().await.map_err(map_query_error)
 }

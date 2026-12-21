@@ -25,9 +25,6 @@ import {
 } from "../ui/Icons";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import type {
-  DatabaseEngine,
-  PrincipalRef,
-  SecurityFolder,
   Workspace,
   WorkspaceItem,
   SavedConnectionConfig,
@@ -51,104 +48,20 @@ import {
   importDbeaver,
   scriptObject,
   scriptTableChild,
-  securityDrop,
   securityList,
-  securityScriptObject,
   type ChildScriptAction,
   type ScriptAction,
 } from "../../api/tauri";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
 import { DropDatabaseDialog } from "./DropDatabaseDialog";
 import { invalidateSchemaCache } from "../Editor/schemaMetadata";
+import { principalNodes, securityCategory, useSecurityTree } from "./useSecurityTree";
+import { databaseSecurity, ROLE_FOLDERS, SERVER_SECURITY } from "../../utils/principal";
 
 // Okno restore (z przegladarka plikow serwera) ladowane dopiero przy otwarciu
 const RestoreDatabaseDialog = lazy(() =>
   import("./RestoreDatabaseDialog").then((m) => ({ default: m.RestoreDatabaseDialog }))
 );
-
-// Okno wlasciwosci konta/roli
-const SecurityDialog = lazy(() =>
-  import("./SecurityDialog").then((m) => ({ default: m.SecurityDialog }))
-);
-
-interface SecurityTarget {
-  connectionId: string;
-  workspaceId: string;
-  serverLabel: string;
-  target: PrincipalRef;
-  /** Folder do przeladowania po zapisie */
-  folderNode: DbTreeNode;
-}
-
-/** Foldery Security pod serwerem (jak w SSMS / pgAdmin). */
-const SERVER_SECURITY: Record<DatabaseEngine, [SecurityFolder, string][]> = {
-  mssql: [
-    ["logins", "Logins"],
-    ["server_roles", "Server Roles"],
-  ],
-  postgres: [
-    ["login_roles", "Login Roles"],
-    ["group_roles", "Group Roles"],
-  ],
-  mysql: [
-    ["users", "Users"],
-    ["roles", "Roles"],
-  ],
-};
-
-/** Foldery Security pod baza (tylko SQL Server — w PG i MySQL konta sa serwerowe). */
-const DATABASE_SECURITY: [SecurityFolder, string][] = [
-  ["db_users", "Users"],
-  ["db_roles", "Roles"],
-];
-
-const NEW_PRINCIPAL_LABEL: Record<SecurityFolder, string> = {
-  logins: "New Login...",
-  server_roles: "New Server Role...",
-  db_users: "New User...",
-  db_roles: "New Role...",
-  login_roles: "New Login Role...",
-  group_roles: "New Group Role...",
-  users: "New User...",
-  roles: "New Role...",
-};
-
-const ROLE_FOLDERS: SecurityFolder[] = ["server_roles", "db_roles", "group_roles", "roles"];
-
-/** Kategoria "Security" z folderami (te laduja wpisy leniwie). */
-function securityCategory(
-  idPrefix: string,
-  folders: [SecurityFolder, string][],
-  meta: NonNullable<DbTreeNode["meta"]>
-): DbTreeNode {
-  return {
-    id: `sec-${idPrefix}`,
-    name: "Security",
-    type: "category",
-    meta: { ...meta, hideCount: true },
-    children: folders.map(([folder, label]) => ({
-      id: `secf-${idPrefix}-${folder}`,
-      name: label,
-      type: "security" as const,
-      children: [],
-      meta: { ...meta, security: folder },
-    })),
-  };
-}
-
-/** Wskazanie konta/roli z wezla (folder = nowy obiekt). */
-function principalRef(node: DbTreeNode): PrincipalRef | null {
-  const folder = node.meta?.security;
-  if (!folder) return null;
-  const p = node.type === "principal" ? node.meta?.principal : undefined;
-  return { folder, name: p?.name ?? null, host: p?.host ?? null, database: node.meta?.database ?? null };
-}
-
-/** `user@host` dla kont MySQL (rola z hostem % — sama nazwa). */
-function principalLabel(name: string, host: string | null, folder: SecurityFolder): string {
-  if (!host || (folder === "roles" && host === "%")) return name;
-  return `${name}@${host}`;
-}
 
 interface RestoreTarget {
   connectionId: string;
@@ -378,9 +291,24 @@ export const DatabaseTree = memo(function DatabaseTree({
   const scriptingRef = useRef<Set<string>>(new Set());
   /** Te same wezly jako stan — etykieta "Scripting…" na wierszu (wolny serwer = kilka sekund). */
   const [scriptingNodes, setScriptingNodes] = useState<Set<string>>(new Set());
+  const beginScripting = useCallback((id: string) => {
+    if (scriptingRef.current.has(id)) return false;
+    scriptingRef.current.add(id);
+    setScriptingNodes((prev) => new Set(prev).add(id));
+    return true;
+  }, []);
+  const endScripting = useCallback((id: string) => {
+    scriptingRef.current.delete(id);
+    setScriptingNodes((prev) => {
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  }, []);
+  /** Zaladowane foldery Security (takze puste) - do przeladowania po zmianie kont */
+  const loadedSecurityRef = useRef<Set<string>>(new Set());
   const [dropTarget, setDropTarget] = useState<DbTreeNode | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
-  const [securityTarget, setSecurityTarget] = useState<SecurityTarget | null>(null);
   // Ostatnio klikniety wiersz (podswietlenie + cel klawisza Delete)
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null); // folder id or "__root__"
@@ -657,7 +585,7 @@ export const DatabaseTree = memo(function DatabaseTree({
             if (engine === "mssql") {
               const db = node.meta!.database!;
               children.push(
-                securityCategory(`${wsId}-${db}`, DATABASE_SECURITY, {
+                securityCategory(`${wsId}-${db}`, databaseSecurity(db), {
                   connectionId: connId,
                   workspaceId: wsId,
                   engine,
@@ -669,24 +597,9 @@ export const DatabaseTree = memo(function DatabaseTree({
           }
           case "security": {
             const folder = node.meta!.security!;
-            const items = await runSilent("securityList", () =>
-              securityList(connId, folder, node.meta!.database ?? null)
-            );
-            children = items.map((p) => ({
-              id: `${node.id}/${p.name}@${p.host ?? ""}`,
-              name: principalLabel(p.name, p.host, folder),
-              type: "principal" as const,
-              meta: {
-                connectionId: connId,
-                workspaceId: wsId,
-                engine,
-                database: node.meta!.database,
-                security: folder,
-                principal: p,
-                parentId: node.id,
-                detail: p.detail ?? undefined,
-              },
-            }));
+            const items = await runSilent("securityList", () => securityList(connId, folder));
+            children = principalNodes(node, items);
+            loadedSecurityRef.current.add(node.id);
             break;
           }
           case "schema": {
@@ -882,9 +795,7 @@ export const DatabaseTree = memo(function DatabaseTree({
       const meta = node.meta;
       const child = meta?.child;
       if (!child || !meta.connectionId || !meta.workspaceId || !meta.database || !meta.schema || !meta.table) return;
-      if (scriptingRef.current.has(node.id)) return;
-      scriptingRef.current.add(node.id);
-      setScriptingNodes((prev) => new Set(prev).add(node.id));
+      if (!beginScripting(node.id)) return;
       try {
         const sql = await run("scriptTableChild", () =>
           scriptTableChild(meta.connectionId!, meta.database!, meta.schema!, meta.table!, child.kind, child.name, action)
@@ -893,136 +804,33 @@ export const DatabaseTree = memo(function DatabaseTree({
       } catch {
         // toast z useTauriCommand
       } finally {
-        scriptingRef.current.delete(node.id);
-        setScriptingNodes((prev) => {
-          const next = new Set(prev);
-          next.delete(node.id);
-          return next;
-        });
+        endScripting(node.id);
       }
     },
-    [onOpenScript, run]
+    [onOpenScript, run, beginScripting, endScripting]
   );
 
-  /** Folder Security wpisu (do przeladowania). */
-  const folderOf = (node: DbTreeNode): DbTreeNode => {
-    if (node.type === "security") return node;
-    const m = node.meta!;
-    return {
-      id: m.parentId!,
-      name: "",
-      type: "security",
-      children: [],
-      meta: {
-        connectionId: m.connectionId,
-        workspaceId: m.workspaceId,
-        engine: m.engine,
-        database: m.database,
-        security: m.security,
-      },
-    };
-  };
-
-  /**
-   * Po zmianie kont: folder i pozostale zaladowane foldery Security serwera
-   * (mapowanie loginu tworzy/usuwa uzytkownikow baz, nowa rola pojawia sie w innych listach).
-   */
-  const reloadSecurity = useCallback(
-    (folderNode: DbTreeNode) => {
-      const wsId = folderNode.meta?.workspaceId;
-      if (!wsId) return;
-      const loaded: DbTreeNode[] = [];
-      const walk = (list: DbTreeNode[]) => {
-        for (const n of list) {
-          if (n.type === "security") {
-            if (n.id !== folderNode.id && n.children?.length) loaded.push(n);
-          } else if (n.children) {
-            walk(n.children);
-          }
-        }
-      };
-      walk(dbChildrenRef.current.get(wsId) ?? []);
-      loadChildren(folderNode);
-      for (const n of loaded) loadChildren(n);
-    },
-    [loadChildren]
-  );
-
-  /** Okno wlasciwosci konta/roli; na folderze Security — nowy obiekt. */
-  const openSecurity = useCallback(
-    (node: DbTreeNode) => {
-      const meta = node.meta;
-      const target = principalRef(node);
-      if (!target || !meta?.connectionId || !meta.workspaceId) return;
-      const item = findWorkspaceItem(workspace.items, meta.workspaceId);
-      setSecurityTarget({
-        connectionId: meta.connectionId,
-        workspaceId: meta.workspaceId,
-        serverLabel: item?.kind === "Connection" ? item.config.display_name : "",
-        target,
-        folderNode: folderOf(node),
-      });
+  const isProductionConnection = useCallback(
+    (workspaceId: string | undefined) => {
+      if (!workspaceId) return false;
+      const item = findWorkspaceItem(workspace.items, workspaceId);
+      return item?.kind === "Connection" && item.config.color === "red";
     },
     [workspace.items]
   );
 
-  const dropPrincipal = useCallback(
-    async (node: DbTreeNode) => {
-      const meta = node.meta;
-      const target = principalRef(node);
-      if (!target?.name || !meta?.connectionId || !meta.workspaceId) return;
-      const notes: Partial<Record<SecurityFolder, string>> = {
-        logins: "Users mapped to this login in databases are not dropped.",
-        db_users: "Fails if the user owns a schema or other objects.",
-        login_roles: "Fails if the role owns objects or has privileges in any database.",
-        group_roles: "Fails if the role owns objects or has privileges in any database.",
-      };
-      const item = findWorkspaceItem(workspace.items, meta.workspaceId);
-      const production = item?.kind === "Connection" && item.config.color === "red" ? "PRODUCTION connection.\n\n" : "";
-      const note = notes[target.folder];
-      const confirmed = await ask(`${production}Drop "${node.name}"?${note ? `\n\n${note}` : ""}`, {
-        title: "Drop",
-        kind: "warning",
-      });
-      if (!confirmed) return;
-      try {
-        await run("securityDrop", () => securityDrop(meta.connectionId!, target));
-        showToast(`"${node.name}" dropped`, "success", 3000);
-        reloadSecurity(folderOf(node));
-      } catch {
-        // toast z useTauriCommand
-      }
-    },
-    [workspace.items, run, showToast, reloadSecurity]
-  );
-
-  /** Script as CREATE (aktualny stan z serwera) / DROP konta albo roli. */
-  const scriptPrincipal = useCallback(
-    async (node: DbTreeNode, action: "create" | "drop") => {
-      const meta = node.meta;
-      const target = principalRef(node);
-      if (!target || !meta?.connectionId || !meta.workspaceId) return;
-      if (scriptingRef.current.has(node.id)) return;
-      scriptingRef.current.add(node.id);
-      setScriptingNodes((prev) => new Set(prev).add(node.id));
-      try {
-        const sql = await run("securityScriptObject", () =>
-          securityScriptObject(meta.connectionId!, target, action)
-        );
-        onOpenScript(sql, meta.workspaceId, meta.database);
-      } catch {
-        // toast z useTauriCommand
-      } finally {
-        scriptingRef.current.delete(node.id);
-        setScriptingNodes((prev) => {
-          const next = new Set(prev);
-          next.delete(node.id);
-          return next;
-        });
-      }
-    },
-    [run, onOpenScript]
-  );
+  const { openSecurity, securityMenu, handleSecurityAction, securityDialog } = useSecurityTree({
+    workspace,
+    dbChildrenRef,
+    loadedFolders: loadedSecurityRef,
+    loadChildren,
+    run,
+    showToast,
+    onOpenScript,
+    isProductionConnection,
+    beginScripting,
+    endScripting,
+  });
 
   const handleContextMenu = useCallback((node: DbTreeNode | null, e: React.MouseEvent) => {
     e.preventDefault();
@@ -1086,18 +894,7 @@ export const DatabaseTree = memo(function DatabaseTree({
       const node = contextMenu?.node;
       setContextMenu(null);
 
-      if (action === "sec-open") {
-        if (node) openSecurity(node);
-        return;
-      }
-      if (action === "sec-drop") {
-        if (node) dropPrincipal(node);
-        return;
-      }
-      if (action.startsWith("secscript:")) {
-        if (node) scriptPrincipal(node, action.slice("secscript:".length) as "create" | "drop");
-        return;
-      }
+      if (handleSecurityAction(action, node)) return;
 
       if (action.startsWith("child:")) {
         if (node) openChildScript(node, action.slice("child:".length) as ChildScriptAction);
@@ -1107,10 +904,8 @@ export const DatabaseTree = memo(function DatabaseTree({
       if (action.startsWith("script:")) {
         const meta = node?.meta;
         if (!node || !meta?.connectionId || !meta.workspaceId || !meta.database) return;
-        if (scriptingRef.current.has(node.id)) return;
-        scriptingRef.current.add(node.id);
         // Spinner na wierszu: na MSSQL skrypt moze czekac w kolejce za ladowaniem podpowiedzi
-        setScriptingNodes((prev) => new Set(prev).add(node.id));
+        if (!beginScripting(node.id)) return;
         try {
           const sql = await run("scriptObject", () =>
             scriptObject(
@@ -1126,12 +921,7 @@ export const DatabaseTree = memo(function DatabaseTree({
         } catch {
           // toast z useTauriCommand
         } finally {
-          scriptingRef.current.delete(node.id);
-          setScriptingNodes((prev) => {
-            const next = new Set(prev);
-            next.delete(node.id);
-            return next;
-          });
+          endScripting(node.id);
         }
         return;
       }
@@ -1293,9 +1083,9 @@ export const DatabaseTree = memo(function DatabaseTree({
       onTableSelect,
       onOpenScript,
       openChildScript,
-      openSecurity,
-      dropPrincipal,
-      scriptPrincipal,
+      handleSecurityAction,
+      beginScripting,
+      endScripting,
       workspace,
       run,
       runSilent,
@@ -1304,23 +1094,6 @@ export const DatabaseTree = memo(function DatabaseTree({
   );
 
   const closeDropDialog = useCallback(() => setDropTarget(null), []);
-  const closeSecurityDialog = useCallback(() => setSecurityTarget(null), []);
-
-  const handleSecuritySaved = useCallback(() => {
-    if (!securityTarget) return;
-    reloadSecurity(securityTarget.folderNode);
-    showToast("Changes applied", "success", 2500);
-    setSecurityTarget(null);
-  }, [securityTarget, reloadSecurity, showToast]);
-
-  const openSecurityScript = useCallback(
-    (sql: string) => {
-      if (!securityTarget) return;
-      onOpenScript(sql, securityTarget.workspaceId, securityTarget.target.database ?? undefined);
-      setSecurityTarget(null);
-    },
-    [securityTarget, onOpenScript]
-  );
   const closeRestoreDialog = useCallback(() => setRestoreTarget(null), []);
 
   /** Po restore: nowa/nadpisana baza w drzewie i w podpowiedziach. */
@@ -1358,12 +1131,6 @@ export const DatabaseTree = memo(function DatabaseTree({
     () => (activeNodeId ? rows.find((r) => r.node.id === activeNodeId)?.node : undefined),
     [rows, activeNodeId]
   );
-
-  const isProductionConnection = (workspaceId: string | undefined) => {
-    if (!workspaceId) return false;
-    const item = findWorkspaceItem(workspace.items, workspaceId);
-    return item?.kind === "Connection" && item.config.color === "red";
-  };
 
   const handleTreeKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -1454,24 +1221,8 @@ export const DatabaseTree = memo(function DatabaseTree({
       items.push({ label: "Copy name", action: "copy-name" });
     } else if (node.type === "schema") {
       items.push({ label: "Refresh", action: "refresh" });
-    } else if (node.type === "security" && node.meta?.security) {
-      items.push({ label: NEW_PRINCIPAL_LABEL[node.meta.security], action: "sec-open" });
-      items.push({ label: "Refresh", action: "refresh", separator: true });
-    } else if (node.type === "principal") {
-      const builtin = !!node.meta?.principal?.builtin;
-      items.push({ label: "Properties...", action: "sec-open" });
-      items.push({
-        label: "Script as",
-        action: "secscript-menu",
-        children: builtin
-          ? [{ label: "CREATE", action: "secscript:create" }]
-          : [
-              { label: "CREATE", action: "secscript:create" },
-              { label: "DROP", action: "secscript:drop" },
-            ],
-      });
-      items.push({ label: "Copy name", action: "copy-name", separator: true });
-      if (!builtin) items.push({ label: "Drop...", action: "sec-drop", separator: true });
+    } else {
+      items.push(...(securityMenu(node) ?? []));
     }
 
     if (items.length === 0) return null;
@@ -1644,19 +1395,7 @@ export const DatabaseTree = memo(function DatabaseTree({
           onClose={closeDropDialog}
         />
       )}
-      {securityTarget && (
-        <Suspense fallback={null}>
-          <SecurityDialog
-            connectionId={securityTarget.connectionId}
-            serverLabel={securityTarget.serverLabel}
-            target={securityTarget.target}
-            isProduction={isProductionConnection(securityTarget.workspaceId)}
-            onSaved={handleSecuritySaved}
-            onOpenScript={openSecurityScript}
-            onClose={closeSecurityDialog}
-          />
-        </Suspense>
-      )}
+      {securityDialog}
       {restoreTarget && (
         <Suspense fallback={null}>
           <RestoreDatabaseDialog
@@ -1695,7 +1434,7 @@ function NodeIcon({ node }: { node: DbTreeNode }) {
       return <FolderIcon size={14} className="text-text-muted shrink-0" />;
     case "principal": {
       const dim = node.meta?.principal?.disabled ? " opacity-50" : "";
-      return node.meta?.security && ROLE_FOLDERS.includes(node.meta.security)
+      return node.meta?.security && ROLE_FOLDERS.includes(node.meta.security.kind)
         ? <UsersIcon size={14} className={`text-success shrink-0${dim}`} />
         : <UserIcon size={14} className={`text-accent shrink-0${dim}`} />;
     }

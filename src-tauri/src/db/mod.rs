@@ -5,7 +5,7 @@ pub mod security;
 pub mod types;
 
 use async_trait::async_trait;
-use security::{Principal, PrincipalEditor, PrincipalItem, PrincipalRef, SecurityFolder};
+use security::SecurityAdmin;
 use types::*;
 
 /// Sklada wiersze "jedna para kolumn na wiersz" (posortowane po kluczu) w klucze obce.
@@ -162,18 +162,6 @@ pub trait DatabaseBackend: Send + Sync {
     /// sa zwalniane w obu trybach.
     async fn drop_database(&self, database: &str, force: bool) -> Result<(), DbError>;
 
-    /// Konta/role w folderze Security (`database` - foldery bazy MSSQL).
-    async fn security_list(
-        &self,
-        folder: SecurityFolder,
-        database: Option<&str>,
-    ) -> Result<Vec<PrincipalItem>, DbError>;
-
-    /// Stan konta/roli do okna wlasciwosci z listami wyboru (`name = None` - nowy obiekt).
-    async fn security_load(&self, target: &PrincipalRef) -> Result<PrincipalEditor, DbError>;
-
-    /// Wykonuje zmiany `original` → `desired` (`security::alter_statements`).
-    async fn security_apply(&self, original: Option<&Principal>, desired: &Principal) -> Result<(), DbError>;
-
-    async fn security_drop(&self, target: &PrincipalRef) -> Result<(), DbError>;
+    /// Konta i role (folder Security w drzewie).
+    fn security(&self) -> &dyn SecurityAdmin;
 }

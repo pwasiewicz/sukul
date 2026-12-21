@@ -25,6 +25,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-chrono-0_4", "with-uuid-1"] }
+# Weryfikatory hasel (SCRAM-SHA-256 / MD5) liczone po stronie klienta - haslo nie trafia do logu serwera
+postgres-protocol = "0.6"
 deadpool-postgres = "0.15"
 postgres-types = { version = "0.2", features = ["derive"] }
 async-trait = "0.1"

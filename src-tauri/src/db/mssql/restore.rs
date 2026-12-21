@@ -202,7 +202,7 @@ fn parent_dir(path: &str) -> Option<String> {
 
 /// Zapytanie z limitem czasu (blad = przekroczenie). Polaczenie po przekroczeniu jest
 /// w nieznanym stanie - wolajacy je porzuca.
-async fn with_timeout<T>(
+pub(super) async fn with_timeout<T>(
     limit: Duration,
     what: &str,
     fut: impl std::future::Future<Output = Result<T, tiberius::error::Error>>,
