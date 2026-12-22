@@ -67,6 +67,18 @@ const RestoreDatabaseDialog = lazy(() =>
   import("./RestoreDatabaseDialog").then((m) => ({ default: m.RestoreDatabaseDialog }))
 );
 
+// Backup PostgreSQL (pg_dump) — tez dopiero przy otwarciu
+const BackupDatabaseDialog = lazy(() =>
+  import("./BackupDatabaseDialog").then((m) => ({ default: m.BackupDatabaseDialog }))
+);
+
+interface BackupTarget {
+  connectionId: string;
+  workspaceId: string;
+  serverLabel: string;
+  database: string;
+}
+
 interface RestoreTarget {
   connectionId: string;
   workspaceId: string;
@@ -313,6 +325,7 @@ export const DatabaseTree = memo(function DatabaseTree({
   const loadedSecurityRef = useRef<Set<string>>(new Set());
   const [dropTarget, setDropTarget] = useState<DbTreeNode | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
+  const [backupTarget, setBackupTarget] = useState<BackupTarget | null>(null);
   // Ostatnio klikniety wiersz (podswietlenie + cel klawisza Delete)
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
   // Edycja nazwy w wierszu (F2): stan do renderu, ref do synchronicznych sprawdzen
@@ -1175,6 +1188,18 @@ export const DatabaseTree = memo(function DatabaseTree({
           });
           break;
         }
+        case "backup-database": {
+          const meta = node?.meta;
+          if (!meta?.connectionId || !meta.workspaceId || !meta.database) return;
+          const item = findWorkspaceItem(workspace.items, meta.workspaceId);
+          setBackupTarget({
+            connectionId: meta.connectionId,
+            workspaceId: meta.workspaceId,
+            serverLabel: item?.kind === "Connection" ? item.config.display_name : meta.workspaceId,
+            database: meta.database,
+          });
+          break;
+        }
         case "import-dbeaver": {
           const targetId = node?.type === "folder" ? node.meta!.workspaceId! : null;
           try {
@@ -1232,6 +1257,7 @@ export const DatabaseTree = memo(function DatabaseTree({
 
   const closeDropDialog = useCallback(() => setDropTarget(null), []);
   const closeRestoreDialog = useCallback(() => setRestoreTarget(null), []);
+  const closeBackupDialog = useCallback(() => setBackupTarget(null), []);
 
   /** Po restore: nowa/nadpisana baza w drzewie i w podpowiedziach. */
   const handleRestored = useCallback(
@@ -1333,7 +1359,10 @@ export const DatabaseTree = memo(function DatabaseTree({
       if (node.meta?.engine === "mssql") {
         items.push({ label: "Restore Database...", action: "restore-database", separator: true });
       }
-      items.push({ label: "Drop Database...", action: "drop-database", separator: node.meta?.engine !== "mssql" });
+      if (node.meta?.engine === "postgres") {
+        items.push({ label: "Back Up Database...", action: "backup-database", separator: true });
+      }
+      items.push({ label: "Drop Database...", action: "drop-database", separator: node.meta?.engine === "mysql" });
     } else if (node.type === "table" || node.type === "view") {
       items.push({ label: "Select Top 1000 Rows", action: "select-top" });
       items.push(scriptAsMenu(node.type === "view"));
@@ -1526,6 +1555,17 @@ export const DatabaseTree = memo(function DatabaseTree({
         />
       )}
       {securityDialog}
+      {backupTarget && (
+        <Suspense fallback={null}>
+          <BackupDatabaseDialog
+            connectionId={backupTarget.connectionId}
+            workspaceId={backupTarget.workspaceId}
+            serverLabel={backupTarget.serverLabel}
+            database={backupTarget.database}
+            onClose={closeBackupDialog}
+          />
+        </Suspense>
+      )}
       {restoreTarget && (
         <Suspense fallback={null}>
           <RestoreDatabaseDialog

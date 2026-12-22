@@ -1,5 +1,6 @@
 mod commands;
 mod db;
+mod pg_dump;
 mod scriptgen;
 mod sqlgen;
 mod ssh_tunnel;
@@ -59,6 +60,11 @@ pub fn run() {
             commands::restore::restore_target_info,
             commands::restore::build_restore_script,
             commands::restore::restore_database,
+            commands::backup::pg_dump_tools,
+            commands::backup::pg_dump_probe,
+            commands::backup::pg_dump_info,
+            commands::backup::pg_dump_database,
+            commands::backup::cancel_pg_dump,
             commands::workspace::load_workspace,
             commands::workspace::save_workspace,
             commands::export::write_file,

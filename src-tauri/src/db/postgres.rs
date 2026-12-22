@@ -17,8 +17,11 @@ use super::progress::RowSink;
 use super::DatabaseBackend;
 
 mod details;
+mod dump;
 mod script;
 mod security;
+
+pub use dump::PgDumpInfo;
 
 /// Dedykowane polaczenie jednej karty edytora. Dzieki temu `SET`, tabele tymczasowe
 /// i otwarte transakcje zyja miedzy kolejnymi uruchomieniami w tej samej karcie
@@ -795,6 +798,10 @@ impl DatabaseBackend for PostgresBackend {
 
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
         format!("SELECT * FROM {}.{} LIMIT {};", quote_ident(schema), quote_ident(table), limit)
+    }
+
+    fn as_postgres(&self) -> Option<&PostgresBackend> {
+        Some(self)
     }
 
     fn engine(&self) -> DatabaseEngine {

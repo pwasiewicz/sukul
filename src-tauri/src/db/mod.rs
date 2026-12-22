@@ -171,6 +171,11 @@ pub trait DatabaseBackend: Send + Sync {
         None
     }
 
+    /// Dostep do funkcji tylko dla PostgreSQL (backup przez pg_dump).
+    fn as_postgres(&self) -> Option<&postgres::PostgresBackend> {
+        None
+    }
+
     /// Usuwa baze `database`. `force` = tryb wylaczny: najpierw zamyka wszystkie
     /// polaczenia do tej bazy (takze cudze), potem DROP. Bez `force` serwer odmowi
     /// (PG/MSSQL), jesli ktos jest polaczony. Wlasne polaczenia metadanych do tej bazy

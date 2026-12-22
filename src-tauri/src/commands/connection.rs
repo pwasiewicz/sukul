@@ -9,7 +9,7 @@ use crate::db::types::{DbError, SshTunnelConfig, DatabaseEngine};
 use crate::commands::workspace::split_ado_pairs;
 use crate::db::DatabaseBackend;
 use crate::ssh_tunnel::SshTunnel;
-use crate::state::AppState;
+use crate::state::{AppState, ConnectionSource};
 
 /// Startuje tunel SSH (jesli skonfigurowany) i zwraca connection string
 /// przepisany na lokalny koniec tunelu.
@@ -76,6 +76,11 @@ pub async fn connect(
     let backend: Arc<dyn DatabaseBackend> = connect_backend(&engine, &effective_cs).await?.into();
 
     state.connections.lock().await.insert(connection_id.clone(), backend);
+    state
+        .sources
+        .lock()
+        .await
+        .insert(connection_id.clone(), ConnectionSource { connection_string });
     if let Some(t) = tunnel {
         state.tunnels.lock().await.insert(connection_id.clone(), t);
     }
@@ -89,6 +94,7 @@ pub async fn disconnect(
     state: State<'_, AppState>,
 ) -> Result<(), DbError> {
     let backend = state.connections.lock().await.remove(&connection_id);
+    state.sources.lock().await.remove(&connection_id);
     let disconnect_result = match backend {
         Some(backend) => backend.disconnect().await,
         None => Ok(()),

@@ -27,6 +27,10 @@ import type {
   PrincipalRef,
   PrincipalEditor,
   Principal,
+  PgDumpTool,
+  PgDumpInfo,
+  PgDumpOptions,
+  PgDumpResult,
 } from "../types/database";
 import { getMaxRows } from "../utils/querySettings";
 
@@ -198,6 +202,38 @@ export async function buildRestoreScript(options: RestoreOptions): Promise<strin
 /** Postep: zdarzenie `restore-progress`; przerwanie: `cancelQuery(connectionId, restoreId)`. */
 export async function restoreDatabase(connectionId: string, restoreId: string, options: RestoreOptions): Promise<void> {
   await invoke("restore_database", { connectionId, restoreId, options });
+}
+
+// Backup PostgreSQL przez zewnetrzny pg_dump. Plik wynikowy jest lokalny.
+
+/** Znalezione binarki pg_dump, od najnowszej. */
+export async function pgDumpTools(): Promise<PgDumpTool[]> {
+  return invoke<PgDumpTool[]>("pg_dump_tools");
+}
+
+/** Sprawdza wskazany plik (czy to pg_dump, wersja). */
+export async function pgDumpProbe(path: string): Promise<PgDumpTool> {
+  return invoke<PgDumpTool>("pg_dump_probe", { path });
+}
+
+export async function pgDumpInfo(connectionId: string, database: string): Promise<PgDumpInfo> {
+  return invoke<PgDumpInfo>("pg_dump_info", { connectionId, database });
+}
+
+/** Postep: zdarzenie `pg-dump-progress`; przerwanie: `cancelPgDump(dumpId)`. */
+export async function pgDumpDatabase(
+  connectionId: string,
+  dumpId: string,
+  database: string,
+  toolPath: string,
+  outputPath: string,
+  options: PgDumpOptions
+): Promise<PgDumpResult> {
+  return invoke<PgDumpResult>("pg_dump_database", { connectionId, dumpId, database, toolPath, outputPath, options });
+}
+
+export async function cancelPgDump(dumpId: string): Promise<void> {
+  await invoke("cancel_pg_dump", { dumpId });
 }
 
 export async function getSchemas(connectionId: string, database: string): Promise<string[]> {
