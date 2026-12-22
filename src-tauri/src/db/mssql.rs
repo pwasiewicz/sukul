@@ -11,7 +11,7 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use super::rename::{self, NewDatabaseName};
 use super::types::*;
-use super::progress::QueryProgress;
+use super::progress::RowSink;
 use super::DatabaseBackend;
 
 mod details;
@@ -367,8 +367,7 @@ impl DatabaseBackend for MssqlBackend {
         query_id: &str,
         sql: &str,
         database: Option<&str>,
-        max_rows: usize,
-        progress: &QueryProgress,
+        sink: &RowSink<'_>,
     ) -> Result<MultiQueryResult, DbError> {
         let session = self.session(query_id).await;
         let mut slot = session.conn.lock().await;
@@ -436,15 +435,10 @@ impl DatabaseBackend for MssqlBackend {
                     }
                     QueryItem::Row(row) => {
                         let Some(current) = results.last_mut() else { continue };
-                        progress.add_row();
-                        if current.rows.len() >= max_rows {
-                            current.truncated = true;
-                            continue;
-                        }
                         let col_count = current.columns.len();
-                        current
-                            .rows
-                            .push((0..col_count).map(|i| mssql_value_to_json(&row, i)).collect());
+                        sink.accept(&mut current.rows, &mut current.truncated, || {
+                            (0..col_count).map(|i| mssql_value_to_json(&row, i)).collect()
+                        });
                         current.row_count = current.rows.len();
                     }
                 }

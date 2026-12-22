@@ -5,7 +5,7 @@ import { formatElapsed, useQueryProgress } from "../../utils/queryProgress";
  * Czas trwania i liczba odebranych wierszy zapytania karty, na zywo. Tyka wlasnym
  * interwalem — re-renderuje sie tylko ten element, nie rodzic. Nic nie trwa = nic.
  */
-export const QueryProgress = memo(function QueryProgress({
+export const QueryProgressLabel = memo(function QueryProgressLabel({
   tabId,
   className,
 }: {

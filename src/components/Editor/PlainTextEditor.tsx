@@ -4,6 +4,7 @@ import { EngineBadge } from "../ui/EngineBadge";
 import type { SqlEditorHandle } from "./SqlEditor";
 import { normalizeError } from "../../utils/errors";
 import { executeQuery } from "../../api/tauri";
+import { isQueryRunning } from "../../utils/queryProgress";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
 import { needsScaling, scaledWindow } from "../../utils/virtualScroll";
 
@@ -130,6 +131,7 @@ export const PlainTextEditor = memo(forwardRef<SqlEditorHandle, PlainTextEditorP
       if (!queryText) return;
 
       const tabId = queryId;
+      if (isQueryRunning(tabId)) return;
       onExecutingChange(tabId, true);
       onQueryError(tabId, null);
       onQueryResult(tabId, null);

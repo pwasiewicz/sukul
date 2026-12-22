@@ -10,7 +10,7 @@ import { normalizeError } from "../../utils/errors";
 import { EngineBadge } from "../ui/EngineBadge";
 import { ChevronDownIcon, ChevronRightIcon, DatabaseIcon } from "../ui/Icons";
 import { executeQuery, explainQuery } from "../../api/tauri";
-import { trackQueryProgress } from "../../utils/queryProgress";
+import { isQueryRunning } from "../../utils/queryProgress";
 import { provideSqlCompletions } from "./sqlCompletion";
 import { emptySchemaCache, getDatabaseList, getSchemaCache, type SchemaCache } from "./schemaMetadata";
 import { onDatabaseRenamed } from "../../utils/databaseEvents";
@@ -398,8 +398,11 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       return;
     }
     const tabId = queryId;
+    // Skroty klawiszowe nie patrza na wylaczony przycisk Run — jedno zapytanie na karte
+    if (isQueryRunning(tabId)) return;
     const resolved = await resolveQuery(mode);
-    if (!resolved) return;
+    // Okno parametrow jest asynchroniczne — w miedzyczasie mogl ruszyc inny start
+    if (!resolved || isQueryRunning(tabId)) return;
     const { text: queryText, startLine } = resolved;
 
     onExecutingChange(tabId, true);
@@ -432,8 +435,9 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
       return;
     }
     const tabId = queryId;
+    if (isQueryRunning(tabId)) return;
     const queryText = (await resolveQuery("statement"))?.text;
-    if (!queryText) return;
+    if (!queryText || isQueryRunning(tabId)) return;
 
     onExecutingChange(tabId, true);
     onQueryError(tabId, null);
@@ -443,7 +447,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
     try {
       const result = await runSilent(
         "explainQuery",
-        () => trackQueryProgress(tabId, explainQuery(connectionId, queryText, selectedDbRef.current ?? null))
+        () => explainQuery(connectionId, tabId, queryText, selectedDbRef.current ?? null)
       );
       onExplainResult(tabId, result);
     } catch (e) {

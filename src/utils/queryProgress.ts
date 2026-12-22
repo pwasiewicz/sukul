@@ -1,8 +1,13 @@
 import { listen } from "@tauri-apps/api/event";
 import { useSyncExternalStore } from "react";
 
-/** Postep zapytania karty: start (zegar w UI) i wiersze odebrane z serwera (`query-progress`). */
+/** Nazwa zdarzenia z postepem — ta sama co `QUERY_PROGRESS_EVENT` w `db/progress.rs`. */
+const QUERY_PROGRESS_EVENT = "query-progress";
+
+/** Postep zapytania karty: start (zegar w UI) i wiersze odebrane z serwera. */
 export interface QueryProgress {
+  /** Uruchomienie — zdarzenia innych uruchomien tej karty sa pomijane */
+  runId: number;
   /** `Date.now()` przy starcie */
   startedAt: number;
   rows: number;
@@ -10,12 +15,14 @@ export interface QueryProgress {
 
 interface QueryProgressEvent {
   query_id: string;
+  run_id: number;
   rows: number;
 }
 
 const running = new Map<string, QueryProgress>();
 const subscribers = new Set<() => void>();
 let listening = false;
+let lastRunId = 0;
 
 function notify() {
   for (const fn of subscribers) fn();
@@ -24,10 +31,11 @@ function notify() {
 function ensureListener() {
   if (listening) return;
   listening = true;
-  // Jeden nasluch na cala aplikacje, na stale; zdarzenia kart bez wpisu (spoznione) pomijane
-  void listen<QueryProgressEvent>("query-progress", ({ payload }) => {
+  // Jeden nasluch na cala aplikacje, na stale. Zdarzenie przyjete tylko dla biezacego
+  // uruchomienia karty — spoznione albo z rownoleglego uruchomienia sa pomijane.
+  void listen<QueryProgressEvent>(QUERY_PROGRESS_EVENT, ({ payload }) => {
     const p = running.get(payload.query_id);
-    if (!p || p.rows === payload.rows) return;
+    if (!p || p.runId !== payload.run_id || p.rows === payload.rows) return;
     running.set(payload.query_id, { ...p, rows: payload.rows });
     notify();
   }).catch(() => {
@@ -35,19 +43,28 @@ function ensureListener() {
   });
 }
 
+/** Czy w karcie trwa zapytanie (takze EXPLAIN) — blokuje drugie uruchomienie w tej samej karcie. */
+export function isQueryRunning(tabId: string): boolean {
+  return running.has(tabId);
+}
+
 /**
- * Oznacza zapytanie karty `tabId` jako trwajace na czas `promise`. Nowy start tej samej
- * karty zastepuje poprzedni wpis; konczy go tylko ostatni (starszy nie skasuje nowszego).
+ * Oznacza zapytanie karty `tabId` jako trwajace na czas `start(runId)`; `runId` trzeba
+ * przekazac do backendu (wraca w zdarzeniach postepu). Nowy start tej samej karty zastepuje
+ * poprzedni wpis; konczy go tylko jego wlasne uruchomienie.
  */
-export async function trackQueryProgress<T>(tabId: string, promise: Promise<T>): Promise<T> {
+export async function trackQueryProgress<T>(
+  tabId: string,
+  start: (runId: number) => Promise<T>
+): Promise<T> {
   ensureListener();
-  const entry: QueryProgress = { startedAt: Date.now(), rows: 0 };
-  running.set(tabId, entry);
+  const runId = ++lastRunId;
+  running.set(tabId, { runId, startedAt: Date.now(), rows: 0 });
   notify();
   try {
-    return await promise;
+    return await start(runId);
   } finally {
-    if (running.get(tabId)?.startedAt === entry.startedAt) {
+    if (running.get(tabId)?.runId === runId) {
       running.delete(tabId);
       notify();
     }
@@ -60,8 +77,13 @@ function subscribe(fn: () => void) {
 }
 
 /** Postep zapytania karty albo `undefined`, gdy nic w niej nie trwa. */
+export function getQueryProgress(tabId: string | undefined): QueryProgress | undefined {
+  return tabId ? running.get(tabId) : undefined;
+}
+
+/** `getQueryProgress` z re-renderem przy zmianie. */
 export function useQueryProgress(tabId: string | undefined): QueryProgress | undefined {
-  return useSyncExternalStore(subscribe, () => (tabId ? running.get(tabId) : undefined));
+  return useSyncExternalStore(subscribe, () => getQueryProgress(tabId));
 }
 
 /** Czas trwania na zywo: `0.4 s`, `12.3 s`, `1:05`, `1:02:03`. */

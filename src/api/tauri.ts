@@ -65,14 +65,14 @@ export async function executeQuery(
   database: string | null
 ): Promise<MultiQueryResult> {
   // Czas i wiersze na zywo (pasek statusu, panel wynikow) — `queryId` = id karty
-  return trackQueryProgress(
-    queryId,
+  return trackQueryProgress(queryId, (runId) =>
     invoke<MultiQueryResult>("execute_query", {
       connectionId,
       queryId,
       sql,
       database,
       maxRows: getMaxRows(),
+      runId,
     })
   );
 }
@@ -100,12 +100,14 @@ export async function cancelQuery(connectionId: string, queryId: string): Promis
   await invoke("cancel_query", { connectionId, queryId });
 }
 
+/** `tabId` — karta, w ktorej trwa EXPLAIN (czas na zywo; plan idzie z puli, nie z sesji karty). */
 export async function explainQuery(
   connectionId: string,
+  tabId: string,
   sql: string,
   database: string | null
 ): Promise<ExplainResult> {
-  return invoke<ExplainResult>("explain_query", { connectionId, sql, database });
+  return trackQueryProgress(tabId, () => invoke<ExplainResult>("explain_query", { connectionId, sql, database }));
 }
 
 export async function getDatabases(connectionId: string): Promise<string[]> {

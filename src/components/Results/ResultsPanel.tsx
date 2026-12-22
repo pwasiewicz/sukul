@@ -4,7 +4,7 @@ import { ListIcon, MessageIcon, PlanIcon, ChevronRightIcon } from "../ui/Icons";
 import type { QueryResult, QueryMessage, DbError, ExplainResult, DatabaseEngine } from "../../types/database";
 import { ResultsGrid } from "./ResultsGrid";
 import { MessagesPanel } from "./MessagesPanel";
-import { QueryProgress } from "./QueryProgress";
+import { QueryProgressLabel } from "./QueryProgressLabel";
 
 // Plan wykonania rzadko uzywany — osobny chunk, ladowany przy pierwszym EXPLAIN
 const PlanViewer = lazy(() => import("./PlanViewer").then((m) => ({ default: m.PlanViewer })));
@@ -191,7 +191,7 @@ function Executing({
     <div className="h-full flex flex-col items-center justify-center bg-bg-tertiary gap-3">
       <div className="w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin" />
       <span className="text-text-secondary text-sm">Executing query…</span>
-      <QueryProgress tabId={queryId} className="text-text-muted text-xs" />
+      <QueryProgressLabel tabId={queryId} className="text-text-muted text-xs" />
       {onCancel && (
         <button
           onClick={onCancel}
