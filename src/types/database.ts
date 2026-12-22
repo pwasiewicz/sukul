@@ -526,29 +526,41 @@ export interface RestoreProgressEvent {
   eta_ms: number | null;
 }
 
-// Backup PostgreSQL przez pg_dump (plik lokalny)
+// Backup bazy do pliku lokalnego narzedziem zewnetrznym (pg_dump, mysqldump / mariadb-dump)
 
-export interface PgDumpTool {
-  path: string;
-  /** Z `pg_dump --version`, np. "16.2". */
+export interface DumpServerInfo {
+  /** "PostgreSQL" | "MySQL" | "MariaDB" */
+  flavor: string;
   version: string;
-  /** Wersja glowna w skali server_version_num (160000, 90600). */
-  major_num: number;
-}
-
-export interface PgDumpInfo {
-  server_version_num: number;
+  version_num: number;
   /** Tabele z danymi do zrzutu (przyblizenie — postep "N z M"). */
   data_tables: number;
   database_size: number;
 }
 
+export interface DumpToolChoice {
+  path: string;
+  version: string;
+  version_num: number;
+  flavor: string;
+  /** Ocena wzgledem serwera; `incompatible` = uruchomienie zablokowane. */
+  compat: { level: "ok" | "warning" | "incompatible"; message: string | null };
+}
+
+export interface DumpSetup {
+  server: DumpServerInfo;
+  tool_name: string;
+  tools: DumpToolChoice[];
+  install_hint: string;
+}
+
+export type DumpContent = "all" | "schema_only" | "data_only";
 export type PgDumpFormat = "custom" | "plain" | "tar";
-export type PgDumpContent = "all" | "schema_only" | "data_only";
 
 export interface PgDumpOptions {
+  engine: "postgres";
   format: PgDumpFormat;
-  content: PgDumpContent;
+  content: DumpContent;
   no_owner: boolean;
   no_privileges: boolean;
   /** Tylko plain: DROP ... IF EXISTS przed CREATE. */
@@ -557,14 +569,26 @@ export interface PgDumpOptions {
   create: boolean;
 }
 
-export interface PgDumpProgressEvent {
+export interface MysqlDumpOptions {
+  engine: "mysql";
+  content: DumpContent;
+  routines: boolean;
+  events: boolean;
+  single_transaction: boolean;
+  /** CREATE DATABASE + USE na poczatku pliku. */
+  create_database: boolean;
+}
+
+export type DumpOptions = PgDumpOptions | MysqlDumpOptions;
+
+export interface DumpProgressEvent {
   dump_id: string;
   tables_done: number;
   current_table: string | null;
   bytes: number;
 }
 
-export interface PgDumpResult {
+export interface DumpResult {
   path: string;
   bytes: number;
   tables: number;

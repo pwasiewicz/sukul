@@ -58,7 +58,7 @@ import { useTauriCommand } from "../../hooks/useTauriCommand";
 import { DropDatabaseDialog } from "./DropDatabaseDialog";
 import { invalidateSchemaCache } from "../Editor/schemaMetadata";
 import { emitDatabaseRenamed } from "../../utils/databaseEvents";
-import { canRenameDatabase } from "../../utils/engineCapabilities";
+import { canBackupDatabase, canRenameDatabase } from "../../utils/engineCapabilities";
 import { principalNodes, securityCategory, useSecurityTree } from "./useSecurityTree";
 import { databaseSecurity, ROLE_FOLDERS, SERVER_SECURITY } from "../../utils/principal";
 
@@ -67,14 +67,15 @@ const RestoreDatabaseDialog = lazy(() =>
   import("./RestoreDatabaseDialog").then((m) => ({ default: m.RestoreDatabaseDialog }))
 );
 
-// Backup PostgreSQL (pg_dump) — tez dopiero przy otwarciu
+// Backup do pliku (pg_dump, mysqldump) — tez dopiero przy otwarciu
 const BackupDatabaseDialog = lazy(() =>
-  import("./BackupDatabaseDialog").then((m) => ({ default: m.BackupDatabaseDialog }))
+  import("./Backup/BackupDatabaseDialog").then((m) => ({ default: m.BackupDatabaseDialog }))
 );
 
 interface BackupTarget {
   connectionId: string;
   workspaceId: string;
+  engine: "postgres" | "mysql";
   serverLabel: string;
   database: string;
 }
@@ -1191,10 +1192,12 @@ export const DatabaseTree = memo(function DatabaseTree({
         case "backup-database": {
           const meta = node?.meta;
           if (!meta?.connectionId || !meta.workspaceId || !meta.database) return;
+          if (!canBackupDatabase(meta.engine)) return;
           const item = findWorkspaceItem(workspace.items, meta.workspaceId);
           setBackupTarget({
             connectionId: meta.connectionId,
             workspaceId: meta.workspaceId,
+            engine: meta.engine,
             serverLabel: item?.kind === "Connection" ? item.config.display_name : meta.workspaceId,
             database: meta.database,
           });
@@ -1359,10 +1362,10 @@ export const DatabaseTree = memo(function DatabaseTree({
       if (node.meta?.engine === "mssql") {
         items.push({ label: "Restore Database...", action: "restore-database", separator: true });
       }
-      if (node.meta?.engine === "postgres") {
+      if (canBackupDatabase(node.meta?.engine)) {
         items.push({ label: "Back Up Database...", action: "backup-database", separator: true });
       }
-      items.push({ label: "Drop Database...", action: "drop-database", separator: node.meta?.engine === "mysql" });
+      items.push({ label: "Drop Database...", action: "drop-database", separator: node.meta?.engine !== "mssql" && !canBackupDatabase(node.meta?.engine) });
     } else if (node.type === "table" || node.type === "view") {
       items.push({ label: "Select Top 1000 Rows", action: "select-top" });
       items.push(scriptAsMenu(node.type === "view"));
@@ -1560,6 +1563,7 @@ export const DatabaseTree = memo(function DatabaseTree({
           <BackupDatabaseDialog
             connectionId={backupTarget.connectionId}
             workspaceId={backupTarget.workspaceId}
+            engine={backupTarget.engine}
             serverLabel={backupTarget.serverLabel}
             database={backupTarget.database}
             onClose={closeBackupDialog}

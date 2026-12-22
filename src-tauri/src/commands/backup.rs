@@ -1,5 +1,6 @@
-//! Backup bazy PostgreSQL przez pg_dump (okno "Back up database").
-//! Logika bez procesu (conninfo, wersje, argumenty) w `crate::pg_dump`.
+//! Backup bazy do pliku lokalnego narzedziem zewnetrznym (okno "Back up database").
+//! Wspolne dla silnikow: proces, postep, Stop, plik `.part`. Co jest silnika
+//! (logowanie, argumenty, wersje, komunikaty) - `crate::dump::<silnik>`.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -10,13 +11,15 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use crate::db::postgres::PgDumpInfo;
-use crate::db::types::DbError;
+use crate::db::types::{DbError, DumpServerInfo};
 use crate::db::DatabaseBackend;
-use crate::pg_dump::{self, classify, Conninfo, DumpOptions, PgDumpTool, StderrLine};
+use crate::dump::{self, CompatLevel, DumpEngine, DumpOptions, DumpRequest, StderrLine, ToolChoice};
 use crate::state::AppState;
 
-async fn pg_backend(state: &AppState, connection_id: &str) -> Result<Arc<dyn DatabaseBackend>, DbError> {
+async fn backend_and_engine(
+    state: &AppState,
+    connection_id: &str,
+) -> Result<(Arc<dyn DatabaseBackend>, &'static dyn DumpEngine), DbError> {
     let b = state
         .connections
         .lock()
@@ -24,33 +27,55 @@ async fn pg_backend(state: &AppState, connection_id: &str) -> Result<Arc<dyn Dat
         .get(connection_id)
         .cloned()
         .ok_or_else(|| DbError::from("Not connected".to_string()))?;
-    if b.as_postgres().is_none() {
-        return Err(DbError::from("Backup with pg_dump is only available for PostgreSQL".to_string()));
-    }
-    Ok(b)
+    let engine = dump::engine_for(&b.engine())
+        .ok_or_else(|| DbError::from("Backup to a file is not supported for this database engine".to_string()))?;
+    Ok((b, engine))
 }
 
-/// Znalezione binarki pg_dump (PATH + typowe katalogi instalacji), od najnowszej.
-#[tauri::command]
-pub async fn pg_dump_tools() -> Vec<PgDumpTool> {
-    pg_dump::discover().await
+fn choice(engine: &dyn DumpEngine, tool: dump::DumpTool, server: &DumpServerInfo) -> ToolChoice {
+    let compat = engine.compat(&tool, server);
+    ToolChoice { tool, compat }
 }
 
-/// Sprawdza wskazany recznie plik (czy to pg_dump i w jakiej wersji).
-#[tauri::command]
-pub async fn pg_dump_probe(path: String) -> Result<PgDumpTool, DbError> {
-    pg_dump::probe(Path::new(&path)).await
+#[derive(Serialize)]
+pub struct DumpSetup {
+    pub server: DumpServerInfo,
+    pub tool_name: &'static str,
+    /// Znalezione binarki (PATH + katalogi instalacji), od najnowszej, z ocena zgodnosci.
+    pub tools: Vec<ToolChoice>,
+    pub install_hint: &'static str,
 }
 
-/// Wersja serwera i liczba tabel do zrzutu (postep).
+/// Dane do okna: serwer, baza i znalezione narzedzia.
 #[tauri::command]
-pub async fn pg_dump_info(
+pub async fn dump_setup(
     connection_id: String,
     database: String,
     state: State<'_, AppState>,
-) -> Result<PgDumpInfo, DbError> {
-    let b = pg_backend(&state, &connection_id).await?;
-    b.as_postgres().unwrap().pg_dump_info(&database).await
+) -> Result<DumpSetup, DbError> {
+    let (b, engine) = backend_and_engine(&state, &connection_id).await?;
+    let (server, tools) = tokio::join!(b.dump_info(&database), dump::discover(engine));
+    let server = server?;
+    Ok(DumpSetup {
+        tools: tools.into_iter().map(|t| choice(engine, t, &server)).collect(),
+        server,
+        tool_name: engine.tool_name(),
+        install_hint: engine.install_hint(),
+    })
+}
+
+/// Sprawdza wskazany recznie plik (czy to narzedzie tego silnika, wersja, zgodnosc).
+#[tauri::command]
+pub async fn dump_probe(
+    connection_id: String,
+    database: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<ToolChoice, DbError> {
+    let (b, engine) = backend_and_engine(&state, &connection_id).await?;
+    let tool = dump::probe(engine, Path::new(&path)).await?;
+    let server = b.dump_info(&database).await?;
+    Ok(choice(engine, tool, &server))
 }
 
 #[derive(Clone, Serialize)]
@@ -62,7 +87,7 @@ struct DumpProgressEvent {
 }
 
 #[derive(Serialize)]
-pub struct PgDumpResult {
+pub struct DumpResult {
     pub path: String,
     pub bytes: u64,
     pub tables: u32,
@@ -76,12 +101,14 @@ struct StderrState {
     current_table: Option<String>,
     errors: Vec<String>,
     warnings: Vec<String>,
-    /// Ostatnie linie - gdy pg_dump padnie bez rozpoznanego `error:`.
+    /// Ostatnie linie - gdy narzedzie padnie bez rozpoznanego bledu.
     tail: VecDeque<String>,
 }
 
+const MAX_LINES: usize = 30;
+
 impl StderrState {
-    fn push(&mut self, line: &str) {
+    fn push(&mut self, engine: &dyn DumpEngine, line: &str) {
         if line.trim().is_empty() {
             return;
         }
@@ -89,39 +116,35 @@ impl StderrState {
             self.tail.pop_front();
         }
         self.tail.push_back(line.to_string());
-        match classify(line) {
-            StderrLine::Table(t) => {
+        match engine.classify(line) {
+            StderrLine::TableName(t) => self.current_table = Some(t),
+            StderrLine::TableData(t) => {
                 self.tables_done += 1;
-                self.current_table = Some(t);
+                if t.is_some() {
+                    self.current_table = t;
+                }
             }
-            // Kontynuacje bez prefiksu licza sie tylko po bledzie (inaczej to szum)
-            StderrLine::Error(e)
-                if (line.starts_with("pg_dump: ") || !self.errors.is_empty()) && self.errors.len() < 30 =>
-            {
-                self.errors.push(e)
-            }
-            StderrLine::Warning(w) if self.warnings.len() < 30 => self.warnings.push(w),
+            StderrLine::Error(e) if self.errors.len() < MAX_LINES => self.errors.push(e),
+            StderrLine::Warning(w) if self.warnings.len() < MAX_LINES => self.warnings.push(w),
             _ => {}
         }
     }
 
-    fn failure_message(&self, status: std::process::ExitStatus) -> String {
-        let lines: Vec<&str> = if self.errors.is_empty() {
-            self.tail.iter().map(String::as_str).collect()
-        } else {
-            self.errors.iter().map(String::as_str).collect()
-        };
+    fn failure_message(&self, tool: &str, status: std::process::ExitStatus) -> String {
+        let lines = if self.errors.is_empty() { self.tail.iter().cloned().collect() } else { self.errors.clone() };
         if lines.is_empty() {
-            format!("pg_dump failed ({})", status)
+            format!("{tool} failed ({status})")
         } else {
             lines.join("\n")
         }
     }
 }
 
+type DumpRegistry = Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<()>>>>;
+
 /// Usuwa wpis przerwania przy kazdym wyjsciu (takze bledzie/panice).
 struct DumpRegistration {
-    dumps: Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
+    dumps: DumpRegistry,
     id: String,
 }
 
@@ -143,12 +166,12 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Zrzut bazy `database` do pliku `output_path` (lokalnie). Postep jako zdarzenie
-/// `pg-dump-progress`; przerwanie przez `cancel_pg_dump(dump_id)`. Zrzut idzie do
+/// Zrzut bazy `database` do pliku lokalnego `output_path`. Postep jako zdarzenie
+/// `dump-progress`; przerwanie przez `cancel_dump(dump_id)`. Zrzut idzie do
 /// `<plik>.part` i zmienia nazwe dopiero po sukcesie.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub async fn pg_dump_database(
+pub async fn dump_database(
     connection_id: String,
     dump_id: String,
     database: String,
@@ -157,14 +180,17 @@ pub async fn pg_dump_database(
     options: DumpOptions,
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<PgDumpResult, DbError> {
+) -> Result<DumpResult, DbError> {
     let started = Instant::now();
-    let b = pg_backend(&state, &connection_id).await?;
+    let (b, engine) = backend_and_engine(&state, &connection_id).await?;
 
-    let tool = pg_dump::probe(Path::new(&tool_path)).await?;
+    let tool = dump::probe(engine, Path::new(&tool_path)).await?;
     // Ta sama runda sprawdza, ze polaczenie zyje i baza istnieje
-    let info = b.as_postgres().unwrap().pg_dump_info(&database).await?;
-    pg_dump::check_compatible(&tool, info.server_version_num)?;
+    let server = b.dump_info(&database).await?;
+    let compat = engine.compat(&tool, &server);
+    if compat.level == CompatLevel::Incompatible {
+        return Err(DbError::from(compat.message.unwrap_or_default()));
+    }
 
     let source_cs = state
         .sources
@@ -174,22 +200,34 @@ pub async fn pg_dump_database(
         .map(|s| s.connection_string.clone())
         .ok_or_else(|| DbError::from("Not connected".to_string()))?;
     let tunnel_port = state.tunnels.lock().await.get(&connection_id).map(|t| t.local_port);
-    let conninfo: Conninfo = pg_dump::build_conninfo(&source_cs, &database, tunnel_port)?;
 
     let output = PathBuf::from(&output_path);
-    let part = pg_dump::part_path(&output);
+    let part = dump::part_path(&output);
     let _ = tokio::fs::remove_file(&part).await;
+
+    // Pliki tymczasowe (np. haslo MySQL) zyja do konca funkcji - drop je usuwa
+    let mut prepared = engine.prepare(&DumpRequest {
+        tool: &tool,
+        server: &server,
+        connection_string: &source_cs,
+        database: &database,
+        tunnel_port,
+        out_file: &part,
+        options: &options,
+    })?;
 
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     state.dumps.lock().await.insert(dump_id.clone(), cancel_tx);
     let _registration = DumpRegistration { dumps: state.dumps.clone(), id: dump_id.clone() };
 
-    let mut cmd = pg_dump::dump_command(Path::new(&tool.path), &conninfo, pg_dump::dump_args(&options, &part));
-    cmd.stdin(std::process::Stdio::null())
+    prepared
+        .command
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let mut child = cmd
+    let mut child = prepared
+        .command
         .spawn()
         .map_err(|e| DbError::from(format!("Cannot start {}: {}", tool.path, e)))?;
 
@@ -206,7 +244,7 @@ pub async fn pg_dump_database(
                     break;
                 }
                 let line = String::from_utf8_lossy(&buf);
-                st.lock().unwrap().push(line.trim_end_matches(['\r', '\n']));
+                st.lock().unwrap().push(engine, line.trim_end_matches(['\r', '\n']));
                 buf.clear();
             }
         })
@@ -230,7 +268,7 @@ pub async fn pg_dump_database(
                 if last != Some((tables_done, bytes)) {
                     last = Some((tables_done, bytes));
                     let _ = app.emit(
-                        "pg-dump-progress",
+                        "dump-progress",
                         DumpProgressEvent { dump_id: id.clone(), tables_done, current_table, bytes },
                     );
                 }
@@ -239,7 +277,7 @@ pub async fn pg_dump_database(
     };
 
     let status = tokio::select! {
-        status = child.wait() => Some(status.map_err(|e| DbError::from(format!("pg_dump: {}", e)))?),
+        status = child.wait() => Some(status.map_err(|e| DbError::from(format!("{}: {}", engine.tool_name(), e)))?),
         _ = &mut cancel_rx => None,
     };
     let Some(status) = status else {
@@ -252,7 +290,7 @@ pub async fn pg_dump_database(
 
     if !status.success() {
         let _ = tokio::fs::remove_file(&part).await;
-        let msg = stderr_state.lock().unwrap().failure_message(status);
+        let msg = stderr_state.lock().unwrap().failure_message(engine.tool_name(), status);
         return Err(DbError::from(msg));
     }
 
@@ -261,18 +299,20 @@ pub async fn pg_dump_database(
         .map_err(|e| DbError::from(format!("Backup written to {}, but renaming it failed: {}", part.display(), e)))?;
     let bytes = tokio::fs::metadata(&output).await.map(|m| m.len()).unwrap_or(0);
     let s = stderr_state.lock().unwrap();
-    Ok(PgDumpResult {
+    let mut warnings = std::mem::take(&mut prepared.notes);
+    warnings.extend(s.warnings.iter().cloned());
+    Ok(DumpResult {
         path: output_path,
         bytes,
         tables: s.tables_done,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        warnings: s.warnings.clone(),
+        warnings,
     })
 }
 
-/// Przerywa trwajacy backup (zabija pg_dump, usuwa plik roboczy).
+/// Przerywa trwajacy backup (zabija proces, usuwa plik roboczy).
 #[tauri::command]
-pub async fn cancel_pg_dump(dump_id: String, state: State<'_, AppState>) -> Result<(), DbError> {
+pub async fn cancel_dump(dump_id: String, state: State<'_, AppState>) -> Result<(), DbError> {
     if let Some(tx) = state.dumps.lock().await.remove(&dump_id) {
         let _ = tx.send(());
     }

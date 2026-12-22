@@ -27,10 +27,10 @@ import type {
   PrincipalRef,
   PrincipalEditor,
   Principal,
-  PgDumpTool,
-  PgDumpInfo,
-  PgDumpOptions,
-  PgDumpResult,
+  DumpSetup,
+  DumpToolChoice,
+  DumpOptions,
+  DumpResult,
 } from "../types/database";
 import { getMaxRows } from "../utils/querySettings";
 
@@ -204,36 +204,32 @@ export async function restoreDatabase(connectionId: string, restoreId: string, o
   await invoke("restore_database", { connectionId, restoreId, options });
 }
 
-// Backup PostgreSQL przez zewnetrzny pg_dump. Plik wynikowy jest lokalny.
+// Backup do pliku lokalnego narzedziem zewnetrznym (pg_dump, mysqldump). Silnik wg polaczenia.
 
-/** Znalezione binarki pg_dump, od najnowszej. */
-export async function pgDumpTools(): Promise<PgDumpTool[]> {
-  return invoke<PgDumpTool[]>("pg_dump_tools");
+/** Serwer/baza + znalezione narzedzia z ocena zgodnosci. */
+export async function dumpSetup(connectionId: string, database: string): Promise<DumpSetup> {
+  return invoke<DumpSetup>("dump_setup", { connectionId, database });
 }
 
-/** Sprawdza wskazany plik (czy to pg_dump, wersja). */
-export async function pgDumpProbe(path: string): Promise<PgDumpTool> {
-  return invoke<PgDumpTool>("pg_dump_probe", { path });
+/** Sprawdza wskazany plik (czy to narzedzie silnika, wersja, zgodnosc z serwerem). */
+export async function dumpProbe(connectionId: string, database: string, path: string): Promise<DumpToolChoice> {
+  return invoke<DumpToolChoice>("dump_probe", { connectionId, database, path });
 }
 
-export async function pgDumpInfo(connectionId: string, database: string): Promise<PgDumpInfo> {
-  return invoke<PgDumpInfo>("pg_dump_info", { connectionId, database });
-}
-
-/** Postep: zdarzenie `pg-dump-progress`; przerwanie: `cancelPgDump(dumpId)`. */
-export async function pgDumpDatabase(
+/** Postep: zdarzenie `dump-progress`; przerwanie: `cancelDump(dumpId)`. */
+export async function dumpDatabase(
   connectionId: string,
   dumpId: string,
   database: string,
   toolPath: string,
   outputPath: string,
-  options: PgDumpOptions
-): Promise<PgDumpResult> {
-  return invoke<PgDumpResult>("pg_dump_database", { connectionId, dumpId, database, toolPath, outputPath, options });
+  options: DumpOptions
+): Promise<DumpResult> {
+  return invoke<DumpResult>("dump_database", { connectionId, dumpId, database, toolPath, outputPath, options });
 }
 
-export async function cancelPgDump(dumpId: string): Promise<void> {
-  await invoke("cancel_pg_dump", { dumpId });
+export async function cancelDump(dumpId: string): Promise<void> {
+  await invoke("cancel_dump", { dumpId });
 }
 
 export async function getSchemas(connectionId: string, database: string): Promise<string[]> {

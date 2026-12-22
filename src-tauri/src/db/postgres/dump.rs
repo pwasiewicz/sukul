@@ -1,25 +1,15 @@
 //! Dane dla okna "Back up database" (pg_dump): wersja serwera i liczba tabel,
 //! ktorych dane pg_dump zrzuci (postep "tabela N z M").
 
-use serde::Serialize;
-
 use super::{map_query_error, PostgresBackend};
-use crate::db::types::DbError;
+use crate::db::types::{DbError, DumpServerInfo};
 
-#[derive(Debug, Clone, Serialize)]
-pub struct PgDumpInfo {
-    /// server_version_num, np. 160002.
-    pub server_version_num: i32,
-    /// Tabele z danymi do zrzutu: zwykle tabele (takze partycje-liscie i UNLOGGED),
-    /// bez katalogow systemowych i tabel nalezacych do rozszerzen. Przyblizenie
-    /// liczby komunikatow "dumping contents of table" w `pg_dump --verbose`.
-    pub data_tables: i64,
-    /// pg_database_size - tylko do informacji (zrzut ma inny rozmiar).
-    pub database_size: i64,
-}
-
+/// Tabele z danymi: zwykle tabele (takze partycje-liscie i UNLOGGED), bez katalogow
+/// systemowych i tabel nalezacych do rozszerzen - przyblizenie liczby komunikatow
+/// "dumping contents of table" w `pg_dump --verbose`.
 const PG_DUMP_INFO_SQL: &str = "\
-SELECT current_setting('server_version_num')::int,
+SELECT current_setting('server_version'),
+       current_setting('server_version_num')::int,
        (SELECT count(*)
           FROM pg_class c
           JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -34,13 +24,18 @@ SELECT current_setting('server_version_num')::int,
        pg_database_size(current_database())";
 
 impl PostgresBackend {
-    pub async fn pg_dump_info(&self, database: &str) -> Result<PgDumpInfo, DbError> {
+    pub(super) async fn pg_dump_info(&self, database: &str) -> Result<DumpServerInfo, DbError> {
         let client = self.client_for_db(database).await?;
         let row = client.query_one(PG_DUMP_INFO_SQL, &[]).await.map_err(map_query_error)?;
-        Ok(PgDumpInfo {
-            server_version_num: row.get(0),
-            data_tables: row.get(1),
-            database_size: row.get(2),
+        // "16.2 (Debian 16.2-1.pgdg120+2)" → "16.2"
+        let version: String = row.get(0);
+        let version_num: i32 = row.get(1);
+        Ok(DumpServerInfo {
+            flavor: "PostgreSQL".to_string(),
+            version: version.split_whitespace().next().unwrap_or_default().to_string(),
+            version_num: version_num as i64,
+            data_tables: row.get(2),
+            database_size: row.get(3),
         })
     }
 }

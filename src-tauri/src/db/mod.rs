@@ -171,9 +171,10 @@ pub trait DatabaseBackend: Send + Sync {
         None
     }
 
-    /// Dostep do funkcji tylko dla PostgreSQL (backup przez pg_dump).
-    fn as_postgres(&self) -> Option<&postgres::PostgresBackend> {
-        None
+    /// Wersja serwera i liczba tabel bazy przed backupem narzedziem zewnetrznym
+    /// (`crate::dump`). Domyslnie: silnik nie ma takiego narzedzia.
+    async fn dump_info(&self, _database: &str) -> Result<DumpServerInfo, DbError> {
+        Err(DbError::from("Backup to a file is not supported for this database engine".to_string()))
     }
 
     /// Usuwa baze `database`. `force` = tryb wylaczny: najpierw zamyka wszystkie

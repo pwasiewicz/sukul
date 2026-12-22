@@ -4,104 +4,104 @@ import { downloadDir, homeDir, join } from "@tauri-apps/api/path";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
-  PgDumpContent,
-  PgDumpFormat,
-  PgDumpInfo,
-  PgDumpOptions,
-  PgDumpProgressEvent,
-  PgDumpResult,
-  PgDumpTool,
-} from "../../types/database";
-import { cancelPgDump, pgDumpDatabase, pgDumpInfo, pgDumpProbe, pgDumpTools } from "../../api/tauri";
-import { formatError, normalizeError } from "../../utils/errors";
-import { formatBytes } from "../../utils/serverPath";
+  DumpOptions,
+  DumpProgressEvent,
+  DumpResult,
+  DumpSetup,
+  DumpToolChoice,
+} from "../../../types/database";
+import { cancelDump, dumpDatabase, dumpProbe, dumpSetup } from "../../../api/tauri";
+import { formatError, normalizeError } from "../../../utils/errors";
+import { formatBytes } from "../../../utils/serverPath";
 import {
-  DEFAULT_OPTIONS,
-  FORMAT_EXT,
+  type BackupEngine,
   backupFileName,
+  enginePrefs,
+  extensionFor,
+  fileFilter,
   formatDuration,
-  isCompatible,
-  loadBackupPrefs,
+  lastDir,
   localDir,
-  majorLabel,
+  mergeTools,
+  optionsFor,
   pickTool,
-  saveBackupPrefs,
-  serverMajorNum,
-  withFormatExtension,
-} from "../../utils/pgDump";
-import { AlertIcon, ArchiveIcon, CheckIcon, CloseIcon } from "../ui/Icons";
+  saveEnginePrefs,
+  saveLastDir,
+  withExtension,
+} from "../../../utils/backup";
+import { AlertIcon, ArchiveIcon, CheckIcon, CloseIcon } from "../../ui/Icons";
+import { SectionTitle } from "./OptionControls";
+import { PgDumpOptionsPanel } from "./PgDumpOptionsPanel";
+import { MysqlDumpOptionsPanel } from "./MysqlDumpOptionsPanel";
 
 interface BackupDatabaseDialogProps {
   connectionId: string;
   workspaceId: string;
+  engine: BackupEngine;
   serverLabel: string;
   database: string;
   onClose: () => void;
 }
 
-const FORMATS: { value: PgDumpFormat; label: string; hint: string }[] = [
-  { value: "custom", label: "Custom", hint: "Compressed .dump for pg_restore (pick objects, parallel restore)" },
-  { value: "plain", label: "Plain SQL", hint: "Readable .sql script, restore with psql or run it in an editor" },
-  { value: "tar", label: "Tar", hint: ".tar archive for pg_restore" },
-];
-
-const CONTENTS: { value: PgDumpContent; label: string }[] = [
-  { value: "all", label: "Schema and data" },
-  { value: "schema_only", label: "Schema only" },
-  { value: "data_only", label: "Data only" },
-];
-
-const INSTALL_HINT =
-  "Install the PostgreSQL client tools (Linux: postgresql-client / postgresql package, Windows: PostgreSQL installer or pgAdmin, macOS: brew install libpq), or point to pg_dump with Browse.";
-
-function mergeTools(a: PgDumpTool[], b: PgDumpTool[]): PgDumpTool[] {
-  const seen = new Set<string>();
-  return [...a, ...b]
-    .filter((t) => (seen.has(t.path) ? false : (seen.add(t.path), true)))
-    .sort((x, y) => y.major_num - x.major_num);
+/** Panel opcji wlasciwy dla silnika — jedyne miejsce, gdzie okno zna silniki. */
+function OptionsPanel({
+  options,
+  onChange,
+  disabled,
+}: {
+  options: DumpOptions;
+  onChange: (o: DumpOptions) => void;
+  disabled: boolean;
+}) {
+  switch (options.engine) {
+    case "postgres":
+      return <PgDumpOptionsPanel options={options} onChange={onChange} disabled={disabled} />;
+    case "mysql":
+      return <MysqlDumpOptionsPanel options={options} onChange={onChange} disabled={disabled} />;
+  }
 }
 
 export const BackupDatabaseDialog = memo(function BackupDatabaseDialog({
   connectionId,
   workspaceId,
+  engine,
   serverLabel,
   database,
   onClose,
 }: BackupDatabaseDialogProps) {
-  const [options, setOptions] = useState<PgDumpOptions>(() => ({ ...DEFAULT_OPTIONS, ...loadBackupPrefs().options }));
-  const [info, setInfo] = useState<PgDumpInfo | null>(null);
-  const [tools, setTools] = useState<PgDumpTool[] | null>(null);
+  const [options, setOptions] = useState<DumpOptions>(() => optionsFor(engine, enginePrefs(engine).options));
+  const [setup, setSetup] = useState<DumpSetup | null>(null);
+  const [tools, setTools] = useState<DumpToolChoice[] | null>(null);
   const [toolPath, setToolPath] = useState("");
   const [outputPath, setOutputPath] = useState("");
   const [running, setRunning] = useState(false);
   const [cancelling, setCancelling] = useState(false);
-  const [progress, setProgress] = useState<PgDumpProgressEvent | null>(null);
-  const [result, setResult] = useState<PgDumpResult | null>(null);
+  const [progress, setProgress] = useState<DumpProgressEvent | null>(null);
+  const [result, setResult] = useState<DumpResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const dumpIdRef = useRef<string | null>(null);
   /** Stop: blad "cancelled" z backendu nie jest bledem do pokazania. */
   const stoppedRef = useRef(false);
 
-  // Start: wersja serwera + binarki (wykryte i wskazane wczesniej) + domyslny plik
+  // Start: serwer + narzedzia (wykryte i wskazane wczesniej) + domyslny plik
   useEffect(() => {
     let alive = true;
-    const prefs = loadBackupPrefs();
+    const prefs = enginePrefs(engine);
     (async () => {
       try {
-        const [serverInfo, found, custom, dir] = await Promise.all([
-          pgDumpInfo(connectionId, database),
-          pgDumpTools(),
-          Promise.all((prefs.customTools ?? []).map((p) => pgDumpProbe(p).catch(() => null))),
-          (async () => prefs.dirs?.[workspaceId] ?? (await downloadDir().catch(() => homeDir())))(),
+        const [s, custom, dir] = await Promise.all([
+          dumpSetup(connectionId, database),
+          Promise.all((prefs.customTools ?? []).map((p) => dumpProbe(connectionId, database, p).catch(() => null))),
+          (async () => lastDir(workspaceId) ?? (await downloadDir().catch(() => homeDir())))(),
         ]);
         if (!alive) return;
-        const all = mergeTools(found, custom.filter((t): t is PgDumpTool => t !== null));
-        setInfo(serverInfo);
+        const all = mergeTools(s.tools, custom.filter((t): t is DumpToolChoice => t !== null));
+        setSetup(s);
         setTools(all);
-        setToolPath(pickTool(all, serverInfo.server_version_num, prefs.toolPath)?.path ?? "");
-        const fmt = { ...DEFAULT_OPTIONS, ...prefs.options }.format;
-        setOutputPath(await join(dir, backupFileName(database, fmt, new Date())));
+        setToolPath(pickTool(all, prefs.toolPath)?.path ?? "");
+        const ext = extensionFor(optionsFor(engine, prefs.options));
+        setOutputPath(await join(dir, backupFileName(database, ext, new Date())));
       } catch (e) {
         if (alive) setError(formatError(normalizeError(e, "Failed to prepare backup")));
       }
@@ -109,12 +109,12 @@ export const BackupDatabaseDialog = memo(function BackupDatabaseDialog({
     return () => {
       alive = false;
     };
-  }, [connectionId, database, workspaceId]);
+  }, [connectionId, database, workspaceId, engine]);
 
-  // Odmontowanie w trakcie (np. rozlaczenie) — nie zostawiamy pg_dump w tle
+  // Odmontowanie w trakcie (np. rozlaczenie) — nie zostawiamy narzedzia w tle
   useEffect(
     () => () => {
-      if (dumpIdRef.current) cancelPgDump(dumpIdRef.current).catch(() => {});
+      if (dumpIdRef.current) cancelDump(dumpIdRef.current).catch(() => {});
     },
     []
   );
@@ -137,45 +137,39 @@ export const BackupDatabaseDialog = memo(function BackupDatabaseDialog({
   }, [running]);
 
   const tool = tools?.find((t) => t.path === toolPath) ?? null;
-  const serverVersion = info?.server_version_num ?? 0;
-  const toolError =
-    tool && info && !isCompatible(tool, serverVersion)
-      ? `pg_dump ${tool.version} is older than the server (PostgreSQL ${majorLabel(serverMajorNum(serverVersion))}). Choose pg_dump ${majorLabel(serverMajorNum(serverVersion))} or newer.`
-      : null;
+  const toolName = setup?.tool_name ?? (engine === "postgres" ? "pg_dump" : "mysqldump");
   const locked = running || result !== null;
-  const canRun = !!info && !!tool && !toolError && outputPath.trim() !== "" && !locked;
+  const canRun = !!setup && !!tool && tool.compat.level !== "incompatible" && outputPath.trim() !== "" && !locked;
 
-  const setOpt = <K extends keyof PgDumpOptions>(key: K, value: PgDumpOptions[K]) =>
-    setOptions((o) => ({ ...o, [key]: value }));
-
-  const setFormat = (format: PgDumpFormat) => {
-    setOpt("format", format);
-    setOutputPath((p) => withFormatExtension(p, format));
+  // Zmiana formatu (PG) zmienia tez rozszerzenie wybranego pliku
+  const changeOptions = (next: DumpOptions) => {
+    const ext = extensionFor(next);
+    if (ext !== extensionFor(options)) setOutputPath((p) => withExtension(p, ext));
+    setOptions(next);
   };
 
   const browseOutput = async () => {
-    const ext = FORMAT_EXT[options.format];
     const picked = await save({
       title: "Save backup as",
       defaultPath: outputPath || undefined,
-      filters: [{ name: FORMATS.find((f) => f.value === options.format)!.label, extensions: [ext] }],
+      filters: [fileFilter(options)],
     });
     if (picked) setOutputPath(picked);
   };
 
   const browseTool = async () => {
-    const picked = await open({ title: "Select pg_dump", multiple: false, directory: false });
+    const picked = await open({ title: `Select ${toolName}`, multiple: false, directory: false });
     const path = typeof picked === "string" ? picked : null;
     if (!path) return;
     setError(null);
     try {
-      const t = await pgDumpProbe(path);
+      const t = await dumpProbe(connectionId, database, path);
       setTools((ts) => mergeTools(ts ?? [], [t]));
       setToolPath(t.path);
-      const prefs = loadBackupPrefs();
-      saveBackupPrefs({ customTools: [...new Set([...(prefs.customTools ?? []), t.path])] });
+      const custom = enginePrefs(engine).customTools ?? [];
+      saveEnginePrefs(engine, { customTools: [...new Set([...custom, t.path])] });
     } catch (e) {
-      setError(formatError(normalizeError(e, "Not a pg_dump executable")));
+      setError(formatError(normalizeError(e, `Not a ${toolName} executable`)));
     }
   };
 
@@ -189,16 +183,13 @@ export const BackupDatabaseDialog = memo(function BackupDatabaseDialog({
     setCancelling(false);
     setError(null);
     setProgress(null);
-    saveBackupPrefs({
-      toolPath: tool.path,
-      options,
-      dirs: { ...loadBackupPrefs().dirs, [workspaceId]: localDir(path) },
-    });
-    const unlisten = await listen<PgDumpProgressEvent>("pg-dump-progress", (ev) => {
+    saveEnginePrefs(engine, { toolPath: tool.path, options });
+    saveLastDir(workspaceId, localDir(path));
+    const unlisten = await listen<DumpProgressEvent>("dump-progress", (ev) => {
       if (ev.payload.dump_id === dumpId) setProgress(ev.payload);
     });
     try {
-      setResult(await pgDumpDatabase(connectionId, dumpId, database, tool.path, path, options));
+      setResult(await dumpDatabase(connectionId, dumpId, database, tool.path, path, options));
     } catch (e) {
       if (!stoppedRef.current) setError(formatError(normalizeError(e, "Backup failed")));
     } finally {
@@ -214,10 +205,10 @@ export const BackupDatabaseDialog = memo(function BackupDatabaseDialog({
     if (!id) return;
     stoppedRef.current = true;
     setCancelling(true);
-    await cancelPgDump(id).catch(() => {});
+    await cancelDump(id).catch(() => {});
   }, []);
 
-  const totalTables = info?.data_tables ?? 0;
+  const totalTables = setup?.server.data_tables ?? 0;
   const tracksTables = options.content !== "schema_only" && totalTables > 0;
   const pct = useMemo(() => {
     if (!progress || !tracksTables) return 0;
@@ -226,26 +217,6 @@ export const BackupDatabaseDialog = memo(function BackupDatabaseDialog({
 
   const input =
     "h-8 px-2.5 rounded-md bg-bg-app border border-border focus:border-accent outline-none text-[12px] text-text-primary disabled:opacity-60";
-  const sectionTitle = "text-[11px] font-semibold uppercase tracking-wider text-text-muted";
-
-  const check = (key: "no_owner" | "no_privileges" | "clean" | "create", label: string, hint: string, disabled = false) => (
-    <label className={`flex gap-2 items-start ${disabled ? "opacity-50" : "cursor-pointer"}`}>
-      <input
-        type="checkbox"
-        checked={options[key] && !disabled}
-        disabled={locked || disabled}
-        onChange={(e) => setOpt(key, e.target.checked)}
-        className="mt-0.5 accent-[var(--color-accent)]"
-      />
-      <span className="flex flex-col">
-        <span className="text-[12px] text-text-primary">{label}</span>
-        <span className="text-[11px] text-text-muted leading-snug">{hint}</span>
-      </span>
-    </label>
-  );
-
-  const plain = options.format === "plain";
-  const dataOnly = options.content === "data_only";
 
   return (
     <div
@@ -270,8 +241,8 @@ export const BackupDatabaseDialog = memo(function BackupDatabaseDialog({
             </h2>
             <p className="text-[11px] text-text-muted truncate">
               {serverLabel} · <span className="text-text-secondary">{database}</span>
-              {info && ` · PostgreSQL ${majorLabel(serverMajorNum(info.server_version_num))}`}
-              {info && ` · ${formatBytes(info.database_size)}`}
+              {setup && ` · ${setup.server.flavor} ${setup.server.version}`}
+              {setup && ` · ${formatBytes(setup.server.database_size)}`}
             </p>
           </div>
           <button onClick={onClose} disabled={running} className="tool-btn ml-auto" title="Close (Esc)">
@@ -281,7 +252,7 @@ export const BackupDatabaseDialog = memo(function BackupDatabaseDialog({
 
         <div className="flex-1 overflow-y-auto p-5 flex flex-col gap-5">
           <section className="flex flex-col gap-2">
-            <div className={sectionTitle}>Save to (this computer)</div>
+            <SectionTitle>Save to (this computer)</SectionTitle>
             <div className="flex gap-2">
               <input
                 value={outputPath}
@@ -297,59 +268,10 @@ export const BackupDatabaseDialog = memo(function BackupDatabaseDialog({
             </div>
           </section>
 
-          <section className="flex flex-col gap-2">
-            <div className={sectionTitle}>Format</div>
-            <div className="grid grid-cols-3 gap-2">
-              {FORMATS.map((f) => (
-                <label
-                  key={f.value}
-                  className={`flex flex-col gap-0.5 p-2.5 rounded-lg border ${locked ? "" : "cursor-pointer"}
-                    ${options.format === f.value ? "border-accent bg-accent/10" : "border-border hover:bg-text-primary/5"}`}
-                >
-                  <span className="flex items-center gap-2">
-                    <input
-                      type="radio"
-                      name="dump-format"
-                      checked={options.format === f.value}
-                      onChange={() => setFormat(f.value)}
-                      disabled={locked}
-                      className="accent-[var(--color-accent)]"
-                    />
-                    <span className="text-xs text-text-primary font-medium">{f.label}</span>
-                  </span>
-                  <span className="text-[11px] text-text-muted leading-snug">{f.hint}</span>
-                </label>
-              ))}
-            </div>
-          </section>
+          <OptionsPanel options={options} onChange={changeOptions} disabled={locked} />
 
           <section className="flex flex-col gap-2">
-            <div className={sectionTitle}>Content</div>
-            <div className="flex gap-4">
-              {CONTENTS.map((c) => (
-                <label key={c.value} className="flex items-center gap-1.5 text-[12px] text-text-primary cursor-pointer">
-                  <input
-                    type="radio"
-                    name="dump-content"
-                    checked={options.content === c.value}
-                    onChange={() => setOpt("content", c.value)}
-                    disabled={locked}
-                    className="accent-[var(--color-accent)]"
-                  />
-                  {c.label}
-                </label>
-              ))}
-            </div>
-            <div className="grid grid-cols-2 gap-x-4 gap-y-2 mt-1">
-              {check("no_owner", "No owner", "Skip ALTER … OWNER (restore as another user)")}
-              {check("no_privileges", "No privileges", "Skip GRANT / REVOKE")}
-              {check("clean", "Drop objects first", "DROP … IF EXISTS before CREATE (plain SQL)", !plain || dataOnly)}
-              {check("create", "Create database", "CREATE DATABASE and connect to it (plain SQL)", !plain || dataOnly)}
-            </div>
-          </section>
-
-          <section className="flex flex-col gap-2">
-            <div className={sectionTitle}>pg_dump</div>
+            <SectionTitle>{toolName}</SectionTitle>
             <div className="flex gap-2">
               <select
                 value={toolPath}
@@ -358,11 +280,11 @@ export const BackupDatabaseDialog = memo(function BackupDatabaseDialog({
                 className={`${input} flex-1 min-w-0 font-mono`}
               >
                 {tools === null && <option value="">Searching…</option>}
-                {tools?.length === 0 && <option value="">pg_dump not found</option>}
+                {tools?.length === 0 && <option value="">{toolName} not found</option>}
                 {tools?.map((t) => (
                   <option key={t.path} value={t.path}>
-                    {t.version} — {t.path}
-                    {info && !isCompatible(t, serverVersion) ? "  (too old for this server)" : ""}
+                    {t.flavor} {t.version} — {t.path}
+                    {t.compat.level === "incompatible" ? "  (too old for this server)" : ""}
                   </option>
                 ))}
               </select>
@@ -370,8 +292,14 @@ export const BackupDatabaseDialog = memo(function BackupDatabaseDialog({
                 Browse…
               </button>
             </div>
-            {tools?.length === 0 && <p className="text-[11px] text-warning leading-snug">{INSTALL_HINT}</p>}
-            {toolError && <p className="text-[11px] text-warning leading-snug">{toolError}</p>}
+            {tools?.length === 0 && setup && (
+              <p className="text-[11px] text-warning leading-snug">{setup.install_hint}</p>
+            )}
+            {tool?.compat.message && (
+              <p className={`text-[11px] leading-snug ${tool.compat.level === "incompatible" ? "text-error" : "text-warning"}`}>
+                {tool.compat.message}
+              </p>
+            )}
           </section>
 
           {error && (

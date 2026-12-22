@@ -21,8 +21,6 @@ mod dump;
 mod script;
 mod security;
 
-pub use dump::PgDumpInfo;
-
 /// Dedykowane polaczenie jednej karty edytora. Dzieki temu `SET`, tabele tymczasowe
 /// i otwarte transakcje zyja miedzy kolejnymi uruchomieniami w tej samej karcie
 /// i nigdy nie przeciekaja do innych kart (jak przy wspolnej puli).
@@ -800,8 +798,8 @@ impl DatabaseBackend for PostgresBackend {
         format!("SELECT * FROM {}.{} LIMIT {};", quote_ident(schema), quote_ident(table), limit)
     }
 
-    fn as_postgres(&self) -> Option<&PostgresBackend> {
-        Some(self)
+    async fn dump_info(&self, database: &str) -> Result<DumpServerInfo, DbError> {
+        self.pg_dump_info(database).await
     }
 
     fn engine(&self) -> DatabaseEngine {
