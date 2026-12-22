@@ -9,6 +9,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
+use super::rename::{self, NewDatabaseName};
 use super::types::*;
 use super::DatabaseBackend;
 
@@ -117,6 +118,26 @@ impl MssqlBackend {
                 }
             }
         }
+    }
+
+    /// Ile kart tej aplikacji ma sesje w bazie `database`. None = nie wiadomo
+    /// (sys.dm_exec_sessions bez VIEW SERVER STATE widzi tylko wlasna sesje).
+    async fn own_sessions_in_database(&self, client: &mut MssqlClient, database: &str) -> Option<usize> {
+        let in_db = sessions_in_database(client, database).await;
+        if in_db.is_empty() {
+            return None;
+        }
+        let mut own: Vec<i16> = Vec::new();
+        for session in self.sessions.lock().await.values() {
+            // Zajeta = zapytanie w toku; jej SPID jest w running_spids
+            if let Ok(slot) = session.conn.try_lock() {
+                own.extend(slot.as_ref().and_then(|c| c.spid));
+            }
+        }
+        own.extend(self.running_spids.lock().await.values().map(|r| r.spid));
+        own.sort_unstable();
+        own.dedup();
+        Some(own.iter().filter(|s| in_db.contains(s)).count())
     }
 
     async fn register_running(&self, query_id: &str, spid: i16) -> Arc<Mutex<()>> {
@@ -890,15 +911,16 @@ impl DatabaseBackend for MssqlBackend {
         format!("SELECT TOP {} * FROM {}.{};", limit, quote_ident(schema), quote_ident(table))
     }
 
-    async fn rename_database(&self, database: &str, new_name: &str) -> Result<(), DbError> {
-        // Polaczenie metadanych moze stac w tej bazie - MODIFY NAME wymaga wylacznosci
-        *self.meta.lock().await = None;
+    async fn rename_database(&self, database: &str, new_name: &NewDatabaseName) -> Result<(), DbError> {
+        // Polaczenie metadanych zostaje: stoi w bazie domyslnej (inne bazy przez [db].sys.*),
+        // a tej nazwy i tak nie zmieniamy (sprawdzenie nizej).
 
         // Nowe polaczenie startuje w bazie domyslnej (Database= albo domyslna loginu) -
-        // po zmianie jej nazwy kolejne polaczenia by nie przeszly
+        // po zmianie jej nazwy kolejne polaczenia by nie przeszly. Sprawdzenie i przejscie
+        // do master jednym wsadem.
         let mut client = self.quick_client().await?;
         let current: Option<String> = client
-            .simple_query("SELECT DB_NAME()")
+            .simple_query("SELECT DB_NAME(); USE [master];")
             .await
             .map_err(map_tiberius_error)?
             .into_row()
@@ -906,20 +928,27 @@ impl DatabaseBackend for MssqlBackend {
             .map_err(map_tiberius_error)?
             .and_then(|r| r.get::<&str, _>(0).map(str::to_string));
         if current.is_some_and(|c| c.eq_ignore_ascii_case(database)) {
-            return Err(DbError::from(format!(
-                "\"{}\" is the default database of this connection. Change the database in the connection settings first.",
-                database
-            )));
+            return Err(rename::default_database_error(database));
         }
-        client.execute("USE [master]", &[]).await.map_err(map_tiberius_error)?;
-        client
+        let result = client
             .execute(
-                format!("ALTER DATABASE {} MODIFY NAME = {}", quote_ident(database), quote_ident(new_name)),
+                format!(
+                    "ALTER DATABASE {} MODIFY NAME = {}",
+                    quote_ident(database),
+                    quote_ident(new_name.as_str())
+                ),
                 &[],
             )
-            .await
-            .map_err(map_tiberius_error)?;
-        Ok(())
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            // 5030: "The database could not be exclusively locked" - ktos jest w tej bazie
+            Err(e) if e.code() == Some(5030) => {
+                let own_tabs = self.own_sessions_in_database(&mut client, database).await;
+                Err(rename::database_in_use(map_tiberius_error(e), own_tabs))
+            }
+            Err(e) => Err(map_tiberius_error(e)),
+        }
     }
 
     async fn drop_database(&self, database: &str, force: bool) -> Result<(), DbError> {

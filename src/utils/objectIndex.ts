@@ -77,6 +77,27 @@ export function ensureObjectIndex(
   notify();
 }
 
+/**
+ * Po zmianie nazwy bazy: wpisy przechodza pod nowa nazwe (bez ponownego indeksowania).
+ * W trakcie indeksowania lista baz jest juz nieaktualna — wpis polaczenia jest odrzucany
+ * (nastepne otwarcie palety zindeksuje je od nowa).
+ */
+export function renameIndexedDatabase(connectionId: string, from: string, to: string): void {
+  const idx = indexes.get(connectionId);
+  if (!idx) return;
+  if (idx.crawling || !idx.databases) {
+    indexes.delete(connectionId);
+  } else {
+    idx.databases = idx.databases.map((d) => (d === from ? to : d));
+    for (const map of [idx.objects, idx.failed] as Map<string, unknown>[]) {
+      if (!map.has(from)) continue;
+      map.set(to, map.get(from));
+      map.delete(from);
+    }
+  }
+  notify();
+}
+
 async function crawl(connectionId: string, idx: ConnectionIndex, priorityDb: string | undefined) {
   // Odswiezenie albo rozlaczenie podmienia/usuwa wpis — stary crawl konczy sie po cichu
   const current = () => indexes.get(connectionId) === idx;

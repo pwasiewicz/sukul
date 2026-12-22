@@ -11,7 +11,13 @@ import { EngineBadge } from "../ui/EngineBadge";
 import { ChevronDownIcon, ChevronRightIcon, DatabaseIcon } from "../ui/Icons";
 import { executeQuery, explainQuery } from "../../api/tauri";
 import { provideSqlCompletions } from "./sqlCompletion";
-import { emptySchemaCache, getDatabaseList, getSchemaCache, type SchemaCache } from "./schemaMetadata";
+import {
+  emptySchemaCache,
+  getDatabaseList,
+  getSchemaCache,
+  subscribeDatabaseRenames,
+  type SchemaCache,
+} from "./schemaMetadata";
 import { registerMonaco, tabModelPath } from "./editorModels";
 import { findParams, lexSql, splitStatements, statementAt, substituteParams } from "../../utils/sqlLexer";
 import { getBlankLineSeparates, getParamsEnabled, loadParamValues, saveParamValues } from "../../utils/querySettings";
@@ -254,6 +260,27 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
     return () => { cancelled = true; };
     // initialDatabase czytany w chwili zaladowania listy; zmiany obsluguje efekt nizej
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectionId, isLargeFile]);
+
+  // Zmiana nazwy bazy w drzewie: nowa lista baz, wybrana baza przechodzi na nowa nazwe
+  // (karty z ta baza poprawia AppLayout przez initialDatabase)
+  useEffect(() => {
+    if (!connectionId || isLargeFile) return;
+    let cancelled = false;
+    const unsubscribe = subscribeDatabaseRenames((connId, from, to) => {
+      if (connId !== connectionId) return;
+      setSelectedDb((prev) => (prev === from ? to : prev));
+      getDatabaseList(connectionId).then(
+        (dbs) => {
+          if (!cancelled) setDatabases(dbs);
+        },
+        () => {}
+      );
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [connectionId, isLargeFile]);
 
   // Sync dropdown to initialDatabase on tab switch (same connection, different database)

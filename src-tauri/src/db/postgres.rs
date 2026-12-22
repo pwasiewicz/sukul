@@ -7,9 +7,11 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
 use tokio_postgres::config::SslMode;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{AsyncMessage, CancelToken, Client};
 
+use super::rename::{self, NewDatabaseName};
 use super::types::*;
 use super::DatabaseBackend;
 
@@ -743,28 +745,39 @@ impl DatabaseBackend for PostgresBackend {
         result
     }
 
-    async fn rename_database(&self, database: &str, new_name: &str) -> Result<(), DbError> {
+    async fn rename_database(&self, database: &str, new_name: &NewDatabaseName) -> Result<(), DbError> {
         // Pula glowna (metadane, nowe sesje kart) laczy sie z baza domyslna polaczenia -
         // po zmianie jej nazwy polaczenie przestaloby dzialac
         if self.default_database() == Some(database) {
-            return Err(DbError::from(format!(
-                "\"{}\" is the default database of this connection. Change the database in the connection settings first.",
-                database
-            )));
+            return Err(rename::default_database_error(database));
         }
-        // Wlasne polaczenia metadanych do tej bazy blokowalyby ALTER DATABASE
+        let client = self.maintenance_client(database).await?;
+        // Wlasne polaczenia metadanych do tej bazy blokowalyby ALTER DATABASE. Zwalniane
+        // tuz przed nim (po laczeniu), zeby rownolegle zapytanie drzewa nie zdazylo otworzyc nowej puli
         if let Some(pool) = self.db_pools.lock().await.remove(database) {
             pool.close();
         }
-        let client = self.maintenance_client(database).await?;
-        client
+        let result = client
             .batch_execute(&format!(
                 "ALTER DATABASE {} RENAME TO {}",
                 quote_ident(database),
-                quote_ident(new_name)
+                quote_ident(new_name.as_str())
             ))
-            .await
-            .map_err(map_query_error)
+            .await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == Some(&SqlState::OBJECT_IN_USE) => {
+                let own_tabs = self
+                    .sessions
+                    .lock()
+                    .await
+                    .values()
+                    .filter(|s| !s.client.is_closed() && s.database.as_deref() == Some(database))
+                    .count();
+                Err(rename::database_in_use(map_query_error(e), Some(own_tabs)))
+            }
+            Err(e) => Err(map_query_error(e)),
+        }
     }
 
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {

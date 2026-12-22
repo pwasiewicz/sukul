@@ -68,6 +68,17 @@ export function useTabs({ workspace, activeConnections, onActiveConnectionChange
     setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, ...patch } : t)));
   }, []);
 
+  /** Po zmianie nazwy bazy: karty polaczenia ustawione na stara nazwe przechodza na nowa. */
+  const renameTabDatabase = useCallback((workspaceId: string, from: string, to: string) => {
+    setTabs((prev) =>
+      prev.some((t) => t.workspaceId === workspaceId && t.initialDatabase === from)
+        ? prev.map((t) =>
+            t.workspaceId === workspaceId && t.initialDatabase === from ? { ...t, initialDatabase: to } : t
+          )
+        : prev
+    );
+  }, []);
+
   const closeTab = useCallback(
     (tabId: string) => {
       setTabs((prev) => {
@@ -91,6 +102,7 @@ export function useTabs({ workspace, activeConnections, onActiveConnectionChange
     activeTab,
     createTab,
     updateTab,
+    renameTabDatabase,
     closeTab,
   };
 }

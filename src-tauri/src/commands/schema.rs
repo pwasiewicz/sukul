@@ -1,5 +1,6 @@
 use tauri::State;
 
+use crate::db::rename::NewDatabaseName;
 use crate::db::types::*;
 use crate::scriptgen::{
     batch_separator, delete_template, drop_statement, insert_template, select_template, update_template,
@@ -209,13 +210,6 @@ pub async fn rename_database(
     new_name: String,
     state: State<'_, AppState>,
 ) -> Result<(), DbError> {
-    let new_name = new_name.trim();
-    if new_name.is_empty() {
-        return Err(DbError::from("Database name cannot be empty".to_string()));
-    }
-    if new_name == database {
-        return Ok(());
-    }
     let backend = {
         let connections = state.connections.lock().await;
         connections
@@ -223,8 +217,12 @@ pub async fn rename_database(
             .cloned()
             .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
     };
-    log::info!("rename_database: {} -> {}", database, new_name);
-    backend.rename_database(&database, new_name).await
+    let new_name = NewDatabaseName::parse(&backend.engine(), &new_name)?;
+    if new_name.as_str() == database {
+        return Ok(());
+    }
+    log::info!("rename_database: {} -> {}", database, new_name.as_str());
+    backend.rename_database(&database, &new_name).await
 }
 
 /// "Script as" dla tabeli/widoku: CREATE z katalogu serwera, DROP, DROP + CREATE

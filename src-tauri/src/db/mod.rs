@@ -1,6 +1,7 @@
 pub mod mssql;
 pub mod mysql;
 pub mod postgres;
+pub mod rename;
 pub mod security;
 pub mod types;
 
@@ -175,8 +176,11 @@ pub trait DatabaseBackend: Send + Sync {
     async fn drop_database(&self, database: &str, force: bool) -> Result<(), DbError>;
 
     /// Zmienia nazwe bazy `database` na `new_name`. Serwer odmowi (PG/MSSQL), jesli ktos
-    /// jest do niej polaczony; wlasne polaczenia metadanych do tej bazy sa zwalniane.
-    async fn rename_database(&self, database: &str, new_name: &str) -> Result<(), DbError>;
+    /// jest do niej polaczony (blad mowi, ile to kart aplikacji); wlasne polaczenia
+    /// metadanych do tej bazy sa zwalniane. Domyslnie: silnik tego nie umie.
+    async fn rename_database(&self, _database: &str, _new_name: &rename::NewDatabaseName) -> Result<(), DbError> {
+        Err(rename::unsupported())
+    }
 
     /// Konta i role (folder Security w drzewie).
     fn security(&self) -> &dyn SecurityAdmin;

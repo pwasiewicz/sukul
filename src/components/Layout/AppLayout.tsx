@@ -131,6 +131,7 @@ export function AppLayout({
     activeTab,
     createTab,
     updateTab,
+    renameTabDatabase,
     closeTab,
   } = useTabs({ workspace, activeConnections, onActiveConnectionChange });
 
@@ -903,6 +904,7 @@ export function AppLayout({
                 onDisconnect={handleTreeDisconnect}
                 onAddFolder={onAddFolder}
                 onRenameFolder={onRenameFolder}
+                onDatabaseRenamed={renameTabDatabase}
                 onDeleteItem={handleTreeDeleteItem}
                 onMoveItem={onMoveItem}
                 onToggleFolder={onToggleFolder}
