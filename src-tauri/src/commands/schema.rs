@@ -201,6 +201,32 @@ pub async fn drop_database(
     backend.drop_database(&database, force).await
 }
 
+/// Zmienia nazwe bazy (F2 w drzewie).
+#[tauri::command]
+pub async fn rename_database(
+    connection_id: String,
+    database: String,
+    new_name: String,
+    state: State<'_, AppState>,
+) -> Result<(), DbError> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        return Err(DbError::from("Database name cannot be empty".to_string()));
+    }
+    if new_name == database {
+        return Ok(());
+    }
+    let backend = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
+    };
+    log::info!("rename_database: {} -> {}", database, new_name);
+    backend.rename_database(&database, new_name).await
+}
+
 /// "Script as" dla tabeli/widoku: CREATE z katalogu serwera, DROP, DROP + CREATE
 /// i szablony SELECT/INSERT/UPDATE/DELETE z parametrami `:nazwa`.
 #[tauri::command]

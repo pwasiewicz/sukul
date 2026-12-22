@@ -43,6 +43,7 @@ pub fn run() {
             commands::schema::get_schema_columns,
             commands::schema::build_select_query,
             commands::schema::drop_database,
+            commands::schema::rename_database,
             commands::schema::script_object,
             commands::schema::script_table_child,
             commands::security::security_list,

@@ -174,6 +174,10 @@ pub trait DatabaseBackend: Send + Sync {
     /// sa zwalniane w obu trybach.
     async fn drop_database(&self, database: &str, force: bool) -> Result<(), DbError>;
 
+    /// Zmienia nazwe bazy `database` na `new_name`. Serwer odmowi (PG/MSSQL), jesli ktos
+    /// jest do niej polaczony; wlasne polaczenia metadanych do tej bazy sa zwalniane.
+    async fn rename_database(&self, database: &str, new_name: &str) -> Result<(), DbError>;
+
     /// Konta i role (folder Security w drzewie).
     fn security(&self) -> &dyn SecurityAdmin;
 }

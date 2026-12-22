@@ -99,6 +99,10 @@ export const TAURI_COMMANDS = {
     logPrefix: "drop_database",
     errorMessage: "Failed to drop database",
   },
+  renameDatabase: {
+    logPrefix: "rename_database",
+    errorMessage: "Failed to rename database",
+  },
   getSchemaColumns: {
     logPrefix: "get_schema_columns",
     errorMessage: "Failed to load columns",

@@ -112,6 +112,10 @@ export async function dropDatabase(connectionId: string, database: string, force
   return invoke<void>("drop_database", { connectionId, database, force });
 }
 
+export async function renameDatabase(connectionId: string, database: string, newName: string): Promise<void> {
+  return invoke<void>("rename_database", { connectionId, database, newName });
+}
+
 // Security: konta i role
 
 export async function securityList(connectionId: string, folder: SecurityFolder): Promise<PrincipalItem[]> {

@@ -890,6 +890,38 @@ impl DatabaseBackend for MssqlBackend {
         format!("SELECT TOP {} * FROM {}.{};", limit, quote_ident(schema), quote_ident(table))
     }
 
+    async fn rename_database(&self, database: &str, new_name: &str) -> Result<(), DbError> {
+        // Polaczenie metadanych moze stac w tej bazie - MODIFY NAME wymaga wylacznosci
+        *self.meta.lock().await = None;
+
+        // Nowe polaczenie startuje w bazie domyslnej (Database= albo domyslna loginu) -
+        // po zmianie jej nazwy kolejne polaczenia by nie przeszly
+        let mut client = self.quick_client().await?;
+        let current: Option<String> = client
+            .simple_query("SELECT DB_NAME()")
+            .await
+            .map_err(map_tiberius_error)?
+            .into_row()
+            .await
+            .map_err(map_tiberius_error)?
+            .and_then(|r| r.get::<&str, _>(0).map(str::to_string));
+        if current.is_some_and(|c| c.eq_ignore_ascii_case(database)) {
+            return Err(DbError::from(format!(
+                "\"{}\" is the default database of this connection. Change the database in the connection settings first.",
+                database
+            )));
+        }
+        client.execute("USE [master]", &[]).await.map_err(map_tiberius_error)?;
+        client
+            .execute(
+                format!("ALTER DATABASE {} MODIFY NAME = {}", quote_ident(database), quote_ident(new_name)),
+                &[],
+            )
+            .await
+            .map_err(map_tiberius_error)?;
+        Ok(())
+    }
+
     async fn drop_database(&self, database: &str, force: bool) -> Result<(), DbError> {
         // Polaczenie metadanych moze stac w tej bazie (Database= w connection stringu)
         *self.meta.lock().await = None;

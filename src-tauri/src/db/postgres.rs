@@ -743,6 +743,30 @@ impl DatabaseBackend for PostgresBackend {
         result
     }
 
+    async fn rename_database(&self, database: &str, new_name: &str) -> Result<(), DbError> {
+        // Pula glowna (metadane, nowe sesje kart) laczy sie z baza domyslna polaczenia -
+        // po zmianie jej nazwy polaczenie przestaloby dzialac
+        if self.default_database() == Some(database) {
+            return Err(DbError::from(format!(
+                "\"{}\" is the default database of this connection. Change the database in the connection settings first.",
+                database
+            )));
+        }
+        // Wlasne polaczenia metadanych do tej bazy blokowalyby ALTER DATABASE
+        if let Some(pool) = self.db_pools.lock().await.remove(database) {
+            pool.close();
+        }
+        let client = self.maintenance_client(database).await?;
+        client
+            .batch_execute(&format!(
+                "ALTER DATABASE {} RENAME TO {}",
+                quote_ident(database),
+                quote_ident(new_name)
+            ))
+            .await
+            .map_err(map_query_error)
+    }
+
     fn build_select_query(&self, schema: &str, table: &str, limit: u32) -> String {
         format!("SELECT * FROM {}.{} LIMIT {};", quote_ident(schema), quote_ident(table), limit)
     }

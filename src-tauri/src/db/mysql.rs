@@ -626,6 +626,13 @@ impl DatabaseBackend for MysqlBackend {
             .collect())
     }
 
+    async fn rename_database(&self, _database: &str, _new_name: &str) -> Result<(), DbError> {
+        Err(DbError::from(
+            "MySQL cannot rename a database. Create a new one and move the tables with RENAME TABLE old_db.t TO new_db.t."
+                .to_string(),
+        ))
+    }
+
     async fn drop_database(&self, database: &str, force: bool) -> Result<(), DbError> {
         // Niedostepny serwer nie moze zawiesic operacji (i dialogu) na czas TCP
         let mut conn = tokio::time::timeout(MAINTENANCE_CONNECT_TIMEOUT, self.pool.get_conn())
