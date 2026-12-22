@@ -1,7 +1,11 @@
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use serde::Serialize;
+
+use crate::db::progress::QueryProgress;
 use crate::db::types::{effective_max_rows, DbError, EndTransactionResult, ExplainResult, MultiQueryResult, TxStatus};
 use crate::db::DatabaseBackend;
 use crate::state::AppState;
@@ -23,13 +27,39 @@ pub async fn execute_query(
     sql: String,
     database: Option<String>,
     max_rows: Option<u32>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<MultiQueryResult, DbError> {
     let backend = backend(&state, &connection_id).await?;
 
-    backend
-        .execute_query(&query_id, &sql, database.as_deref(), effective_max_rows(max_rows))
-        .await
+    let progress = Arc::new(QueryProgress::default());
+    let ticker = tauri::async_runtime::spawn(report_progress(app, query_id.clone(), progress.clone()));
+    let result = backend
+        .execute_query(&query_id, &sql, database.as_deref(), effective_max_rows(max_rows), &progress)
+        .await;
+    ticker.abort();
+    result
+}
+
+#[derive(Clone, Serialize)]
+struct QueryProgressEvent {
+    query_id: String,
+    rows: u64,
+}
+
+/// Co `PROGRESS_INTERVAL` wysyla `query-progress` z liczba odebranych wierszy — tylko gdy
+/// sie zmienila (zapytanie bez wierszy nie generuje zdarzen). Przerywane przez `abort()`.
+async fn report_progress(app: AppHandle, query_id: String, progress: Arc<QueryProgress>) {
+    const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+    let mut sent = 0;
+    loop {
+        tokio::time::sleep(PROGRESS_INTERVAL).await;
+        let rows = progress.rows();
+        if rows != sent {
+            sent = rows;
+            let _ = app.emit("query-progress", QueryProgressEvent { query_id: query_id.clone(), rows });
+        }
+    }
 }
 
 #[tauri::command]

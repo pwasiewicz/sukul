@@ -44,9 +44,6 @@ interface ParsedPlan {
 interface PlanViewerProps {
   plan: ExplainResult | null;
   engine?: DatabaseEngine;
-  isLoading: boolean;
-  onCancel?: () => void;
-  isCancelling?: boolean;
 }
 
 function mkNode(p: Partial<PlanNode> & { type: string }): PlanNode {
@@ -793,9 +790,6 @@ const Insights = memo(function Insights({
 export const PlanViewer = memo(function PlanViewer({
   plan,
   engine,
-  isLoading,
-  onCancel,
-  isCancelling = false,
 }: PlanViewerProps) {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [stmtIdx, setStmtIdx] = useState(0);
@@ -885,24 +879,6 @@ export const PlanViewer = memo(function PlanViewer({
     },
     [graph],
   );
-
-  if (isLoading) {
-    return (
-      <div className="h-full flex items-center justify-center gap-3">
-        <div className="w-4 h-4 border-2 border-accent border-t-transparent rounded-full animate-spin" />
-        <span className="text-text-secondary text-xs">Generating execution plan...</span>
-        {onCancel && (
-          <button
-            onClick={onCancel}
-            disabled={isCancelling}
-            className="px-2 py-0.5 text-xs bg-error/20 text-error border border-error/30 rounded hover:bg-error/30 transition-colors cursor-pointer disabled:opacity-50"
-          >
-            Cancel
-          </button>
-        )}
-      </div>
-    );
-  }
 
   if (!plan) {
     return (

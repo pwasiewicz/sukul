@@ -13,6 +13,7 @@ use tokio_postgres::{AsyncMessage, CancelToken, Client};
 
 use super::rename::{self, NewDatabaseName};
 use super::types::*;
+use super::progress::QueryProgress;
 use super::DatabaseBackend;
 
 mod details;
@@ -316,6 +317,7 @@ impl DatabaseBackend for PostgresBackend {
         sql: &str,
         database: Option<&str>,
         max_rows: usize,
+        progress: &QueryProgress,
     ) -> Result<MultiQueryResult, DbError> {
         let session = self.session_for(query_id, database).await?;
         let _exec = session.exec_lock.lock().await;
@@ -396,6 +398,7 @@ impl DatabaseBackend for PostgresBackend {
                     let mut result_rows: Vec<Vec<serde_json::Value>> = Vec::new();
                     let mut truncated = false;
                     while let Some(row) = stream.try_next().await? {
+                        progress.add_row();
                         if result_rows.len() >= max_rows {
                             truncated = true;
                             break;

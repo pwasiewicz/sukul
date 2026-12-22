@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { trackQueryProgress } from "../utils/queryProgress";
 import type {
   Workspace,
   MultiQueryResult,
@@ -63,13 +64,17 @@ export async function executeQuery(
   sql: string,
   database: string | null
 ): Promise<MultiQueryResult> {
-  return invoke<MultiQueryResult>("execute_query", {
-    connectionId,
+  // Czas i wiersze na zywo (pasek statusu, panel wynikow) — `queryId` = id karty
+  return trackQueryProgress(
     queryId,
-    sql,
-    database,
-    maxRows: getMaxRows(),
-  });
+    invoke<MultiQueryResult>("execute_query", {
+      connectionId,
+      queryId,
+      sql,
+      database,
+      maxRows: getMaxRows(),
+    })
+  );
 }
 
 /** Zamyka dedykowana sesje DB karty (wolane przy zamknieciu karty). */

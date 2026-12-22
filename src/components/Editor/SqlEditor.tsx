@@ -10,6 +10,7 @@ import { normalizeError } from "../../utils/errors";
 import { EngineBadge } from "../ui/EngineBadge";
 import { ChevronDownIcon, ChevronRightIcon, DatabaseIcon } from "../ui/Icons";
 import { executeQuery, explainQuery } from "../../api/tauri";
+import { trackQueryProgress } from "../../utils/queryProgress";
 import { provideSqlCompletions } from "./sqlCompletion";
 import { emptySchemaCache, getDatabaseList, getSchemaCache, type SchemaCache } from "./schemaMetadata";
 import { onDatabaseRenamed } from "../../utils/databaseEvents";
@@ -442,7 +443,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
     try {
       const result = await runSilent(
         "explainQuery",
-        () => explainQuery(connectionId, queryText, selectedDbRef.current ?? null)
+        () => trackQueryProgress(tabId, explainQuery(connectionId, queryText, selectedDbRef.current ?? null))
       );
       onExplainResult(tabId, result);
     } catch (e) {

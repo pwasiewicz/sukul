@@ -4,6 +4,7 @@ import { ListIcon, MessageIcon, PlanIcon, ChevronRightIcon } from "../ui/Icons";
 import type { QueryResult, QueryMessage, DbError, ExplainResult, DatabaseEngine } from "../../types/database";
 import { ResultsGrid } from "./ResultsGrid";
 import { MessagesPanel } from "./MessagesPanel";
+import { QueryProgress } from "./QueryProgress";
 
 // Plan wykonania rzadko uzywany — osobny chunk, ladowany przy pierwszym EXPLAIN
 const PlanViewer = lazy(() => import("./PlanViewer").then((m) => ({ default: m.PlanViewer })));
@@ -21,6 +22,8 @@ interface ResultsPanelProps {
   /** Uruchomiony SQL — do zgadniecia tabeli przy Copy as INSERT */
   executedSql?: string;
   engine?: DatabaseEngine;
+  /** Id karty — czas i wiersze trwajacego zapytania */
+  queryId?: string;
   isLoading: boolean;
   onCancel?: () => void;
   isCancelling?: boolean;
@@ -37,6 +40,7 @@ export const ResultsPanel = memo(function ResultsPanel({
   onGoToLine,
   executedSql,
   engine,
+  queryId,
   isLoading,
   onCancel,
   isCancelling = false,
@@ -109,7 +113,9 @@ export const ResultsPanel = memo(function ResultsPanel({
       </div>
 
       <div className="flex-1 overflow-hidden">
-        {activeTab === "results" ? (
+        {isLoading ? (
+          <Executing queryId={queryId} onCancel={onCancel} isCancelling={isCancelling} />
+        ) : activeTab === "results" ? (
           results && hasMultipleResults ? (
             <StackedResults
               results={results}
@@ -117,18 +123,12 @@ export const ResultsPanel = memo(function ResultsPanel({
               engine={engine}
               collapsedSections={collapsedSections}
               onToggleSection={toggleSection}
-              isLoading={isLoading}
-              onCancel={onCancel}
-              isCancelling={isCancelling}
             />
           ) : (
             <ResultsGrid
               result={results?.[0] ?? null}
               engine={engine}
               sourceTable={sourceTables[0] ?? null}
-              isLoading={isLoading}
-              onCancel={onCancel}
-              isCancelling={isCancelling}
             />
           )
         ) : activeTab === "messages" ? (
@@ -139,18 +139,12 @@ export const ResultsPanel = memo(function ResultsPanel({
             onGoToLine={onGoToLine}
             totalExecutionTimeMs={totalExecutionTimeMs}
             error={error}
-            isLoading={isLoading}
-            onCancel={onCancel}
-            isCancelling={isCancelling}
           />
         ) : (
           <Suspense fallback={null}>
             <PlanViewer
               plan={explainResult ?? null}
               engine={engine}
-              isLoading={isLoading}
-              onCancel={onCancel}
-              isCancelling={isCancelling}
             />
           </Suspense>
         )}
@@ -183,6 +177,34 @@ function PanelTab({
   );
 }
 
+/** Trwajace zapytanie (takze EXPLAIN) — jedno dla wszystkich zakladek: czas, wiersze, Cancel */
+function Executing({
+  queryId,
+  onCancel,
+  isCancelling,
+}: {
+  queryId?: string;
+  onCancel?: () => void;
+  isCancelling: boolean;
+}) {
+  return (
+    <div className="h-full flex flex-col items-center justify-center bg-bg-tertiary gap-3">
+      <div className="w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin" />
+      <span className="text-text-secondary text-sm">Executing query…</span>
+      <QueryProgress tabId={queryId} className="text-text-muted text-xs" />
+      {onCancel && (
+        <button
+          onClick={onCancel}
+          disabled={isCancelling}
+          className="px-3 py-1 text-xs bg-error/15 text-error border border-error/30 rounded-md hover:bg-error/25 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+        >
+          {isCancelling ? "Cancelling..." : "Cancel"}
+        </button>
+      )}
+    </div>
+  );
+}
+
 // --- Stacked SSMS-style results ---
 
 interface StackedResultsProps {
@@ -191,9 +213,6 @@ interface StackedResultsProps {
   engine?: DatabaseEngine;
   collapsedSections: Set<number>;
   onToggleSection: (index: number) => void;
-  isLoading: boolean;
-  onCancel?: () => void;
-  isCancelling?: boolean;
 }
 
 function StackedResults({
@@ -202,9 +221,6 @@ function StackedResults({
   engine,
   collapsedSections,
   onToggleSection,
-  isLoading,
-  onCancel,
-  isCancelling,
 }: StackedResultsProps) {
   return (
     <div className="h-full flex flex-col overflow-auto">
@@ -245,9 +261,6 @@ function StackedResults({
                       result={result}
                       engine={engine}
                       sourceTable={sourceTables[i] ?? null}
-                      isLoading={i === 0 && isLoading}
-                      onCancel={i === 0 ? onCancel : undefined}
-                      isCancelling={i === 0 ? isCancelling : false}
                     />
                   </LazyMount>
                 )}

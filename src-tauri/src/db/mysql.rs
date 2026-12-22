@@ -7,6 +7,7 @@ use std::time::Instant;
 use tokio::sync::Mutex;
 
 use super::types::*;
+use super::progress::QueryProgress;
 use super::DatabaseBackend;
 
 mod details;
@@ -159,6 +160,7 @@ impl DatabaseBackend for MysqlBackend {
         sql: &str,
         database: Option<&str>,
         max_rows: usize,
+        progress: &QueryProgress,
     ) -> Result<MultiQueryResult, DbError> {
         let session = self.session(query_id).await;
         let mut slot = session.lock().await;
@@ -200,6 +202,7 @@ impl DatabaseBackend for MysqlBackend {
                 let mut result_rows: Vec<Vec<serde_json::Value>> = Vec::new();
                 let mut truncated = false;
                 while let Some(row) = query_result.next().await? {
+                    progress.add_row();
                     if result_rows.len() >= max_rows {
                         truncated = true;
                         continue;

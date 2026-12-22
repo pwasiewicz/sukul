@@ -16,9 +16,6 @@ interface ResultsGridProps {
   engine?: DatabaseEngine;
   /** Tabela z `SELECT ... FROM t` — nazwa w Copy as INSERT (inaczej placeholder) */
   sourceTable?: string | null;
-  isLoading: boolean;
-  onCancel?: () => void;
-  isCancelling?: boolean;
 }
 
 type CopyFormat = "tsv" | "tsv-headers" | "csv" | "json" | "markdown" | "insert" | "columns";
@@ -217,9 +214,6 @@ export const ResultsGrid = memo(function ResultsGrid({
   result,
   engine,
   sourceTable,
-  isLoading,
-  onCancel,
-  isCancelling = false,
 }: ResultsGridProps) {
   const { runSilent } = useTauriCommand();
   const { showToast } = useToast();
@@ -773,24 +767,6 @@ export const ResultsGrid = memo(function ResultsGrid({
       setBusyMessage(null);
     }
   }, [result, runSilent, showToast]);
-
-  if (isLoading) {
-    return (
-      <div className="h-full flex flex-col items-center justify-center bg-bg-tertiary gap-3">
-        <div className="w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin" />
-        <span className="text-text-secondary text-sm">Executing query…</span>
-        {onCancel && (
-          <button
-            onClick={onCancel}
-            disabled={isCancelling}
-            className="px-3 py-1 text-xs bg-error/15 text-error border border-error/30 rounded-md hover:bg-error/25 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-          >
-            {isCancelling ? "Cancelling..." : "Cancel"}
-          </button>
-        )}
-      </div>
-    );
-  }
 
   if (!result) {
     return (

@@ -1,6 +1,7 @@
 pub mod mssql;
 pub mod mysql;
 pub mod postgres;
+pub mod progress;
 pub mod rename;
 pub mod security;
 pub mod types;
@@ -61,13 +62,15 @@ pub trait DatabaseBackend: Send + Sync {
 
     /// Wykonuje SQL w dedykowanej sesji karty `query_id` (stan sesji - SET, tabele
     /// tymczasowe, transakcje - przezywa miedzy uruchomieniami w tej karcie).
-    /// Kazdy result set jest ucinany do `max_rows` wierszy.
+    /// Kazdy result set jest ucinany do `max_rows` wierszy. Kazdy wiersz odebrany z serwera
+    /// zwieksza `progress` (licznik na zywo w UI).
     async fn execute_query(
         &self,
         query_id: &str,
         sql: &str,
         database: Option<&str>,
         max_rows: usize,
+        progress: &progress::QueryProgress,
     ) -> Result<MultiQueryResult, DbError>;
 
     /// Zamyka sesje karty (np. po zamknieciu karty). Brak sesji = no-op.

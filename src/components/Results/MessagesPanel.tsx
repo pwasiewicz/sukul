@@ -9,9 +9,6 @@ interface MessagesPanelProps {
   /** Zapytanie zakonczone (sa wyniki) — bez wynikow i bledu nie ma czego pokazac */
   completed: boolean;
   engine?: DatabaseEngine;
-  isLoading: boolean;
-  onCancel?: () => void;
-  isCancelling?: boolean;
   /** Dwuklik na komunikacie z linia edytora */
   onGoToLine?: (line: number) => void;
 }
@@ -35,9 +32,6 @@ export const MessagesPanel = memo(function MessagesPanel({
   error,
   completed,
   engine,
-  isLoading,
-  onCancel,
-  isCancelling = false,
   onGoToLine,
 }: MessagesPanelProps) {
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE);
@@ -51,23 +45,6 @@ export const MessagesPanel = memo(function MessagesPanel({
   const list = messages ?? EMPTY;
   // Blad bez komunikatu (zerwane polaczenie, blad przed wyslaniem) — pokazany osobno na koncu
   const errorShown = useMemo(() => list.some((m) => m.kind === "error"), [list]);
-
-  if (isLoading) {
-    return (
-      <div className="h-full flex flex-col items-center justify-center bg-bg-tertiary gap-3">
-        <span className="text-text-muted text-sm animate-pulse">Executing query...</span>
-        {onCancel && (
-          <button
-            onClick={onCancel}
-            disabled={isCancelling}
-            className="px-3 py-1 text-xs bg-error/20 text-error border border-error/30 rounded hover:bg-error/30 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-          >
-            {isCancelling ? "Cancelling..." : "Cancel"}
-          </button>
-        )}
-      </div>
-    );
-  }
 
   if (!completed && !error && list.length === 0) {
     return (

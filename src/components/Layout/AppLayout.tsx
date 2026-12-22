@@ -48,6 +48,7 @@ import {
 import type { SearchItem, SearchPickMode } from "../Search/ObjectSearch";
 import { disposeTabModel } from "../Editor/editorModels";
 import { pruneSchemaCaches } from "../Editor/schemaMetadata";
+import { QueryProgress } from "../Results/QueryProgress";
 
 const MAX_EXECUTED_SQL = 100_000;
 
@@ -1050,6 +1051,7 @@ export function AppLayout({
                   explainResult={activeTab.explainResult}
                   executedSql={activeTab.executedSql}
                   engine={tabEngine}
+                  queryId={activeTab.id}
                   isLoading={activeTab.isExecuting}
                   onCancel={tabConnectionId && activeTab.isExecuting ? handleCancelQuery : undefined}
                   isCancelling={isCancellingQuery}
@@ -1105,6 +1107,7 @@ export function AppLayout({
               <>
                 <span className="w-3 h-3 border-[1.5px] border-accent border-t-transparent rounded-full animate-spin" />
                 <span>Executing…</span>
+                <QueryProgress tabId={activeTab.id} className="text-text-muted" />
               </>
             ) : activeTab.queryError ? (
               <>
