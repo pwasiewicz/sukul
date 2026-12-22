@@ -153,6 +153,17 @@ impl PostgresBackend {
         self.base_config.get_dbname().or(self.base_config.get_user())
     }
 
+    /// Zamyka pule metadanych bazy `database` (DROP/RENAME). true = byla otwarta.
+    async fn close_db_pool(&self, database: &str) -> bool {
+        match self.db_pools.lock().await.remove(database) {
+            Some(pool) => {
+                pool.close();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Osobne polaczenie do bazy innej niz `except` (PG nie pozwala usunac bazy,
     /// do ktorej jest sie podlaczonym).
     async fn maintenance_client(&self, except: &str) -> Result<Client, DbError> {
@@ -726,9 +737,7 @@ impl DatabaseBackend for PostgresBackend {
         let default_db = self.default_database().map(str::to_string);
 
         // Wlasne polaczenia metadanych do tej bazy blokowalyby DROP
-        if let Some(pool) = self.db_pools.lock().await.remove(database) {
-            pool.close();
-        }
+        self.close_db_pool(database).await;
         if default_db.as_deref() == Some(database) {
             self.pool.retain(|_, _| false);
         }
@@ -752,18 +761,22 @@ impl DatabaseBackend for PostgresBackend {
             return Err(rename::default_database_error(database));
         }
         let client = self.maintenance_client(database).await?;
+        let sql = format!(
+            "ALTER DATABASE {} RENAME TO {}",
+            quote_ident(database),
+            quote_ident(new_name.as_str())
+        );
         // Wlasne polaczenia metadanych do tej bazy blokowalyby ALTER DATABASE. Zwalniane
-        // tuz przed nim (po laczeniu), zeby rownolegle zapytanie drzewa nie zdazylo otworzyc nowej puli
-        if let Some(pool) = self.db_pools.lock().await.remove(database) {
-            pool.close();
+        // tuz przed nim (po laczeniu). Wypozyczone polaczenie zamknietej puli konczy sie po
+        // zwrocie - serwer czeka na takie do 5 s. Gdy rownolegle zapytanie drzewa zdazylo
+        // otworzyc nowa pule, jest zamykana i proba powtarzana raz.
+        self.close_db_pool(database).await;
+        let mut result = client.batch_execute(&sql).await;
+        if matches!(&result, Err(e) if e.code() == Some(&SqlState::OBJECT_IN_USE))
+            && self.close_db_pool(database).await
+        {
+            result = client.batch_execute(&sql).await;
         }
-        let result = client
-            .batch_execute(&format!(
-                "ALTER DATABASE {} RENAME TO {}",
-                quote_ident(database),
-                quote_ident(new_name.as_str())
-            ))
-            .await;
         match result {
             Ok(()) => Ok(()),
             Err(e) if e.code() == Some(&SqlState::OBJECT_IN_USE) => {

@@ -178,8 +178,13 @@ pub trait DatabaseBackend: Send + Sync {
     /// Zmienia nazwe bazy `database` na `new_name`. Serwer odmowi (PG/MSSQL), jesli ktos
     /// jest do niej polaczony (blad mowi, ile to kart aplikacji); wlasne polaczenia
     /// metadanych do tej bazy sa zwalniane. Domyslnie: silnik tego nie umie.
+    ///
+    /// Kontrakt: bazy domyslnej polaczenia NIE zmieniamy (`rename::default_database_error`) -
+    /// kolejne polaczenia (pula, nowe karty) startuja w niej i przestalyby dzialac. Kazdy
+    /// silnik ustala ja po swojemu: PG z konfiguracji, MSSQL pyta serwer (moze to byc baza
+    /// domyslna loginu, nie tylko `Database=`).
     async fn rename_database(&self, _database: &str, _new_name: &rename::NewDatabaseName) -> Result<(), DbError> {
-        Err(rename::unsupported())
+        Err(rename::unsupported(&self.engine()))
     }
 
     /// Konta i role (folder Security w drzewie).

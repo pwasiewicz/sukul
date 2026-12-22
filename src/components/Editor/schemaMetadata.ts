@@ -10,6 +10,7 @@ import {
   getSchemas,
   getTables,
 } from "../../api/tauri";
+import { onDatabaseRenamed } from "../../utils/databaseEvents";
 
 export interface CachedTable {
   name: string;
@@ -87,23 +88,11 @@ export function invalidateSchemaCache(connectionId: string, database?: string) {
   }
 }
 
-type DatabaseRenameListener = (connectionId: string, from: string, to: string) => void;
-const renameListeners = new Set<DatabaseRenameListener>();
-
-/** Edytor slucha zmian nazw baz: lista baz w selektorze i wybrana baza karty. */
-export function subscribeDatabaseRenames(listener: DatabaseRenameListener): () => void {
-  renameListeners.add(listener);
-  return () => {
-    renameListeners.delete(listener);
-  };
-}
-
-/** Po zmianie nazwy bazy: lista baz polaczenia i metadane tej bazy od nowa (inne bazy zostaja). */
-export function databaseRenamed(connectionId: string, from: string, to: string) {
+// Po zmianie nazwy bazy: lista baz polaczenia i metadane tej bazy od nowa (inne bazy zostaja)
+onDatabaseRenamed(({ connectionId, from }) => {
   databaseLists.delete(connectionId);
   schemaCaches.delete(cacheKey(connectionId, from));
-  renameListeners.forEach((l) => l(connectionId, from, to));
-}
+});
 
 /** Usuwa cache rozlaczonych polaczen (runtime id po ponownym polaczeniu jest nowe). */
 export function pruneSchemaCaches(activeConnectionIds: Set<string>) {

@@ -1,6 +1,6 @@
 use tauri::State;
 
-use crate::db::rename::NewDatabaseName;
+use crate::db::rename::{self, NewDatabaseName};
 use crate::db::types::*;
 use crate::scriptgen::{
     batch_separator, delete_template, drop_statement, insert_template, select_template, update_template,
@@ -217,8 +217,12 @@ pub async fn rename_database(
             .cloned()
             .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
     };
-    let new_name = NewDatabaseName::parse(&backend.engine(), &new_name)?;
-    if new_name.as_str() == database {
+    let engine = backend.engine();
+    if !rename::can_rename_database(&engine) {
+        return Err(rename::unsupported(&engine));
+    }
+    let new_name = NewDatabaseName::parse(&engine, &new_name)?;
+    if new_name.is_unchanged(&database) {
         return Ok(());
     }
     log::info!("rename_database: {} -> {}", database, new_name.as_str());

@@ -5,6 +5,7 @@
 
 import { getDatabases, getObjectIndex } from "../api/tauri";
 import { formatError, normalizeError } from "./errors";
+import { onDatabaseRenamed } from "./databaseEvents";
 import type { ObjectInfo } from "../types/database";
 
 export interface ConnectionIndex {
@@ -82,6 +83,8 @@ export function ensureObjectIndex(
  * W trakcie indeksowania lista baz jest juz nieaktualna — wpis polaczenia jest odrzucany
  * (nastepne otwarcie palety zindeksuje je od nowa).
  */
+onDatabaseRenamed(({ connectionId, from, to }) => renameIndexedDatabase(connectionId, from, to));
+
 export function renameIndexedDatabase(connectionId: string, from: string, to: string): void {
   const idx = indexes.get(connectionId);
   if (!idx) return;

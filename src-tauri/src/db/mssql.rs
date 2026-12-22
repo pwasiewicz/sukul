@@ -916,18 +916,22 @@ impl DatabaseBackend for MssqlBackend {
         // a tej nazwy i tak nie zmieniamy (sprawdzenie nizej).
 
         // Nowe polaczenie startuje w bazie domyslnej (Database= albo domyslna loginu) -
-        // po zmianie jej nazwy kolejne polaczenia by nie przeszly. Sprawdzenie i przejscie
-        // do master jednym wsadem.
+        // po zmianie jej nazwy kolejne polaczenia by nie przeszly. Nazwy porownuje serwer
+        // (DB_ID wg kolacji serwera, takze poza ASCII). Sprawdzenie i przejscie do master
+        // jednym wsadem - literal zamiast parametru, bo USE w sp_executesql nie przetrwa wsadu.
         let mut client = self.quick_client().await?;
-        let current: Option<String> = client
-            .simple_query("SELECT DB_NAME(); USE [master];")
+        let is_default: Option<i32> = client
+            .simple_query(format!(
+                "SELECT CASE WHEN DB_ID() = DB_ID({}) THEN 1 ELSE 0 END; USE [master];",
+                sql_string(database)
+            ))
             .await
             .map_err(map_tiberius_error)?
             .into_row()
             .await
             .map_err(map_tiberius_error)?
-            .and_then(|r| r.get::<&str, _>(0).map(str::to_string));
-        if current.is_some_and(|c| c.eq_ignore_ascii_case(database)) {
+            .and_then(|r| r.get::<i32, _>(0));
+        if is_default == Some(1) {
             return Err(rename::default_database_error(database));
         }
         let result = client

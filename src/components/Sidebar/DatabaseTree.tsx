@@ -56,8 +56,8 @@ import {
 } from "../../api/tauri";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
 import { DropDatabaseDialog } from "./DropDatabaseDialog";
-import { databaseRenamed, invalidateSchemaCache } from "../Editor/schemaMetadata";
-import { renameIndexedDatabase } from "../../utils/objectIndex";
+import { invalidateSchemaCache } from "../Editor/schemaMetadata";
+import { emitDatabaseRenamed } from "../../utils/databaseEvents";
 import { canRenameDatabase } from "../../utils/engineCapabilities";
 import { principalNodes, securityCategory, useSecurityTree } from "./useSecurityTree";
 import { databaseSecurity, ROLE_FOLDERS, SERVER_SECURITY } from "../../utils/principal";
@@ -84,8 +84,6 @@ interface DatabaseTreeProps {
   onDisconnect: (workspaceId: string) => void;
   onAddFolder: (name: string, parentFolderId: string | null) => void;
   onRenameFolder: (folderId: string, newName: string) => void;
-  /** Baza przemianowana na serwerze — karty ustawione na stara nazwe przechodza na nowa. */
-  onDatabaseRenamed: (workspaceId: string, from: string, to: string) => void;
   onDeleteItem: (id: string) => void;
   onMoveItem: (itemId: string, targetFolderId: string | null) => void;
   onToggleFolder: (folderId: string) => void;
@@ -270,7 +268,6 @@ export const DatabaseTree = memo(function DatabaseTree({
   onDisconnect,
   onAddFolder,
   onRenameFolder,
-  onDatabaseRenamed,
   onDeleteItem,
   onMoveItem,
   onToggleFolder,
@@ -549,8 +546,14 @@ export const DatabaseTree = memo(function DatabaseTree({
     };
   }, []);
 
+  /**
+   * Laduje dzieci wezla. Serwer: lista baz od nowa. Domyslnie (Refresh, polaczenie) stare
+   * poddrzewa baz sa zwijane — inaczej rozwiniete bazy zostalyby puste. `keepExcept`
+   * (DROP/RESTORE/RENAME): zaladowane dzieci pozostalych baz i folderu Security zostaja,
+   * odrzucane tylko dla podanych id wezlow.
+   */
   const loadChildren = useCallback(
-    async (node: DbTreeNode) => {
+    async (node: DbTreeNode, opts?: { keepExcept?: ReadonlySet<string> }) => {
       if (!node.meta?.connectionId || !node.meta.workspaceId) return;
       const connId = node.meta.connectionId;
       const wsId = node.meta.workspaceId;
@@ -573,6 +576,20 @@ export const DatabaseTree = memo(function DatabaseTree({
             children.push(
               securityCategory(wsId, SERVER_SECURITY[engine], { connectionId: connId, workspaceId: wsId, engine })
             );
+            const keepExcept = opts?.keepExcept;
+            const previous = dbChildrenRef.current.get(wsId);
+            if (keepExcept && previous) {
+              const loaded = new Map(previous.map((n) => [n.id, n.children]));
+              children = children.map((n) =>
+                keepExcept.has(n.id) ? n : { ...n, children: loaded.get(n.id) ?? n.children }
+              );
+            } else if (previous) {
+              const stale = new Set<string>();
+              collectAllIds(previous, stale);
+              setOpenNodes((prev) =>
+                [...stale].some((id) => prev.has(id)) ? new Set([...prev].filter((id) => !stale.has(id))) : prev
+              );
+            }
             setDbChildren((prev) => new Map(prev).set(wsId, children));
             setOpenNodes((prev) => (prev.has(node.id) ? prev : new Set(prev).add(node.id)));
             return;
@@ -823,14 +840,15 @@ export const DatabaseTree = memo(function DatabaseTree({
     [onOpenScript, run, beginScripting, endScripting]
   );
 
-  const isProductionConnection = useCallback(
-    (workspaceId: string | undefined) => {
-      if (!workspaceId) return false;
-      const item = findWorkspaceItem(workspace.items, workspaceId);
-      return item?.kind === "Connection" && item.config.color === "red";
-    },
-    [workspace.items]
-  );
+  // Stabilna referencja (ref zamiast zaleznosci od workspace) — callbacki wierszy, ktore jej
+  // uzywaja, nie zmieniaja sie przy kazdym zapisie workspace, wiec memo TreeRow dziala
+  const workspaceItemsRef = useRef(workspace.items);
+  workspaceItemsRef.current = workspace.items;
+  const isProductionConnection = useCallback((workspaceId: string | undefined) => {
+    if (!workspaceId) return false;
+    const item = findWorkspaceItem(workspaceItemsRef.current, workspaceId);
+    return item?.kind === "Connection" && item.config.color === "red";
+  }, []);
 
   const { openSecurity, securityMenu, handleSecurityAction, securityDialog } = useSecurityTree({
     workspace,
@@ -870,13 +888,16 @@ export const DatabaseTree = memo(function DatabaseTree({
         stale.forEach((id) => next.delete(id));
         return next;
       });
-      loadChildren({
-        id: `server-${workspaceId}`,
-        name: "",
-        type: "server",
-        children: [],
-        meta: { connectionId, workspaceId, engine },
-      });
+      loadChildren(
+        {
+          id: `server-${workspaceId}`,
+          name: "",
+          type: "server",
+          children: [],
+          meta: { connectionId, workspaceId, engine },
+        },
+        { keepExcept: stale }
+      );
     },
     [loadChildren]
   );
@@ -884,18 +905,24 @@ export const DatabaseTree = memo(function DatabaseTree({
   /** F2 / "Rename": nazwa bazy (PG, MSSQL) albo folderu workspace edytowana w wierszu. */
   const startRename = useCallback(
     (node: DbTreeNode) => {
-      if (renamingRef.current?.busy) return;
-      if (node.type === "folder" && node.meta?.workspaceId) {
-        setRename({ id: node.id, busy: false });
-      } else if (node.type === "database" && node.meta?.connectionId && node.meta.database) {
-        if (!canRenameDatabase(node.meta.engine)) {
-          showToast(`${engineName(node.meta.engine)} cannot rename a database`, "warning", 3000);
-          return;
-        }
-        setRename({ id: node.id, busy: false });
+      const cur = renamingRef.current;
+      if (cur?.busy) return;
+      const canStart =
+        (node.type === "folder" && !!node.meta?.workspaceId) ||
+        (node.type === "database" && !!node.meta?.connectionId && !!node.meta.database);
+      if (!canStart || cur?.id === node.id) return;
+      if (node.type === "database" && !canRenameDatabase(node.meta?.engine)) {
+        showToast(`${engineName(node.meta?.engine)} cannot rename a database`, "warning", 3000);
+        return;
       }
+      // Pole innego wiersza znika bez blur: folder zapisuje wpisany tekst (jak blur), baza — anuluje
+      if (cur && cur.node.type === "folder") {
+        const draft = renameDraftRef.current?.trim();
+        if (draft && draft !== cur.node.name) onRenameFolder(cur.node.meta!.workspaceId!, draft);
+      }
+      setRename({ id: node.id, node, busy: false });
     },
-    [setRename, showToast]
+    [setRename, showToast, onRenameFolder]
   );
 
   /** `value` = null: anulowanie (Escape, a dla bazy takze blur). Blad serwera zostawia pole do poprawki. */
@@ -920,7 +947,7 @@ export const DatabaseTree = memo(function DatabaseTree({
       const { connectionId, workspaceId, database, engine } = meta;
 
       // busy przed ask(): blur pola przy otwarciu okna nie zatwierdzi drugi raz
-      setRename({ id: node.id, busy: true });
+      setRename({ id: node.id, node, busy: true });
       if (isProductionConnection(workspaceId)) {
         const ok = await ask(`Rename database "${database}" to "${name}" on a production connection?`, {
           title: "Rename database",
@@ -932,19 +959,17 @@ export const DatabaseTree = memo(function DatabaseTree({
         await run("renameDatabase", () => renameDatabase(connectionId, database, name));
       } catch {
         // toast z useTauriCommand; pole zostaje do poprawki
-        setRename({ id: node.id, busy: false });
+        setRename({ id: node.id, node, busy: false });
         return;
       }
-      // Metadane podpowiedzi, indeks Ctrl+T i karty edytora przechodza na nowa nazwe
-      databaseRenamed(connectionId, database, name);
-      renameIndexedDatabase(connectionId, database, name);
-      onDatabaseRenamed(workspaceId, database, name);
+      // Odbiorcy: metadane podpowiedzi, indeks Ctrl+T, karty i selektor bazy edytora
+      emitDatabaseRenamed({ connectionId, workspaceId, from: database, to: name });
       showToast(`Database "${database}" renamed to "${name}"`, "success", 3000);
       setActiveNodeId(`db-${workspaceId}-${name}`);
       finish();
       reloadServerAfterDatabaseChange(workspaceId, connectionId, engine, [database]);
     },
-    [setRename, onRenameFolder, onDatabaseRenamed, isProductionConnection, run, showToast, reloadServerAfterDatabaseChange]
+    [setRename, onRenameFolder, isProductionConnection, run, showToast, reloadServerAfterDatabaseChange]
   );
 
   const handleContextMenu = useCallback((node: DbTreeNode | null, e: React.MouseEvent) => {
@@ -1757,6 +1782,8 @@ const TreeRow = memo(function TreeRow({
 
 interface RenameState {
   id: string;
+  /** Wezel z chwili rozpoczecia — do zapisu folderu, gdy edycje przerwie F2 na innym wierszu. */
+  node: DbTreeNode;
   busy: boolean;
 }
 
@@ -1816,13 +1843,15 @@ function RenameInput({
 /** Dodaje id wezla `id` (wsrod `roots`) i wszystkich jego zaladowanych potomkow; samo `id` zawsze. */
 function collectSubtreeIds(roots: DbTreeNode[] | undefined, id: string, out: Set<string>) {
   out.add(id);
-  const walk = (nodes: DbTreeNode[] | undefined) => {
-    for (const n of nodes ?? []) {
-      out.add(n.id);
-      walk(n.children);
-    }
-  };
-  walk(roots?.find((n) => n.id === id)?.children);
+  collectAllIds(roots?.find((n) => n.id === id)?.children, out);
+}
+
+/** Id wszystkich zaladowanych wezlow `nodes` i ich potomkow. */
+function collectAllIds(nodes: DbTreeNode[] | undefined, out: Set<string>) {
+  for (const n of nodes ?? []) {
+    out.add(n.id);
+    collectAllIds(n.children, out);
+  }
 }
 
 function toggleInSet(id: string) {

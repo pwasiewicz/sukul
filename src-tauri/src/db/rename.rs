@@ -13,22 +13,25 @@ pub fn can_rename_database(engine: &DatabaseEngine) -> bool {
     !matches!(engine, DatabaseEngine::Mysql)
 }
 
-pub fn unsupported() -> DbError {
-    DbError::from(
-        "MySQL cannot rename a database. Create a new one and move the tables with RENAME TABLE old_db.t TO new_db.t."
-            .to_string(),
-    )
+/// Silnik nie umie zmienic nazwy bazy (domyslna implementacja traitu i odmowa w komendzie).
+pub fn unsupported(engine: &DatabaseEngine) -> DbError {
+    let message = match engine {
+        DatabaseEngine::Mysql => {
+            "MySQL cannot rename a database. Create a new one and move the tables with RENAME TABLE old_db.t TO new_db.t."
+                .to_string()
+        }
+        other => format!("Renaming a database is not supported for {:?}.", other),
+    };
+    DbError::from(message)
 }
 
 /// Nowa nazwa bazy po walidacji: przycieta, niepusta, bez NUL, w limicie silnika.
+/// Tylko poprawnosc nazwy - czy silnik w ogole zmienia nazwy, mowi `can_rename_database`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewDatabaseName(String);
 
 impl NewDatabaseName {
     pub fn parse(engine: &DatabaseEngine, raw: &str) -> Result<Self, DbError> {
-        if !can_rename_database(engine) {
-            return Err(unsupported());
-        }
         let name = raw.trim();
         if name.is_empty() {
             return Err(DbError::from("Database name cannot be empty".to_string()));
@@ -53,6 +56,12 @@ impl NewDatabaseName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Ta sama nazwa co obecna - zmiana nie jest potrzebna. Dokladne porownanie: zmiana
+    /// samej wielkosci liter to prawdziwa zmiana nazwy (PG rozroznia, MSSQL ja przyjmuje).
+    pub fn is_unchanged(&self, current: &str) -> bool {
+        self.0 == current
+    }
 }
 
 /// Bazy domyslnej polaczenia nie zmieniamy: kolejne polaczenia (pula, nowe karty) by nie przeszly.
@@ -67,7 +76,7 @@ pub fn default_database_error(database: &str) -> DbError {
 /// `own_tabs` = ile ich jest (None = nie wiadomo).
 pub fn database_in_use(mut err: DbError, own_tabs: Option<usize>) -> DbError {
     let hint = match own_tabs {
-        Some(0) => "\n\nOther connections are using this database.".to_string(),
+        Some(0) => "\n\nOther sessions (outside the query tabs of this connection) are using this database.".to_string(),
         Some(1) => "\n\n1 query tab of this connection is using this database. Close it first.".to_string(),
         Some(n) => format!("\n\n{} query tabs of this connection are using this database. Close them first.", n),
         None => "\n\nConnections to this database (including query tabs that use it) must be closed first.".to_string(),
@@ -91,7 +100,17 @@ mod tests {
     #[test]
     fn mysql_is_unsupported() {
         assert!(!can_rename_database(&DatabaseEngine::Mysql));
-        assert!(NewDatabaseName::parse(&DatabaseEngine::Mysql, "x").is_err());
+        assert!(can_rename_database(&DatabaseEngine::Postgres));
+        assert!(can_rename_database(&DatabaseEngine::Mssql));
+        assert!(unsupported(&DatabaseEngine::Mysql).message.contains("RENAME TABLE"));
+        assert!(!unsupported(&DatabaseEngine::Mssql).message.contains("MySQL"));
+    }
+
+    #[test]
+    fn unchanged_is_exact() {
+        let name = NewDatabaseName::parse(&DatabaseEngine::Mssql, " Shop ").unwrap();
+        assert!(name.is_unchanged("Shop"));
+        assert!(!name.is_unchanged("shop"));
     }
 
     #[test]
