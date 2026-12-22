@@ -11,6 +11,10 @@ Zmiana (wszystkie miejsca oznaczone `[Sukul patch]`): komunikaty serwera dla zak
 - `tds/codec/token/token_done.rs` — `has_count()`
 - `client.rs` — publiczne `Client::collect_messages(bool)` i `Client::take_messages()`
 
+Druga zmiana: `Client::transaction_open()` — czy serwer zglosil otwarta transakcje (deskryptor z
+ENVCHANGE BeginTransaction, ktory tiberius i tak sledzi dla naglowkow ALL_HEADERS). Sukul pomija dzieki
+temu sonde `@@TRANCOUNT` po kazdym zapytaniu, gdy transakcji nie ma.
+
 Upstream dekoduje INFO, ale go nie udostepnia (TODO(surface) w `ReceivedToken::Info`), a `Client::query`
 przewija strumien do pierwszego result setu, wiec komunikaty przed nim gina. Zbieranie jest na poziomie
 polaczenia, nie `QueryStream`.

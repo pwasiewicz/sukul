@@ -97,6 +97,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         self.connection.take_messages()
     }
 
+    /// [Sukul patch] Whether the server reported an open transaction: an
+    /// ENVCHANGE BeginTransaction (explicit, implicit or nested-outermost)
+    /// not yet followed by Commit/Rollback/Defect. Free — no round trip.
+    /// `false` is reliable after a fully consumed response; `true` may be
+    /// stale (ENVCHANGE 17 TransactionEnded is not tracked), so callers that
+    /// need certainty confirm it with `@@TRANCOUNT`.
+    pub fn transaction_open(&self) -> bool {
+        self.connection.context().transaction_descriptor() != [0; 8]
+    }
+
     /// Uses an instance of [`Config`] to specify the connection
     /// options required to connect to the database using an established
     /// tcp connection

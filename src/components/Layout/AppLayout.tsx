@@ -22,22 +22,14 @@ import {
   ServerIcon,
   SettingsIcon,
   StopIcon,
-  UndoIcon,
 } from "../ui/Icons";
-import type {
-  Workspace,
-  SavedConnectionConfig,
-  DbError,
-  EditorTab,
-  EndTransactionResult,
-  MultiQueryResult,
-  QueryResult,
-  TxStatus,
-} from "../../types/database";
+import type { Workspace, SavedConnectionConfig, DbError, MultiQueryResult, QueryResult } from "../../types/database";
 import { useState, useCallback, useEffect, useMemo, useRef, lazy, Suspense } from "react";
-import { ask, message, open, save } from "@tauri-apps/plugin-dialog";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import { collectConnectionIds, findWorkspaceItem } from "../../utils/workspace";
+import { ask, open, save } from "@tauri-apps/plugin-dialog";
+import { collectConnectionIds, connectionSessionChanged, findWorkspaceItem } from "../../utils/workspace";
+import { openTx } from "../../utils/transactions";
+import { useTabTransactions } from "../../hooks/useTabTransactions";
+import { TxBadge, TxStatusItem, TxToolbar } from "./TransactionControls";
 import { connectionColorHex } from "../../utils/connectionColors";
 import { formatError, normalizeError } from "../../utils/errors";
 import { useToast } from "../ToastHost";
@@ -47,7 +39,6 @@ import {
   buildSelectQuery,
   cancelQuery,
   closeQuerySession,
-  endTransaction,
   executeQuery,
   fileSize,
   getRoutineDefinition,
@@ -59,19 +50,6 @@ import { disposeTabModel } from "../Editor/editorModels";
 import { pruneSchemaCaches } from "../Editor/schemaMetadata";
 
 const MAX_EXECUTED_SQL = 100_000;
-
-/** Otwarta albo przerwana transakcja karty — tylko na polaczeniu, na ktorym ja odczytano
- *  (po rozlaczeniu sesji, a z nia transakcji, juz nie ma). */
-function openTx(tab: EditorTab, activeConnections: Map<string, string>): Exclude<TxStatus, "idle"> | null {
-  const tx = tab.tx;
-  if (!tx || tx.status === "idle") return null;
-  return activeConnections.get(tab.workspaceId) === tx.connectionId ? tx.status : null;
-}
-
-function txListText(tabs: EditorTab[]): string {
-  const head = tabs.length === 1 ? "This tab has an open transaction" : `${tabs.length} tabs have open transactions`;
-  return `${head}:\n${tabs.map((t) => `• ${t.title}`).join("\n")}`;
-}
 
 // Edytor SQL (z Monaco, ~3 MB JS) w osobnym chunku: ekran startowy renderuje sie bez niego,
 // a chunk jest dociagany w tle zaraz po starcie, wiec pierwsza karta otwiera sie od razu.
@@ -162,6 +140,9 @@ export function AppLayout({
   const activeConnectionsRef = useRef(activeConnections);
   activeConnectionsRef.current = activeConnections;
 
+  const { isEndingTx, txPatch, refreshTx, handleEndTx, confirmDropTransactions, settleTabTransaction } =
+    useTabTransactions({ tabsRef, activeConnectionsRef, updateTab });
+
   const [showConnectionDialog, setShowConnectionDialog] = useState(false);
   const [connectionTargetFolderId, setConnectionTargetFolderId] = useState<string | null>(null);
   const [editingWorkspaceId, setEditingWorkspaceId] = useState<string | null>(null);
@@ -232,11 +213,8 @@ export function AppLayout({
 
   const handleQueryResult = useCallback(
     (id: string, result: MultiQueryResult | null, executedSql?: string) => {
-      const workspaceId = tabsRef.current.find((t) => t.id === id)?.workspaceId;
-      const connectionId = workspaceId ? activeConnectionsRef.current.get(workspaceId) : undefined;
       updateTab(id, {
-        // null = stan nieznany — zostaje poprzedni (bezpieczniej pokazac transakcje, ktorej moze nie byc)
-        ...(result?.transaction && connectionId ? { tx: { status: result.transaction, connectionId } } : {}),
+        ...txPatch(id, result?.transaction),
         queryResults: result?.results ?? null,
         queryMessages: result?.messages ?? null,
         // Blad serwera w trakcie skryptu — wyniki sprzed niego zostaja, blad idzie do Messages
@@ -247,14 +225,16 @@ export function AppLayout({
         executedSql: executedSql && executedSql.length <= MAX_EXECUTED_SQL ? executedSql : undefined,
       });
     },
-    [updateTab]
+    [updateTab, txPatch]
   );
 
   const handleQueryError = useCallback(
     (id: string, error: DbError | null) => {
       updateTab(id, { queryError: error });
+      // Blad polaczenia (Stop = KILL na MSSQL, zerwanie): transakcja karty mogla przepasc
+      if (error) void refreshTx(id);
     },
-    [updateTab]
+    [updateTab, refreshTx]
   );
 
   const handleExecutingChange = useCallback(
@@ -368,13 +348,13 @@ export function AppLayout({
           totalExecutionTimeMs: result.total_execution_time_ms,
           isExecuting: false,
           executedSql: sql,
-          ...(result.transaction ? { tx: { status: result.transaction, connectionId: connId } } : {}),
+          ...txPatch(tabId, result.transaction, connId),
         });
       } catch (e) {
         updateTab(tabId, { queryError: normalizeError(e, "Query failed"), isExecuting: false });
       }
     },
-    [activeConnections, workspace.items, onActiveConnectionChange, updateTab, createTab, run]
+    [activeConnections, workspace.items, onActiveConnectionChange, updateTab, createTab, run, txPatch]
   );
 
   // --- Wyszukiwarka obiektow (Ctrl+T) ---
@@ -569,66 +549,7 @@ export function AppLayout({
     }
   }, [showToast]);
 
-  // --- Transakcje kart ---
-
-  /** COMMIT/ROLLBACK w sesji karty. true = transakcji juz nie ma i bez bledu. */
-  const endTx = useCallback(
-    async (tab: EditorTab, commit: boolean): Promise<boolean> => {
-      const runtimeId = activeConnectionsRef.current.get(tab.workspaceId);
-      if (!runtimeId) return true;
-      let res: EndTransactionResult;
-      try {
-        res = await run("endTransaction", () => endTransaction(runtimeId, tab.id, commit));
-      } catch {
-        // Blad polaczenia (toast z run) — wynik COMMIT nieznany, stan karty bez zmian
-        return false;
-      }
-      updateTab(tab.id, { tx: { status: res.status, connectionId: runtimeId } });
-      if (res.error) {
-        const verb = commit ? "Commit" : "Rollback";
-        const after =
-          res.status === "idle"
-            ? " — the transaction was rolled back"
-            : res.status === "failed"
-              ? " — the transaction is aborted, roll it back"
-              : "";
-        showToast(`${verb} failed${after}: ${formatError(res.error)}`, "error", 8000);
-        return false;
-      }
-      showToast(commit ? "Transaction committed" : "Transaction rolled back", "success");
-      return res.status === "idle";
-    },
-    [run, updateTab, showToast]
-  );
-
-  const [isEndingTx, setIsEndingTx] = useState(false);
-  const handleEndTx = useCallback(
-    async (commit: boolean) => {
-      const tab = activeTabRef.current;
-      if (!tab) return;
-      setIsEndingTx(true);
-      try {
-        await endTx(tab, commit);
-      } finally {
-        setIsEndingTx(false);
-      }
-    },
-    [endTx]
-  );
-
-  /** Przed zamknieciem sesji (rozlaczenie, usuniecie polaczenia): otwarte transakcje zostana wycofane. */
-  const confirmDropTransactions = useCallback(async (workspaceIds: string[]) => {
-    const ids = new Set(workspaceIds);
-    const conns = activeConnectionsRef.current;
-    const open = tabsRef.current.filter((t) => ids.has(t.workspaceId) && openTx(t, conns));
-    if (open.length === 0) return true;
-    return ask(`${txListText(open)}\n\nDisconnecting rolls ${open.length === 1 ? "it" : "them"} back.`, {
-      title: "Open transaction",
-      kind: "warning",
-      okLabel: "Roll back and disconnect",
-      cancelLabel: "Cancel",
-    });
-  }, []);
+  // --- Transakcje kart (logika w useTabTransactions) ---
 
   const handleTreeDisconnect = useCallback(
     async (workspaceId: string) => {
@@ -641,76 +562,50 @@ export function AppLayout({
     async (id: string) => {
       const item = findWorkspaceItem(workspace.items, id);
       const ids = !item ? [] : item.kind === "Connection" ? [item.id] : collectConnectionIds(item.children);
-      if (await confirmDropTransactions(ids)) onDeleteItem(id);
+      if (await confirmDropTransactions(ids, "Deleting the connection")) onDeleteItem(id);
     },
     [workspace.items, confirmDropTransactions, onDeleteItem]
   );
 
-  // Zamkniecie okna: serwer wycofa otwarte transakcje — pytamy jak przy rozlaczeniu
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let disposed = false;
-    getCurrentWindow()
-      .onCloseRequested(async (event) => {
-        const conns = activeConnectionsRef.current;
-        const open = tabsRef.current.filter((t) => openTx(t, conns));
-        if (open.length === 0) return;
-        const exit = await ask(`${txListText(open)}\n\nExiting rolls ${open.length === 1 ? "it" : "them"} back.`, {
-          title: "Open transaction",
-          kind: "warning",
-          okLabel: "Roll back and exit",
-          cancelLabel: "Cancel",
-        });
-        if (!exit) event.preventDefault();
-      })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch((e) => console.error("onCloseRequested failed:", e));
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, []);
-
-  /** Zamkniecie karty z otwarta transakcja: Commit / Roll back / Cancel. false = karta zostaje. */
-  const settleTabTransaction = useCallback(
-    async (tab: EditorTab): Promise<boolean> => {
-      const status = openTx(tab, activeConnectionsRef.current);
-      if (!status) return true;
-      if (tab.isExecuting || status === "failed") {
-        // W trakcie zapytania COMMIT czekalby na jego koniec; przerwanej transakcji nie da sie zatwierdzic
-        const ok = await ask(
-          tab.isExecuting
-            ? `"${tab.title}" has an open transaction and a running query.\n\nClosing cancels the query and rolls the transaction back.`
-            : `"${tab.title}" has a transaction aborted by an error.\n\nClosing rolls it back.`,
-          { title: "Open transaction", kind: "warning", okLabel: "Roll back and close", cancelLabel: "Cancel" }
-        );
-        return ok;
+  /** Zapis edytowanego polaczenia: zmiana parametrow = nowe polaczenie, sesje kart przepadaja.
+   *  false = uzytkownik zrezygnowal (okno zostaje otwarte). */
+  const saveEditedConnection = useCallback(
+    async (workspaceId: string, config: SavedConnectionConfig) => {
+      const item = findWorkspaceItem(workspace.items, workspaceId);
+      const prev = item?.kind === "Connection" ? item.config : null;
+      if (
+        connectionSessionChanged(prev, config) &&
+        !(await confirmDropTransactions([workspaceId], "Changing the connection settings"))
+      ) {
+        return false;
       }
-      const answer = await message(
-        `"${tab.title}" has an open transaction with uncommitted changes.\n\nCommit or roll it back before closing the tab?`,
-        {
-          title: "Open transaction",
-          kind: "warning",
-          buttons: { yes: "Commit", no: "Roll back", cancel: "Cancel" },
-        }
-      );
-      // Zaleznie od platformy wynik to klucz przycisku albo jego etykieta
-      const commit = answer === "Yes" || answer === "Commit";
-      const rollback = answer === "No" || answer === "Roll back";
-      if (!commit && !rollback) return false;
-      return endTx(tab, commit);
+      onEditConnection(workspaceId, config);
+      return true;
     },
-    [endTx]
+    [workspace.items, confirmDropTransactions, onEditConnection]
   );
+
+  const handleActiveTabEndTx = useCallback(
+    (commit: boolean) => void handleEndTx(activeTabRef.current, commit),
+    [handleEndTx]
+  );
+
+  // Karty w trakcie zamykania: drugi Ctrl+W / klik przy otwartym pytaniu nie pyta ponownie
+  const closingTabsRef = useRef(new Set<string>());
 
   const closeTabWithCleanup = useCallback(
     async (tabId: string) => {
-      const tab = tabs.find((t) => t.id === tabId);
-      if (tab && !(await settleTabTransaction(tab))) return;
-      const runtimeId = tab ? activeConnections.get(tab.workspaceId) : undefined;
+      if (closingTabsRef.current.has(tabId)) return;
+      closingTabsRef.current.add(tabId);
+      try {
+        const before = tabsRef.current.find((t) => t.id === tabId);
+        if (before && !(await settleTabTransaction(before))) return;
+      } finally {
+        closingTabsRef.current.delete(tabId);
+      }
+      // Stan sprzed pytania mogl sie zmienic (zapytanie skonczone, rozlaczenie)
+      const tab = tabsRef.current.find((t) => t.id === tabId);
+      const runtimeId = tab ? activeConnectionsRef.current.get(tab.workspaceId) : undefined;
       if (tab && runtimeId) {
         if (tab.isExecuting) {
           try {
@@ -725,57 +620,61 @@ export function AppLayout({
       closeTab(tabId);
       disposeTabModel(tabId);
     },
-    [tabs, activeConnections, runSilent, closeTab, settleTabTransaction]
+    [runSilent, closeTab, settleTabTransaction]
   );
 
   // --- Keyboard shortcuts: Ctrl+W (close tab), Ctrl+T (go to object), Ctrl+N (new tab same connection), Ctrl+O (open SQL), Ctrl+S (save), Ctrl+Shift+S (save as), Ctrl+Shift+X (screenshot) ---
 
+  // Listener rejestrowany raz; obsluga przez ref z najnowszymi kartami/handlerami (wczesniej efekt
+  // zdejmowal i zakladal listener przy kazdej zmianie kart i aktywnej karty)
+  const onKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  onKeyDownRef.current = (e: KeyboardEvent) => {
+    if (e.ctrlKey && e.key === "w") {
+      e.preventDefault();
+      if (activeTabId) void closeTabWithCleanup(activeTabId);
+    }
+    if (e.ctrlKey && !e.shiftKey && e.key === "t") {
+      e.preventDefault();
+      setShowObjectSearch((v) => !v);
+    }
+    if (e.ctrlKey && !e.shiftKey && e.key === "n") {
+      e.preventDefault();
+      handleNewSql();
+    }
+    if (e.ctrlKey && e.key === "o") {
+      e.preventDefault();
+      handleOpenSql();
+    }
+    if (e.ctrlKey && e.shiftKey && e.key === "S") {
+      e.preventDefault();
+      handleSaveAs();
+    }
+    if (e.ctrlKey && !e.shiftKey && e.key === "s") {
+      e.preventDefault();
+      handleSave();
+    }
+    if (e.ctrlKey && e.shiftKey && e.key === "X") {
+      e.preventDefault();
+      captureScreenshot();
+    }
+    if (e.altKey && e.key === "1") {
+      e.preventDefault();
+      setSidebarVisible((v) => !v);
+    }
+    if (e.ctrlKey && e.key === "Tab" && tabs.length > 1) {
+      e.preventDefault();
+      const idx = tabs.findIndex((t) => t.id === activeTabId);
+      const next = e.shiftKey
+        ? (idx - 1 + tabs.length) % tabs.length
+        : (idx + 1) % tabs.length;
+      setActiveTabId(tabs[next].id);
+    }
+  };
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.key === "w") {
-        e.preventDefault();
-        if (activeTabId) void closeTabWithCleanup(activeTabId);
-      }
-      if (e.ctrlKey && !e.shiftKey && e.key === "t") {
-        e.preventDefault();
-        setShowObjectSearch((v) => !v);
-      }
-      if (e.ctrlKey && !e.shiftKey && e.key === "n") {
-        e.preventDefault();
-        handleNewSql();
-      }
-      if (e.ctrlKey && e.key === "o") {
-        e.preventDefault();
-        handleOpenSql();
-      }
-      if (e.ctrlKey && e.shiftKey && e.key === "S") {
-        e.preventDefault();
-        handleSaveAs();
-      }
-      if (e.ctrlKey && !e.shiftKey && e.key === "s") {
-        e.preventDefault();
-        handleSave();
-      }
-      if (e.ctrlKey && e.shiftKey && e.key === "X") {
-        e.preventDefault();
-        captureScreenshot();
-      }
-      if (e.altKey && e.key === "1") {
-        e.preventDefault();
-        setSidebarVisible((v) => !v);
-      }
-      if (e.ctrlKey && e.key === "Tab" && tabs.length > 1) {
-        e.preventDefault();
-        const idx = tabs.findIndex((t) => t.id === activeTabId);
-        const next = e.shiftKey
-          ? (idx - 1 + tabs.length) % tabs.length
-          : (idx + 1) % tabs.length;
-        setActiveTabId(tabs[next].id);
-      }
-    };
+    const onKeyDown = (e: KeyboardEvent) => onKeyDownRef.current(e);
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [activeTabId, activeTab, tabs, closeTabWithCleanup, handleNewSql, handleOpenSql, handleSave, handleSaveAs, captureScreenshot, setActiveTabId]);
+  }, []);
 
   useEffect(() => {
     if (showSettings) {
@@ -947,31 +846,7 @@ export function AppLayout({
                 <StopIcon size={15} className={isExecuting ? "text-error" : ""} />
               </button>
               {activeTx && (
-                <>
-                  <div className="w-px h-5 bg-text-primary/10 mx-1.5" />
-                  <button
-                    className="tool-btn pr-2.5"
-                    onClick={() => void handleEndTx(true)}
-                    disabled={isExecuting || isEndingTx || activeTx === "failed"}
-                    title={
-                      activeTx === "failed"
-                        ? "The transaction was aborted by an error — it can only be rolled back"
-                        : "Commit the open transaction of this tab"
-                    }
-                  >
-                    <CheckIcon size={15} className="text-success" />
-                    <span className="text-[13px]">Commit</span>
-                  </button>
-                  <button
-                    className="tool-btn pr-2.5"
-                    onClick={() => void handleEndTx(false)}
-                    disabled={isExecuting || isEndingTx}
-                    title="Roll back the open transaction of this tab"
-                  >
-                    <UndoIcon size={15} className="text-error" />
-                    <span className="text-[13px]">Rollback</span>
-                  </button>
-                </>
+                <TxToolbar status={activeTx} disabled={isExecuting || isEndingTx} onEnd={handleActiveTabEndTx} />
               )}
               <div className="w-px h-5 bg-text-primary/10 mx-1.5" />
             </>
@@ -1096,20 +971,7 @@ export function AppLayout({
                         <span className={`truncate max-w-[180px] ${!isConnected ? "italic opacity-70" : ""}`}>
                           {tab.title}
                         </span>
-                        {tx && (
-                          <span
-                            className={`px-1 rounded text-[10px] font-semibold leading-[15px] shrink-0 ${
-                              tx === "failed" ? "bg-error/20 text-error" : "bg-warning/20 text-warning"
-                            }`}
-                            title={
-                              tx === "failed"
-                                ? "Transaction aborted by an error — roll it back"
-                                : "Open transaction — uncommitted changes, locks held"
-                            }
-                          >
-                            TX
-                          </span>
-                        )}
+                        {tx && <TxBadge status={tx} />}
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1260,12 +1122,7 @@ export function AppLayout({
             ) : null}
           </div>
         )}
-        {activeTx && (
-          <span className={`flex items-center gap-1.5 ${activeTx === "failed" ? "text-error" : "text-warning"}`}>
-            <span className={`w-1.5 h-1.5 rounded-full ${activeTx === "failed" ? "bg-error" : "bg-warning"}`} />
-            {activeTx === "failed" ? "Transaction aborted — roll back" : "Transaction open"}
-          </span>
-        )}
+        {activeTx && <TxStatusItem status={activeTx} />}
         <div className="ml-auto flex items-center gap-4">
           {tabColorHex && <span className="w-2 h-2 rounded-full" style={{ backgroundColor: tabColorHex }} />}
           {tabEngine && <span>{engineName(tabEngine)}</span>}
@@ -1305,18 +1162,18 @@ export function AppLayout({
                     )?.config
                   : undefined
               }
-              onSave={(config) => {
+              onSave={async (config) => {
                 if (editingWorkspaceId) {
-                  onEditConnection(editingWorkspaceId, config);
+                  if (!(await saveEditedConnection(editingWorkspaceId, config))) return;
                 } else {
                   onSaveConnection(config, connectionTargetFolderId);
                 }
                 setShowConnectionDialog(false);
                 setEditingWorkspaceId(null);
               }}
-              onSaveAndConnect={(config) => {
+              onSaveAndConnect={async (config) => {
                 if (editingWorkspaceId) {
-                  onEditConnection(editingWorkspaceId, config);
+                  if (!(await saveEditedConnection(editingWorkspaceId, config))) return;
                   // After edit, user needs to manually reconnect
                 } else {
                   onSaveAndConnect(config, connectionTargetFolderId);

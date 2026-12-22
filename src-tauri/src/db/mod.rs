@@ -74,9 +74,15 @@ pub trait DatabaseBackend: Send + Sync {
     async fn close_session(&self, query_id: &str);
 
     /// COMMIT albo ROLLBACK otwartej transakcji w sesji karty (MSSQL: wszystkich poziomow
-    /// zagniezdzenia). Zwraca stan po operacji (takze po bledzie serwera). Brak sesji = `Idle`.
-    /// `Err` tylko dla bledu polaczenia — wtedy wynik COMMIT jest nieznany.
+    /// zagniezdzenia). Najpierw `EndTransactionResult::precheck` ze stanem sesji (brak sesji =
+    /// `NoTransaction`), potem operacja; stan po niej takze po bledzie serwera.
+    /// `Err` tylko dla bledu polaczenia w trakcie operacji — wtedy wynik COMMIT jest nieznany.
     async fn end_transaction(&self, query_id: &str, commit: bool) -> Result<EndTransactionResult, DbError>;
+
+    /// Biezacy stan transakcji sesji karty, np. po `Err` z `execute_query` (KILL, zerwane
+    /// polaczenie — serwer wycofal transakcje; albo odmowa przed wykonaniem — transakcja trwa).
+    /// Brak sesji = `Idle`, `None` = nie udalo sie ustalic.
+    async fn transaction_status(&self, query_id: &str) -> Option<TxStatus>;
 
     async fn cancel_query(&self, query_id: &str) -> Result<(), DbError>;
 

@@ -59,18 +59,59 @@ pub enum TxStatus {
     Failed,
 }
 
+/// Co sie stalo przy COMMIT/ROLLBACK z karty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TxOutcome {
+    /// Wykonano zadana operacje
+    Done,
+    /// Nie bylo otwartej transakcji: nic nie wyslano. Po zamknieciu sesji (KILL, zerwane
+    /// polaczenie) niezatwierdzone zmiany wycofal juz serwer — COMMIT niczego nie zatwierdzil
+    NoTransaction,
+    /// COMMIT odrzucony bez wysylania: transakcja przerwana bledem, zostaje tylko ROLLBACK
+    Refused,
+    /// Blad serwera przy operacji; czy transakcja trwa, mowi `status`
+    Failed,
+}
+
 /// Wynik COMMIT/ROLLBACK z karty. Blad serwera (np. odroczony klucz obcy przy COMMIT w PG)
 /// nie jest `Err`: transakcja mogla sie przy nim skonczyc, wiec stan po operacji jest zawsze.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndTransactionResult {
+    pub outcome: TxOutcome,
+    /// Stan transakcji po operacji
     pub status: TxStatus,
     #[serde(default)]
     pub error: Option<DbError>,
 }
 
 impl EndTransactionResult {
-    pub fn ok(status: TxStatus) -> Self {
-        Self { status, error: None }
+    pub fn no_transaction() -> Self {
+        Self { outcome: TxOutcome::NoTransaction, status: TxStatus::Idle, error: None }
+    }
+
+    /// Regula wspolna dla silnikow, sprawdzana przed wyslaniem COMMIT/ROLLBACK (pod blokada
+    /// sesji): bez transakcji nie ma czego konczyc, a przerwanej nie wolno zatwierdzic (PG zrobilby
+    /// po cichu ROLLBACK, MSSQL zglosi blad). `before` = `None`: stan nieznany — operacja idzie
+    /// do serwera. `Some` = odpowiedz bez kontaktu z serwerem.
+    pub fn precheck(before: Option<TxStatus>, commit: bool) -> Option<Self> {
+        match before {
+            Some(TxStatus::Idle) => Some(Self::no_transaction()),
+            Some(TxStatus::Failed) if commit => Some(Self {
+                outcome: TxOutcome::Refused,
+                status: TxStatus::Failed,
+                error: Some(DbError::from(
+                    "The transaction was aborted by an error and cannot be committed. Roll it back.".to_string(),
+                )),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Wynik po wyslaniu COMMIT/ROLLBACK.
+    pub fn finished(status: TxStatus, error: Option<DbError>) -> Self {
+        let outcome = if error.is_some() { TxOutcome::Failed } else { TxOutcome::Done };
+        Self { outcome, status, error }
     }
 }
 
@@ -391,5 +432,52 @@ impl Default for Workspace {
             version: 1,
             items: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precheck_without_transaction_sends_nothing() {
+        for commit in [true, false] {
+            let r = EndTransactionResult::precheck(Some(TxStatus::Idle), commit).expect("early answer");
+            assert_eq!(r.outcome, TxOutcome::NoTransaction);
+            assert_eq!(r.status, TxStatus::Idle);
+            assert!(r.error.is_none());
+        }
+    }
+
+    #[test]
+    fn precheck_refuses_commit_of_failed_transaction() {
+        let r = EndTransactionResult::precheck(Some(TxStatus::Failed), true).expect("refused");
+        assert_eq!(r.outcome, TxOutcome::Refused);
+        assert_eq!(r.status, TxStatus::Failed);
+        assert!(r.error.is_some());
+        // ROLLBACK przerwanej transakcji idzie do serwera
+        assert!(EndTransactionResult::precheck(Some(TxStatus::Failed), false).is_none());
+    }
+
+    #[test]
+    fn precheck_sends_active_and_unknown() {
+        for commit in [true, false] {
+            assert!(EndTransactionResult::precheck(Some(TxStatus::Active), commit).is_none());
+            assert!(EndTransactionResult::precheck(None, commit).is_none());
+        }
+    }
+
+    #[test]
+    fn finished_outcome_follows_error() {
+        assert_eq!(EndTransactionResult::finished(TxStatus::Idle, None).outcome, TxOutcome::Done);
+        let failed = EndTransactionResult::finished(TxStatus::Idle, Some(DbError::from("x".to_string())));
+        assert_eq!(failed.outcome, TxOutcome::Failed);
+    }
+
+    #[test]
+    fn outcome_serializes_snake_case() {
+        let json = serde_json::to_string(&EndTransactionResult::no_transaction()).unwrap();
+        assert!(json.contains(r#""outcome":"no_transaction""#), "{json}");
+        assert!(json.contains(r#""status":"idle""#), "{json}");
     }
 }

@@ -3,6 +3,7 @@ import type {
   Workspace,
   MultiQueryResult,
   EndTransactionResult,
+  TxStatus,
   ExplainResult,
   TableInfo,
   TableChildKind,
@@ -83,6 +84,11 @@ export async function endTransaction(
   commit: boolean
 ): Promise<EndTransactionResult> {
   return invoke<EndTransactionResult>("end_transaction", { connectionId, queryId, commit });
+}
+
+/** Biezacy stan transakcji sesji karty (np. po bledzie polaczenia); null = nieznany. */
+export async function getTransactionStatus(connectionId: string, queryId: string): Promise<TxStatus | null> {
+  return invoke<TxStatus | null>("get_transaction_status", { connectionId, queryId });
 }
 
 export async function cancelQuery(connectionId: string, queryId: string): Promise<void> {

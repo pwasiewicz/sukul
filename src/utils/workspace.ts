@@ -196,6 +196,17 @@ export function findActiveFolder(
   return findContainingFolderId(items, selectedId) ?? null;
 }
 
+/** Czy zmiana konfiguracji wymaga nowego polaczenia (sesje kart i ich transakcje przepadaja).
+ *  Sama nazwa/kolor — nie. */
+export function connectionSessionChanged(prev: SavedConnectionConfig | null, next: SavedConnectionConfig): boolean {
+  return (
+    !prev ||
+    prev.engine !== next.engine ||
+    prev.connection_string !== next.connection_string ||
+    JSON.stringify(prev.ssh_tunnel ?? null) !== JSON.stringify(next.ssh_tunnel ?? null)
+  );
+}
+
 export function collectConnectionIds(items: WorkspaceItem[]): string[] {
   const ids: string[] = [];
   for (const item of items) {

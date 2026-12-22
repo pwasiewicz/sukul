@@ -26,8 +26,14 @@ export interface MultiQueryResult {
 /** Stan transakcji sesji karty: idle = autocommit, active = otwarta, failed = po bledzie (tylko ROLLBACK) */
 export type TxStatus = "idle" | "active" | "failed";
 
+/** Co sie stalo przy COMMIT/ROLLBACK: done = wykonano; no_transaction = nie bylo czego konczyc (nic nie
+ *  wyslano — po Stop/zerwaniu serwer juz wycofal zmiany); refused = COMMIT przerwanej transakcji odrzucony;
+ *  failed = blad serwera (stan po nim w `status`) */
+export type TxOutcome = "done" | "no_transaction" | "refused" | "failed";
+
 /** Wynik COMMIT/ROLLBACK: stan po operacji takze przy bledzie serwera (np. odroczony FK przy COMMIT) */
 export interface EndTransactionResult {
+  outcome: TxOutcome;
   status: TxStatus;
   error?: DbError | null;
 }

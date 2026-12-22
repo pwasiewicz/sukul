@@ -82,3 +82,5 @@ opt-level = 2
 # tiberius z latka: komunikaty serwera (PRINT/RAISERROR/rows affected) — vendor/tiberius/SUKUL_PATCH.md
 [patch.crates-io]
 tiberius = { path = "vendor/tiberius" }
+# tokio-postgres z latka: status transakcji z ReadyForQuery — vendor/tokio-postgres/SUKUL_PATCH.md
+tokio-postgres = { path = "vendor/tokio-postgres" }

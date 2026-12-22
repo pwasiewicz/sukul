@@ -27,8 +27,6 @@ struct Session {
     exec_lock: Mutex<()>,
     /// NOTICE/WARNING od serwera (RAISE NOTICE, DROP ... IF EXISTS) — wpisuje task polaczenia.
     notices: Arc<std::sync::Mutex<NoticeBuffer>>,
-    /// Stan transakcji po ostatnim uruchomieniu (zmiana bazy nie moze po cichu jej wycofac).
-    tx: std::sync::Mutex<TxStatus>,
 }
 
 /// Najwiecej NOTICE trzymanych miedzy odczytami — petla z RAISE NOTICE nie zje pamieci.
@@ -96,7 +94,10 @@ impl PostgresBackend {
                 return Ok(existing.clone());
             }
             // Nowa sesja zamknelaby stara, a z nia otwarta transakcje — bez pytania nie wolno
-            if !existing.client.is_closed() && existing.tx_status() != TxStatus::Idle {
+            // (status z ReadyForQuery — po kazdym uruchomieniu zsynchronizowany, patrz `Session::tx_status`)
+            if !existing.client.is_closed()
+                && existing.client.transaction_status() != tokio_postgres::TransactionStatus::Idle
+            {
                 return Err(DbError::from(format!(
                     "This tab has an open transaction in database '{}'. Commit or roll it back before switching the database.",
                     existing.database.as_deref().or(self.default_database()).unwrap_or("?")
@@ -140,7 +141,6 @@ impl PostgresBackend {
             client,
             exec_lock: Mutex::new(()),
             notices,
-            tx: std::sync::Mutex::new(TxStatus::Idle),
         });
         sessions.insert(query_id.to_string(), session.clone());
         Ok(session)
@@ -268,18 +268,11 @@ impl DatabaseBackend for PostgresBackend {
     async fn end_transaction(&self, query_id: &str, commit: bool) -> Result<EndTransactionResult, DbError> {
         let session = self.sessions.lock().await.get(query_id).cloned();
         let Some(session) = session.filter(|s| !s.client.is_closed()) else {
-            return Ok(EndTransactionResult::ok(TxStatus::Idle));
+            return Ok(EndTransactionResult::no_transaction());
         };
         let _exec = session.exec_lock.lock().await;
-        // COMMIT przerwanej transakcji PG po cichu robi ROLLBACK — uzytkownik myslalby, ze zatwierdzil
-        if commit && session.probe_tx().await == Some(TxStatus::Failed) {
-            session.set_tx_status(TxStatus::Failed);
-            return Ok(EndTransactionResult {
-                status: TxStatus::Failed,
-                error: Some(DbError::from(
-                    "The transaction was aborted by an error and cannot be committed. Roll it back.".to_string(),
-                )),
-            });
+        if let Some(early) = EndTransactionResult::precheck(session.tx_status(false).await, commit) {
+            return Ok(early);
         }
         let result = session
             .client
@@ -292,9 +285,16 @@ impl DatabaseBackend for PostgresBackend {
             Err(e) if e.as_db_error().is_some() => Some(map_query_error(e)),
             Err(e) => return Err(map_query_error(e)),
         };
-        let status = session.probe_tx().await.unwrap_or(TxStatus::Idle);
-        session.set_tx_status(status);
-        Ok(EndTransactionResult { status, error })
+        // Po COMMIT/ROLLBACK serwer i tak konczy transakcje (takze przy bledzie COMMIT)
+        let status = session.tx_status(error.is_some()).await.unwrap_or(TxStatus::Idle);
+        Ok(EndTransactionResult::finished(status, error))
+    }
+
+    async fn transaction_status(&self, query_id: &str) -> Option<TxStatus> {
+        let session = self.sessions.lock().await.get(query_id).cloned();
+        let Some(session) = session else { return Some(TxStatus::Idle) };
+        let _exec = session.exec_lock.lock().await;
+        session.tx_status(false).await
     }
 
     async fn execute_query(
@@ -344,6 +344,18 @@ impl DatabaseBackend for PostgresBackend {
                 counted_to = offset;
                 stmt_text = trimmed;
 
+                if returns_no_rows(trimmed) {
+                    let stream = client
+                        .query_typed_raw(trimmed, std::iter::empty::<(&(dyn ToSql + Sync), Type)>())
+                        .await?;
+                    pin_mut!(stream);
+                    // Do CommandComplete (liczba wierszy) i ReadyForQuery
+                    while stream.try_next().await?.is_some() {}
+                    let affected = stream.rows_affected().unwrap_or(0);
+                    session.push_command_result(trimmed, affected, stmt_line, &mut messages, &mut results);
+                    continue;
+                }
+
                 let stmt = client.prepare(trimmed).await?;
 
                 let columns: Vec<ColumnMeta> = stmt
@@ -358,17 +370,7 @@ impl DatabaseBackend for PostgresBackend {
                 if columns.is_empty() {
                     // DML statement (INSERT/UPDATE/DELETE/CREATE/etc.)
                     let affected = client.execute(&stmt, &[]).await?;
-                    session.take_notices(&mut messages, stmt_line);
-                    if reports_row_count(trimmed) {
-                        messages.push(QueryMessage::rows(rows_affected_text(affected), Some(stmt_line)));
-                    }
-                    results.push(QueryResult {
-                        columns: Vec::new(),
-                        rows: Vec::new(),
-                        row_count: affected as usize,
-                        execution_time_ms: 0,
-                        truncated: false,
-                    });
+                    session.push_command_result(trimmed, affected, stmt_line, &mut messages, &mut results);
                 } else {
                     // Strumieniowo: w pamieci trzymamy najwyzej `max_rows` wierszy.
                     // Po przekroczeniu limitu stream jest porzucany, a tokio-postgres
@@ -439,8 +441,9 @@ impl DatabaseBackend for PostgresBackend {
             },
         };
 
-        let transaction = session.probe_tx().await;
-        session.set_tx_status(transaction.unwrap_or(TxStatus::Idle));
+        // Po bledzie albo porzuconym strumieniu ReadyForQuery mogl jeszcze nie dojsc
+        let unsynced = error.is_some() || results.last().is_some_and(|r| r.truncated);
+        let transaction = session.tx_status(unsynced).await;
 
         Ok(MultiQueryResult {
             results,
@@ -887,42 +890,52 @@ fn map_query_error(e: tokio_postgres::Error) -> DbError {
 }
 
 impl Session {
-    /// Stan transakcji sesji. tokio-postgres nie udostepnia statusu z ReadyForQuery (jak
-    /// PQtransactionStatus), wiec probka jednym simple query: w niejawnej transakcji
-    /// (autocommit) PG ustawia jej poczatek na start pierwszej instrukcji, wiec
-    /// now() = statement_timestamp() dokladnie; w otwartym bloku now() to chwila BEGIN —
-    /// wczesniej niz ta instrukcja (osobna wiadomosc protokolu). Transakcja przerwana bledem
-    /// odrzuca kazde zapytanie z 25P02. `None` = nie wiadomo (zerwane polaczenie itp.).
-    async fn probe_tx(&self) -> Option<TxStatus> {
-        match self
-            .client
-            .simple_query("SELECT now() = statement_timestamp()")
-            .await
-        {
-            Ok(messages) => messages.iter().find_map(|m| match m {
-                tokio_postgres::SimpleQueryMessage::Row(row) => row
-                    .get(0)
-                    .map(|v| if v == "t" { TxStatus::Idle } else { TxStatus::Active }),
-                _ => None,
-            }),
-            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION) => {
-                Some(TxStatus::Failed)
-            }
-            Err(e) => {
-                log::warn!("PG transaction status probe failed: {}", e);
-                None
-            }
+    /// Wynik instrukcji bez wierszy (DML/DDL): NOTICE, "(N rows affected)" dla DML, pusty wynik.
+    fn push_command_result(
+        &self,
+        stmt: &str,
+        affected: u64,
+        stmt_line: u32,
+        messages: &mut Vec<QueryMessage>,
+        results: &mut Vec<QueryResult>,
+    ) {
+        self.take_notices(messages, stmt_line);
+        if reports_row_count(stmt) {
+            messages.push(QueryMessage::rows(rows_affected_text(affected), Some(stmt_line)));
         }
+        results.push(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            row_count: affected as usize,
+            execution_time_ms: 0,
+            truncated: false,
+        });
     }
 
-    fn tx_status(&self) -> TxStatus {
-        self.tx.lock().map(|t| *t).unwrap_or_default()
-    }
-
-    fn set_tx_status(&self, status: TxStatus) {
-        if let Ok(mut tx) = self.tx.lock() {
-            *tx = status;
+    /// Stan transakcji z ostatniego ReadyForQuery (latka tokio-postgres, vendor/tokio-postgres/
+    /// SUKUL_PATCH.md) — bez zapytania probnego, ktore pobieraloby snapshot transakcji (psuje
+    /// `SET TRANSACTION ISOLATION LEVEL` po `BEGIN` i przesuwa snapshot REPEATABLE READ).
+    /// `sync`: po bledzie albo porzuconym strumieniu ReadyForQuery moze byc jeszcze w drodze —
+    /// pusty simple query czeka na nastepny (bez snapshotu, bez wpisu w logu serwera).
+    /// Zamkniete polaczenie = `Idle` (serwer wycofal transakcje), `None` = nie wiadomo.
+    async fn tx_status(&self, sync: bool) -> Option<TxStatus> {
+        if sync {
+            if let Err(e) = self.client.simple_query("").await {
+                if self.client.is_closed() {
+                    return Some(TxStatus::Idle);
+                }
+                log::warn!("PG transaction status sync failed: {}", e);
+                return None;
+            }
         }
+        if self.client.is_closed() {
+            return Some(TxStatus::Idle);
+        }
+        Some(match self.client.transaction_status() {
+            tokio_postgres::TransactionStatus::Idle => TxStatus::Idle,
+            tokio_postgres::TransactionStatus::InTransaction => TxStatus::Active,
+            tokio_postgres::TransactionStatus::Failed => TxStatus::Failed,
+        })
     }
 
     fn drain_notices(&self) {
@@ -988,6 +1001,29 @@ fn error_line(position: Option<u32>, stmt_text: &str, stmt_line: u32) -> u32 {
 /// Instrukcja bez kolumn, dla ktorej liczba wierszy ma sens ("(N rows affected)" takze dla 0).
 /// DDL/SET/BEGIN tez zwracaja 0 — dla nich bez komunikatu. WITH bez kolumn = CTE z DML.
 fn reports_row_count(stmt: &str) -> bool {
+    matches!(first_keyword(stmt).as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "WITH")
+}
+
+/// Instrukcje, ktore nigdy nie zwracaja wierszy (bez RETURNING): wykonywane jedna runda
+/// (nienazwany Parse + Bind + Execute + Sync) zamiast `prepare` + `execute` — skrypt z tysiacami
+/// INSERT-ow to o polowe mniej rund do serwera. Zapytania z wynikiem zostaja przy `prepare`:
+/// `query_typed` rozwiazuje nieznane typy kolumn (enum, PostGIS) zapytaniem w trakcie strumienia,
+/// a przy duzym wyniku pelny kanal odpowiedzi zatrzymuje czytanie polaczenia (zakleszczenie).
+/// Falszywe "nie" (RETURNING w literale/ciele funkcji) = tylko wolniejsza sciezka.
+fn returns_no_rows(stmt: &str) -> bool {
+    matches!(
+        first_keyword(stmt).as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT"
+            | "REVOKE" | "COMMENT" | "SET" | "RESET" | "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK"
+            | "ABORT" | "SAVEPOINT" | "RELEASE" | "DO" | "LOCK" | "REFRESH" | "VACUUM" | "ANALYZE"
+            | "CLUSTER" | "REINDEX" | "DISCARD" | "NOTIFY" | "LISTEN" | "UNLISTEN"
+    ) && !stmt
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| w.eq_ignore_ascii_case("RETURNING"))
+}
+
+/// Pierwsze slowo instrukcji (wielkimi literami), po komentarzach na poczatku.
+fn first_keyword(stmt: &str) -> String {
     let mut rest = stmt;
     loop {
         rest = rest.trim_start();
@@ -999,12 +1035,10 @@ fn reports_row_count(stmt: &str) -> bool {
             break;
         }
     }
-    let word: String = rest
-        .chars()
+    rest.chars()
         .take_while(|c| c.is_ascii_alphabetic())
         .collect::<String>()
-        .to_ascii_uppercase();
-    matches!(word.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "WITH")
+        .to_ascii_uppercase()
 }
 
 /// Converts .NET/ADO.NET style connection strings to tokio-postgres format.
@@ -1639,6 +1673,88 @@ impl<'a> EwkbReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returns_no_rows_only_for_statements_without_result() {
+        for stmt in [
+            "INSERT INTO t VALUES (1)",
+            "  -- c\n/* x */ update t set a = 1",
+            "CREATE TABLE t (a int)",
+            "begin",
+            "SET search_path = x",
+            "DO $$ BEGIN END $$",
+        ] {
+            assert!(returns_no_rows(stmt), "{stmt}");
+        }
+        for stmt in [
+            "SELECT 1",
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+            "INSERT INTO t VALUES (1) RETURNING id",
+            "delete from t returning *",
+            "MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE RETURNING t.*",
+            "SHOW search_path",
+            "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+            "CALL p()",
+            "VALUES (1)",
+            "COPY t TO STDOUT",
+        ] {
+            assert!(!returns_no_rows(stmt), "{stmt}");
+        }
+        // Slowo czesciowe nie jest RETURNING
+        assert!(returns_no_rows("INSERT INTO returning_log VALUES (1)"));
+    }
+
+    /// Latka tokio-postgres (vendor/tokio-postgres): status transakcji z ReadyForQuery.
+    /// Atrapa serwera na `duplex` — startup, potem odpowiedzi z podanym statusem.
+    #[tokio::test]
+    async fn transaction_status_follows_ready_for_query() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_postgres::TransactionStatus;
+
+        fn msg(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut m = vec![tag];
+            m.extend_from_slice(&(body.len() as i32 + 4).to_be_bytes());
+            m.extend_from_slice(body);
+            m
+        }
+        async fn read_frontend(s: &mut tokio::io::DuplexStream, tagged: bool) {
+            if tagged {
+                s.read_u8().await.unwrap();
+            }
+            let len = s.read_i32().await.unwrap() as usize;
+            let mut body = vec![0; len - 4];
+            s.read_exact(&mut body).await.unwrap();
+        }
+
+        let (client_io, mut server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            read_frontend(&mut server, false).await; // StartupMessage
+            let mut out = msg(b'R', &0i32.to_be_bytes()); // AuthenticationOk
+            out.extend(msg(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
+            out.extend(msg(b'Z', b"I"));
+            server.write_all(&out).await.unwrap();
+            for status in [b'T', b'E', b'I'] {
+                read_frontend(&mut server, true).await; // Query
+                let mut out = msg(b'I', b""); // EmptyQueryResponse
+                out.extend(msg(b'Z', &[status]));
+                server.write_all(&out).await.unwrap();
+            }
+        });
+
+        let mut config = tokio_postgres::Config::new();
+        config.user("test");
+        let (client, connection) = config.connect_raw(client_io, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+
+        assert_eq!(client.transaction_status(), TransactionStatus::Idle);
+        client.simple_query("").await.unwrap();
+        assert_eq!(client.transaction_status(), TransactionStatus::InTransaction);
+        client.simple_query("").await.unwrap();
+        assert_eq!(client.transaction_status(), TransactionStatus::Failed);
+        client.simple_query("").await.unwrap();
+        assert_eq!(client.transaction_status(), TransactionStatus::Idle);
+        server.await.unwrap();
+    }
 
     #[test]
     fn row_count_only_for_dml() {

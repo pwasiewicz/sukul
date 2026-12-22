@@ -17,6 +17,7 @@ import {
   findActiveFolder,
   findWorkspaceItem,
   collectConnectionIds,
+  connectionSessionChanged,
   updateConnectionConfig,
 } from "./utils/workspace";
 import { connect, disconnect, loadWorkspace, saveWorkspace } from "./api/tauri";
@@ -170,11 +171,7 @@ function AppInner() {
       const prevItem = workspace ? findWorkspaceItem(workspace.items, workspaceId) : null;
       const prevConfig = prevItem?.kind === "Connection" ? prevItem.config : null;
       // Zmiana tylko nazwy/koloru nie wymaga ponownego polaczenia
-      const sessionUnchanged =
-        !!prevConfig &&
-        prevConfig.engine === config.engine &&
-        prevConfig.connection_string === config.connection_string &&
-        JSON.stringify(prevConfig.ssh_tunnel ?? null) === JSON.stringify(config.ssh_tunnel ?? null);
+      const sessionUnchanged = !connectionSessionChanged(prevConfig, config);
       setWorkspace((prev) =>
         prev ? updateConnectionConfig(prev, workspaceId, config) : prev
       );

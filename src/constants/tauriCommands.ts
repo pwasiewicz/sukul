@@ -35,6 +35,10 @@ export const TAURI_COMMANDS = {
     logPrefix: "end_transaction",
     errorMessage: "Failed to end transaction",
   },
+  getTransactionStatus: {
+    logPrefix: "get_transaction_status",
+    errorMessage: "Failed to read transaction status",
+  },
   explainQuery: {
     logPrefix: "explain_query",
     errorMessage: "Failed to generate execution plan",

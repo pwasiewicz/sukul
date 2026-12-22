@@ -21,15 +21,35 @@ pub struct MysqlBackend {
     security_flavor: tokio::sync::OnceCell<security::Flavor>,
 }
 
-/// Stan transakcji z flagi SERVER_STATUS_IN_TRANS pakietu OK. Probka `DO 0`, bo po bledzie
-/// mysql_async nie trzyma ostatniego pakietu OK. MySQL nie ma stanu "przerwanej" transakcji.
+/// Stan transakcji z flagi SERVER_STATUS_IN_TRANS ostatniego pakietu OK/EOF (serwer wysyla ja
+/// po kazdej instrukcji, takze na koncu result setu). Po bledzie mysql_async go nie trzyma —
+/// wtedy probka `DO 0`. MySQL nie ma stanu "przerwanej" transakcji.
 async fn probe_tx(conn: &mut Conn) -> Result<TxStatus, mysql_async::Error> {
-    conn.query_drop("DO 0").await?;
+    if conn.last_ok_packet().is_none() {
+        conn.query_drop("DO 0").await?;
+    }
     let in_trans = conn.last_ok_packet().is_some_and(|ok| {
         ok.status_flags()
             .contains(mysql_async::consts::StatusFlags::SERVER_STATUS_IN_TRANS)
     });
     Ok(if in_trans { TxStatus::Active } else { TxStatus::Idle })
+}
+
+/// Stan na sesji karty. Blad polaczenia = sesja od nowa (`*slot = None`), transakcji juz nie ma.
+async fn session_tx_status(slot: &mut Option<Conn>) -> Option<TxStatus> {
+    let conn = slot.as_mut()?;
+    match probe_tx(conn).await {
+        Ok(status) => Some(status),
+        Err(e @ mysql_async::Error::Server(_)) => {
+            log::warn!("MySQL transaction status probe failed: {}", e);
+            None
+        }
+        Err(e) => {
+            log::warn!("MySQL transaction status probe failed: {}", e);
+            *slot = None;
+            Some(TxStatus::Idle)
+        }
+    }
 }
 
 impl MysqlBackend {
@@ -98,11 +118,17 @@ impl DatabaseBackend for MysqlBackend {
     }
 
     async fn end_transaction(&self, query_id: &str, commit: bool) -> Result<EndTransactionResult, DbError> {
-        let idle = Ok(EndTransactionResult::ok(TxStatus::Idle));
         let session = self.sessions.lock().await.get(query_id).cloned();
-        let Some(session) = session else { return idle };
+        let Some(session) = session else { return Ok(EndTransactionResult::no_transaction()) };
         let mut slot = session.lock().await;
-        let Some(conn) = slot.as_mut() else { return idle };
+        if slot.is_none() {
+            return Ok(EndTransactionResult::no_transaction());
+        }
+        let before = session_tx_status(&mut slot).await;
+        if let Some(early) = EndTransactionResult::precheck(before, commit) {
+            return Ok(early);
+        }
+        let Some(conn) = slot.as_mut() else { return Ok(EndTransactionResult::no_transaction()) };
         let error = match conn.query_drop(if commit { "COMMIT" } else { "ROLLBACK" }).await {
             Ok(()) => None,
             Err(e @ mysql_async::Error::Server(_)) => Some(map_mysql_error(e)),
@@ -112,14 +138,19 @@ impl DatabaseBackend for MysqlBackend {
                 return Err(map_mysql_error(e));
             }
         };
-        match probe_tx(conn).await {
-            Ok(status) => Ok(EndTransactionResult { status, error }),
-            Err(e) => {
-                log::warn!("MySQL transaction status probe failed: {}", e);
-                *slot = None;
-                Ok(EndTransactionResult { status: TxStatus::Idle, error })
-            }
+        // Stan nieznany: ostroznie "trwa" — plakietka zostaje, uzytkownik moze ponowic
+        let status = session_tx_status(&mut slot).await.unwrap_or(TxStatus::Active);
+        Ok(EndTransactionResult::finished(status, error))
+    }
+
+    async fn transaction_status(&self, query_id: &str) -> Option<TxStatus> {
+        let session = self.sessions.lock().await.get(query_id).cloned();
+        let Some(session) = session else { return Some(TxStatus::Idle) };
+        let mut slot = session.lock().await;
+        if slot.is_none() {
+            return Some(TxStatus::Idle);
         }
+        session_tx_status(&mut slot).await
     }
 
     async fn execute_query(
@@ -283,18 +314,7 @@ impl DatabaseBackend for MysqlBackend {
             }
         };
 
-        let transaction = match probe_tx(conn).await {
-            Ok(status) => Some(status),
-            Err(e @ mysql_async::Error::Server(_)) => {
-                log::warn!("MySQL transaction status probe failed: {}", e);
-                None
-            }
-            Err(e) => {
-                log::warn!("MySQL transaction status probe failed: {}", e);
-                *slot = None;
-                Some(TxStatus::Idle)
-            }
-        };
+        let transaction = session_tx_status(&mut slot).await;
 
         Ok(MultiQueryResult {
             results,
