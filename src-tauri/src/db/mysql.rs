@@ -11,6 +11,7 @@ use super::progress::RowSink;
 use super::DatabaseBackend;
 
 mod details;
+mod dump;
 mod security;
 
 pub struct MysqlBackend {
@@ -696,9 +697,17 @@ impl DatabaseBackend for MysqlBackend {
     fn security(&self) -> &dyn crate::db::security::SecurityAdmin {
         self
     }
+
+    async fn dump_server(&self, database: &str) -> Result<crate::dump::DumpServer, DbError> {
+        self.mysql_dump_server(database).await
+    }
+
+    async fn dump_stats(&self, database: &str) -> Result<crate::dump::DumpStats, DbError> {
+        self.mysql_dump_stats(database).await
+    }
 }
 
-fn parse_mysql_opts(input: &str) -> Result<Opts, DbError> {
+pub(crate) fn parse_mysql_opts(input: &str) -> Result<Opts, DbError> {
     // URL format: mysql://user:pass@host:port/db
     if input.starts_with("mysql://") {
         return Opts::from_url(input).map_err(|e| DbError {

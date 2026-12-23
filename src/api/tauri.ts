@@ -27,6 +27,12 @@ import type {
   PrincipalRef,
   PrincipalEditor,
   Principal,
+  DumpSetup,
+  DumpServer,
+  DumpStats,
+  DumpToolChoice,
+  DumpOptions,
+  DumpResult,
 } from "../types/database";
 import { getMaxRows } from "../utils/querySettings";
 
@@ -198,6 +204,59 @@ export async function buildRestoreScript(options: RestoreOptions): Promise<strin
 /** Postep: zdarzenie `restore-progress`; przerwanie: `cancelQuery(connectionId, restoreId)`. */
 export async function restoreDatabase(connectionId: string, restoreId: string, options: RestoreOptions): Promise<void> {
   await invoke("restore_database", { connectionId, restoreId, options });
+}
+
+// Backup do pliku lokalnego narzedziem zewnetrznym (pg_dump, mysqldump). Silnik wg polaczenia.
+
+/**
+ * Serwer + narzedzia z ocena zgodnosci: wykryte (cache backendu, `rescan` = skan od nowa)
+ * i wskazane wczesniej recznie (`customPaths` — nieistniejace sa pomijane).
+ */
+export async function dumpSetup(
+  connectionId: string,
+  database: string,
+  customPaths: string[],
+  rescan = false
+): Promise<DumpSetup> {
+  return invoke<DumpSetup>("dump_setup", { connectionId, database, customPaths, rescan });
+}
+
+/** Liczba tabel i rozmiar bazy — osobno, bo bywa wolne (nie blokuje okna). */
+export async function dumpStats(connectionId: string, database: string): Promise<DumpStats> {
+  return invoke<DumpStats>("dump_stats", { connectionId, database });
+}
+
+/** Sprawdza wskazany plik (czy to narzedzie silnika, wersja) wzgledem serwera z `dumpSetup`. */
+export async function dumpProbe(connectionId: string, path: string, server: DumpServer): Promise<DumpToolChoice> {
+  return invoke<DumpToolChoice>("dump_probe", { connectionId, path, server });
+}
+
+/** Kod bledu `dumpDatabase`: plik istnieje, a `overwrite` nie bylo potwierdzone. */
+export const DUMP_OUTPUT_EXISTS = "output_exists";
+
+/** Postep: zdarzenie `dump-progress`; przerwanie: `cancelDump(dumpId)` (dziala od pierwszej chwili). */
+export async function dumpDatabase(
+  connectionId: string,
+  dumpId: string,
+  database: string,
+  toolPath: string,
+  outputPath: string,
+  overwrite: boolean,
+  options: DumpOptions
+): Promise<DumpResult> {
+  return invoke<DumpResult>("dump_database", {
+    connectionId,
+    dumpId,
+    database,
+    toolPath,
+    outputPath,
+    overwrite,
+    options,
+  });
+}
+
+export async function cancelDump(dumpId: string): Promise<void> {
+  await invoke("cancel_dump", { dumpId });
 }
 
 export async function getSchemas(connectionId: string, database: string): Promise<string[]> {

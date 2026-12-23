@@ -171,6 +171,18 @@ pub trait DatabaseBackend: Send + Sync {
         None
     }
 
+    /// Odmiana i wersja serwera przed backupem narzedziem zewnetrznym (`crate::dump`);
+    /// lekkie zapytanie, potwierdza tez, ze baza istnieje. Domyslnie: silnik nie ma
+    /// takiego narzedzia.
+    async fn dump_server(&self, _database: &str) -> Result<crate::dump::DumpServer, DbError> {
+        Err(DbError::from("Backup to a file is not supported for this database engine".to_string()))
+    }
+
+    /// Liczba tabel z danymi i rozmiar bazy - dla okna backupu (moze byc wolne).
+    async fn dump_stats(&self, _database: &str) -> Result<crate::dump::DumpStats, DbError> {
+        Err(DbError::from("Backup to a file is not supported for this database engine".to_string()))
+    }
+
     /// Usuwa baze `database`. `force` = tryb wylaczny: najpierw zamyka wszystkie
     /// polaczenia do tej bazy (takze cudze), potem DROP. Bez `force` serwer odmowi
     /// (PG/MSSQL), jesli ktos jest polaczony. Wlasne polaczenia metadanych do tej bazy

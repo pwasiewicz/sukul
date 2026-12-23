@@ -6,3 +6,8 @@ import type { DatabaseEngine } from "../types/database";
 export function canRenameDatabase(engine: DatabaseEngine | undefined): boolean {
   return engine === "postgres" || engine === "mssql";
 }
+
+/** Backup do pliku narzedziem zewnetrznym: PG (pg_dump), MySQL/MariaDB (mysqldump). MSSQL ma BACKUP po stronie serwera. */
+export function canBackupDatabase(engine: DatabaseEngine | undefined): engine is "postgres" | "mysql" {
+  return engine === "postgres" || engine === "mysql";
+}

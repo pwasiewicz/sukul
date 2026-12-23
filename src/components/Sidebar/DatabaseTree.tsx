@@ -58,7 +58,7 @@ import { useTauriCommand } from "../../hooks/useTauriCommand";
 import { DropDatabaseDialog } from "./DropDatabaseDialog";
 import { invalidateSchemaCache } from "../Editor/schemaMetadata";
 import { emitDatabaseRenamed } from "../../utils/databaseEvents";
-import { canRenameDatabase } from "../../utils/engineCapabilities";
+import { canBackupDatabase, canRenameDatabase } from "../../utils/engineCapabilities";
 import { principalNodes, securityCategory, useSecurityTree } from "./useSecurityTree";
 import { databaseSecurity, ROLE_FOLDERS, SERVER_SECURITY } from "../../utils/principal";
 
@@ -66,6 +66,19 @@ import { databaseSecurity, ROLE_FOLDERS, SERVER_SECURITY } from "../../utils/pri
 const RestoreDatabaseDialog = lazy(() =>
   import("./RestoreDatabaseDialog").then((m) => ({ default: m.RestoreDatabaseDialog }))
 );
+
+// Backup do pliku (pg_dump, mysqldump) — tez dopiero przy otwarciu
+const BackupDatabaseDialog = lazy(() =>
+  import("./Backup/BackupDatabaseDialog").then((m) => ({ default: m.BackupDatabaseDialog }))
+);
+
+interface BackupTarget {
+  connectionId: string;
+  workspaceId: string;
+  engine: "postgres" | "mysql";
+  serverLabel: string;
+  database: string;
+}
 
 interface RestoreTarget {
   connectionId: string;
@@ -313,6 +326,7 @@ export const DatabaseTree = memo(function DatabaseTree({
   const loadedSecurityRef = useRef<Set<string>>(new Set());
   const [dropTarget, setDropTarget] = useState<DbTreeNode | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
+  const [backupTarget, setBackupTarget] = useState<BackupTarget | null>(null);
   // Ostatnio klikniety wiersz (podswietlenie + cel klawisza Delete)
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
   // Edycja nazwy w wierszu (F2): stan do renderu, ref do synchronicznych sprawdzen
@@ -1175,6 +1189,20 @@ export const DatabaseTree = memo(function DatabaseTree({
           });
           break;
         }
+        case "backup-database": {
+          const meta = node?.meta;
+          if (!meta?.connectionId || !meta.workspaceId || !meta.database) return;
+          if (!canBackupDatabase(meta.engine)) return;
+          const item = findWorkspaceItem(workspace.items, meta.workspaceId);
+          setBackupTarget({
+            connectionId: meta.connectionId,
+            workspaceId: meta.workspaceId,
+            engine: meta.engine,
+            serverLabel: item?.kind === "Connection" ? item.config.display_name : meta.workspaceId,
+            database: meta.database,
+          });
+          break;
+        }
         case "import-dbeaver": {
           const targetId = node?.type === "folder" ? node.meta!.workspaceId! : null;
           try {
@@ -1232,6 +1260,7 @@ export const DatabaseTree = memo(function DatabaseTree({
 
   const closeDropDialog = useCallback(() => setDropTarget(null), []);
   const closeRestoreDialog = useCallback(() => setRestoreTarget(null), []);
+  const closeBackupDialog = useCallback(() => setBackupTarget(null), []);
 
   /** Po restore: nowa/nadpisana baza w drzewie i w podpowiedziach. */
   const handleRestored = useCallback(
@@ -1330,10 +1359,15 @@ export const DatabaseTree = memo(function DatabaseTree({
       items.push({ label: "Copy name", action: "copy-name" });
       items.push({ label: "Refresh", action: "refresh" });
       if (canRenameDatabase(node.meta?.engine)) items.push({ label: "Rename", action: "rename" });
-      if (node.meta?.engine === "mssql") {
-        items.push({ label: "Restore Database...", action: "restore-database", separator: true });
+      // Operacje na calej bazie: jedna grupa, separator przed pierwsza
+      const maintenance: MenuItem[] = [];
+      if (node.meta?.engine === "mssql") maintenance.push({ label: "Restore Database...", action: "restore-database" });
+      if (canBackupDatabase(node.meta?.engine)) {
+        maintenance.push({ label: "Back Up Database...", action: "backup-database" });
       }
-      items.push({ label: "Drop Database...", action: "drop-database", separator: node.meta?.engine !== "mssql" });
+      maintenance.push({ label: "Drop Database...", action: "drop-database" });
+      maintenance[0].separator = true;
+      items.push(...maintenance);
     } else if (node.type === "table" || node.type === "view") {
       items.push({ label: "Select Top 1000 Rows", action: "select-top" });
       items.push(scriptAsMenu(node.type === "view"));
@@ -1526,6 +1560,18 @@ export const DatabaseTree = memo(function DatabaseTree({
         />
       )}
       {securityDialog}
+      {backupTarget && (
+        <Suspense fallback={null}>
+          <BackupDatabaseDialog
+            connectionId={backupTarget.connectionId}
+            workspaceId={backupTarget.workspaceId}
+            engine={backupTarget.engine}
+            serverLabel={backupTarget.serverLabel}
+            database={backupTarget.database}
+            onClose={closeBackupDialog}
+          />
+        </Suspense>
+      )}
       {restoreTarget && (
         <Suspense fallback={null}>
           <RestoreDatabaseDialog

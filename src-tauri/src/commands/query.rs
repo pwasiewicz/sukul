@@ -11,13 +11,7 @@ use crate::db::DatabaseBackend;
 use crate::state::AppState;
 
 async fn backend(state: &AppState, connection_id: &str) -> Result<Arc<dyn DatabaseBackend>, DbError> {
-    state
-        .connections
-        .lock()
-        .await
-        .get(connection_id)
-        .cloned()
-        .ok_or_else(|| DbError::from(format!("No connection found with id: {}", connection_id)))
+    state.backend(connection_id).await
 }
 
 #[tauri::command]
@@ -110,7 +104,7 @@ pub async fn close_query_session(
     query_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), DbError> {
-    let backend = state.connections.lock().await.get(&connection_id).cloned();
+    let backend = state.try_backend(&connection_id).await;
     if let Some(backend) = backend {
         backend.close_session(&query_id).await;
     }
@@ -136,7 +130,7 @@ pub async fn get_transaction_status(
     query_id: String,
     state: State<'_, AppState>,
 ) -> Result<Option<TxStatus>, DbError> {
-    let backend = state.connections.lock().await.get(&connection_id).cloned();
+    let backend = state.try_backend(&connection_id).await;
     Ok(match backend {
         Some(backend) => backend.transaction_status(&query_id).await,
         None => Some(TxStatus::Idle),

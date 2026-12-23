@@ -525,3 +525,92 @@ export interface RestoreProgressEvent {
   percent: number;
   eta_ms: number | null;
 }
+
+// Backup bazy do pliku lokalnego narzedziem zewnetrznym (pg_dump, mysqldump / mariadb-dump)
+
+export interface Version {
+  major: number;
+  minor: number;
+  patch: number;
+}
+
+export type DumpFlavor = "PostgreSQL" | "MySQL" | "MariaDB";
+
+/** Serwer zrzucanej bazy (lekki odczyt, przed kazdym backupem). */
+export interface DumpServer {
+  flavor: DumpFlavor;
+  version: Version;
+  version_label: string;
+}
+
+/** Statystyki bazy (osobne wywolanie — moze byc wolne). */
+export interface DumpStats {
+  /** Tabele z danymi do zrzutu (przyblizenie — postep "N z M"). */
+  data_tables: number;
+  database_size: number;
+}
+
+export interface DumpToolChoice {
+  path: string;
+  flavor: DumpFlavor;
+  version: Version;
+  version_label: string;
+  /** Ocena wzgledem serwera; `incompatible` = uruchomienie zablokowane. */
+  compat: { level: "ok" | "warning" | "incompatible"; message: string | null };
+}
+
+export interface DumpSetup {
+  server: DumpServer;
+  tool_name: string;
+  tools: DumpToolChoice[];
+  install_hint: string;
+}
+
+export type DumpContent = "all" | "schema_only" | "data_only";
+export type PgDumpFormat = "custom" | "directory" | "plain" | "tar";
+export type PgCompression = "default" | "none" | "gzip" | "lz4" | "zstd";
+
+export interface PgDumpOptions {
+  engine: "postgres";
+  format: PgDumpFormat;
+  content: DumpContent;
+  no_owner: boolean;
+  no_privileges: boolean;
+  /** Tylko plain: DROP ... IF EXISTS przed CREATE. */
+  clean: boolean;
+  /** Tylko plain: CREATE DATABASE + \connect. */
+  create: boolean;
+  /** Tylko custom/directory; lz4/zstd — pg_dump 16+. */
+  compression: PgCompression;
+  /** Tylko directory: rownolegle watki (1 = bez). */
+  jobs: number;
+}
+
+export interface MysqlDumpOptions {
+  engine: "mysql";
+  content: DumpContent;
+  routines: boolean;
+  events: boolean;
+  single_transaction: boolean;
+  /** CREATE DATABASE + USE na poczatku pliku. */
+  create_database: boolean;
+  /** Kompresja ruchu klient-serwer (wolne lacze, tunel). */
+  compress: boolean;
+}
+
+export type DumpOptions = PgDumpOptions | MysqlDumpOptions;
+
+export interface DumpProgressEvent {
+  dump_id: string;
+  tables_done: number;
+  current_table: string | null;
+  bytes: number;
+}
+
+export interface DumpResult {
+  path: string;
+  bytes: number;
+  tables: number;
+  elapsed_ms: number;
+  warnings: string[];
+}

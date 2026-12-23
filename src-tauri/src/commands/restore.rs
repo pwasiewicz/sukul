@@ -13,11 +13,7 @@ use crate::db::DatabaseBackend;
 use crate::state::AppState;
 
 async fn backend(state: &State<'_, AppState>, connection_id: &str) -> Result<Arc<dyn DatabaseBackend>, DbError> {
-    let connections = state.connections.lock().await;
-    connections
-        .get(connection_id)
-        .cloned()
-        .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))
+    state.backend(connection_id).await
 }
 
 fn mssql(backend: &Arc<dyn DatabaseBackend>) -> Result<&MssqlBackend, DbError> {
