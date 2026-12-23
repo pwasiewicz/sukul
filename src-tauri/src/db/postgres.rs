@@ -88,6 +88,29 @@ impl PostgresBackend {
         Ok(client)
     }
 
+    /// Zapytanie w bazie `database` bez zostawiania puli: baza domyslna albo juz
+    /// przegladana - istniejaca pula; inna - jednorazowe polaczenie zamykane po zapytaniu
+    /// (indeks Ctrl+T, okno backupu).
+    pub(crate) async fn query_in_db_once(&self, database: &str, sql: &str) -> Result<Vec<tokio_postgres::Row>, DbError> {
+        let pooled = self.base_config.get_dbname() == Some(database)
+            || self.db_pools.lock().await.contains_key(database);
+        if pooled {
+            let client = self.client_for_db(database).await?;
+            return client.query(sql, &[]).await.map_err(map_query_error);
+        }
+        let mut config = self.base_config.clone();
+        config.dbname(database);
+        if config.get_connect_timeout().is_none() {
+            config.connect_timeout(MAINTENANCE_CONNECT_TIMEOUT);
+        }
+        let (client, connection) = config.connect(self.tls.clone()).await.map_err(map_query_error)?;
+        let conn_task = tokio::spawn(connection);
+        let rows = client.query(sql, &[]).await.map_err(map_query_error);
+        drop(client);
+        let _ = conn_task.await;
+        rows
+    }
+
     /// Sesja karty `query_id` dla bazy `database`. Zmiana bazy w karcie albo zerwane
     /// polaczenie = nowa sesja (stara jest zamykana).
     async fn session_for(&self, query_id: &str, database: Option<&str>) -> Result<Arc<Session>, DbError> {
@@ -615,26 +638,8 @@ impl DatabaseBackend for PostgresBackend {
     }
 
     async fn get_object_index(&self, database: &str) -> Result<Vec<ObjectInfo>, DbError> {
-        // Baza domyslna albo juz przegladana: istniejaca pula. Inne: jednorazowe polaczenie
-        // zamykane po zapytaniu — indeksowanie calego klastra nie zostawia puli na kazda baze.
-        let pooled = self.base_config.get_dbname() == Some(database)
-            || self.db_pools.lock().await.contains_key(database);
-        let rows = if pooled {
-            let client = self.client_for_db(database).await?;
-            client.query(PG_OBJECT_INDEX_SQL, &[]).await.map_err(map_query_error)?
-        } else {
-            let mut config = self.base_config.clone();
-            config.dbname(database);
-            if config.get_connect_timeout().is_none() {
-                config.connect_timeout(MAINTENANCE_CONNECT_TIMEOUT);
-            }
-            let (client, connection) = config.connect(self.tls.clone()).await.map_err(map_query_error)?;
-            let conn_task = tokio::spawn(connection);
-            let rows = client.query(PG_OBJECT_INDEX_SQL, &[]).await.map_err(map_query_error);
-            drop(client);
-            let _ = conn_task.await;
-            rows?
-        };
+        // Indeksowanie calego klastra nie zostawia puli na kazda baze
+        let rows = self.query_in_db_once(database, PG_OBJECT_INDEX_SQL).await?;
         Ok(rows
             .iter()
             .map(|r| ObjectInfo {
@@ -798,8 +803,12 @@ impl DatabaseBackend for PostgresBackend {
         format!("SELECT * FROM {}.{} LIMIT {};", quote_ident(schema), quote_ident(table), limit)
     }
 
-    async fn dump_info(&self, database: &str) -> Result<DumpServerInfo, DbError> {
-        self.pg_dump_info(database).await
+    async fn dump_server(&self, database: &str) -> Result<crate::dump::DumpServer, DbError> {
+        self.pg_dump_server(database).await
+    }
+
+    async fn dump_stats(&self, database: &str) -> Result<crate::dump::DumpStats, DbError> {
+        self.pg_dump_stats(database).await
     }
 
     fn engine(&self) -> DatabaseEngine {

@@ -1,46 +1,86 @@
 //! Backup bazy do pliku LOKALNEGO narzedziem zewnetrznym (pg_dump, mysqldump / mariadb-dump).
 //!
-//! Wspolne: wykrywanie binarki (PATH + katalogi instalacji), `--version`, zgodnosc z
-//! serwerem, zrzut do `<plik>.part` i rename po sukcesie, rozbior stderr na postep.
-//! Silnik (`DumpEngine`) dostarcza tylko to, co jest jego: nazwy binarek, rozbior
-//! wersji, polecenie (logowanie, argumenty, srodowisko) i klasyfikacje linii stderr.
-//! Proces, postep i Stop: `commands/backup.rs`.
+//! Model: `DumpServer` (odmiana + wersja serwera), `DumpTool` (binarka + wersja),
+//! `Compat` (ocena pary), `DumpOptions` (opcje okna per silnik). Silnik (`DumpEngine`)
+//! dostarcza tylko to, co jest jego: nazwy binarek, rozbior wersji, ocene zgodnosci,
+//! polecenie (logowanie, argumenty, srodowisko) i klasyfikacje linii stderr.
+//! Wykrywanie binarek: `discovery`, proces/postep/Stop: `run`, komendy: `commands/backup.rs`.
 //!
 //! Nowy silnik = plik implementujacy `DumpEngine` + wariant `DumpOptions` + `engine_for`
-//! + `DatabaseBackend::dump_info` w backendzie.
+//! + `DatabaseBackend::dump_server`/`dump_stats` w backendzie.
 
+pub mod discovery;
 pub mod mysql;
 pub mod pg;
+pub mod run;
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::db::types::{DatabaseEngine, DbError, DumpServerInfo};
+use crate::db::types::{DatabaseEngine, DbError};
+use crate::state::ConnectionSource;
+use crate::version::Version;
+
+pub use discovery::DumpToolCache;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Odmiana serwera / narzedzia (nazwy wariantow = etykiety w UI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Flavor {
+    PostgreSQL,
+    MySQL,
+    MariaDB,
+}
+
+impl std::fmt::Display for Flavor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Flavor::PostgreSQL => "PostgreSQL",
+            Flavor::MySQL => "MySQL",
+            Flavor::MariaDB => "MariaDB",
+        })
+    }
+}
+
+/// Serwer, z ktorego robimy zrzut (lekki odczyt: wersja; potwierdza tez, ze baza istnieje).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DumpServer {
+    pub flavor: Flavor,
+    pub version: Version,
+    /// Do wyswietlenia, np. "16.2", "8.0.36", "10.11.6".
+    pub version_label: String,
+}
+
+/// Statystyki bazy dla okna (moga byc drogie - ladowane osobno, nie blokuja backupu).
+#[derive(Debug, Clone, Serialize)]
+pub struct DumpStats {
+    /// Tabele z danymi do zrzutu - przyblizenie dla postepu "N z M".
+    pub data_tables: i64,
+    /// Rozmiar bazy wg serwera (tylko informacyjnie - zrzut ma inny).
+    pub database_size: i64,
+}
 
 /// Wykryta (albo wskazana) binarka.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct DumpTool {
     pub path: String,
-    /// Wersja z `--version`, np. "16.2", "8.0.36", "10.11.6".
-    pub version: String,
-    /// Wersja liczbowo, w skali `DumpServerInfo::version_num` silnika.
-    pub version_num: i64,
-    /// "PostgreSQL", "MySQL", "MariaDB".
-    pub flavor: String,
+    pub flavor: Flavor,
+    pub version: Version,
+    /// Z `--version`, np. "16.2", "18beta1", "8.0.36".
+    pub version_label: String,
 }
 
 /// Wynik `--version` bez sciezki.
 #[derive(Debug, PartialEq)]
 pub struct ToolVersion {
-    pub version: String,
-    pub version_num: i64,
-    pub flavor: String,
+    pub flavor: Flavor,
+    pub version: Version,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
@@ -79,6 +119,13 @@ pub struct ToolChoice {
     pub compat: Compat,
 }
 
+impl ToolChoice {
+    pub fn new(engine: &dyn DumpEngine, tool: DumpTool, server: &DumpServer) -> Self {
+        let compat = engine.compat(&tool, server);
+        ToolChoice { tool, compat }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum DumpContent {
@@ -87,7 +134,7 @@ pub enum DumpContent {
     DataOnly,
 }
 
-/// Opcje z okna - wariant musi pasowac do silnika polaczenia.
+/// Opcje z okna - wariant musi pasowac do silnika polaczenia (`engine()`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "engine", rename_all = "snake_case")]
 pub enum DumpOptions {
@@ -95,34 +142,76 @@ pub enum DumpOptions {
     Mysql(mysql::MysqlDumpOptions),
 }
 
+impl DumpOptions {
+    pub fn engine(&self) -> DatabaseEngine {
+        match self {
+            DumpOptions::Postgres(_) => DatabaseEngine::Postgres,
+            DumpOptions::Mysql(_) => DatabaseEngine::Mysql,
+        }
+    }
+
+    /// Zrzut do katalogu (pg_dump `--format=directory`), nie do pliku.
+    pub fn writes_directory(&self) -> bool {
+        matches!(self, DumpOptions::Postgres(o) if o.format == pg::PgDumpFormat::Directory)
+    }
+}
+
 /// Wszystko, czego silnik potrzebuje do zbudowania polecenia.
 pub struct DumpRequest<'a> {
     pub tool: &'a DumpTool,
-    pub server: &'a DumpServerInfo,
-    /// ORYGINALNY connection string (przed przepisaniem na tunel).
-    pub connection_string: &'a str,
+    pub server: &'a DumpServer,
+    /// ORYGINALNY connection string (przed przepisaniem na tunel) + port tunelu.
+    pub source: &'a ConnectionSource,
     pub database: &'a str,
-    /// Lokalny port tunelu SSH, jesli polaczenie idzie przez tunel.
-    pub tunnel_port: Option<u16>,
-    pub out_file: &'a Path,
+    pub out: &'a Path,
     pub options: &'a DumpOptions,
 }
 
-/// Gotowe polecenie. Pliki tymczasowe (np. plik opcji z haslem MySQL) sa usuwane przy
-/// dropie - po zakonczeniu, bledzie, Stop i panice.
+/// Plik tymczasowy z danymi logowania: prawa 0600 (Unix; na Windows `%TEMP%` jest w
+/// profilu uzytkownika z ACL tylko dla niego), usuwany przy dropie.
+#[derive(Debug)]
+pub struct TempFile(PathBuf);
+
+impl TempFile {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub fn write_private_temp_file(prefix: &str, ext: &str, text: &str) -> Result<TempFile, DbError> {
+    let path = std::env::temp_dir().join(format!("{prefix}-{}.{ext}", uuid::Uuid::new_v4()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o
+        .open(&path)
+        .map_err(|e| DbError::from(format!("Cannot create a temporary file: {e}")))?;
+    // Od tej chwili plik usuwa drop - takze przy bledzie zapisu
+    let file = TempFile(path);
+    f.write_all(text.as_bytes())
+        .map_err(|e| DbError::from(format!("Cannot write a temporary file: {e}")))?;
+    Ok(file)
+}
+
+/// Gotowe polecenie. Pliki tymczasowe (dane logowania) zyja tyle co ta wartosc -
+/// usuwane po zakonczeniu, bledzie, Stop i panice.
 pub struct PreparedDump {
     pub command: tokio::process::Command,
     /// Uwagi dla uzytkownika (np. oslabiona weryfikacja TLS przez tunel).
     pub notes: Vec<String>,
-    pub temp_files: Vec<PathBuf>,
-}
-
-impl Drop for PreparedDump {
-    fn drop(&mut self) {
-        for f in &self.temp_files {
-            let _ = std::fs::remove_file(f);
-        }
-    }
+    /// Nie czytane - trzymane, zeby drop usunal je po zakonczeniu procesu.
+    #[allow(dead_code)]
+    pub temp_files: Vec<TempFile>,
 }
 
 /// Linia stderr narzedzia.
@@ -140,13 +229,13 @@ pub enum StderrLine {
 pub trait DumpEngine: Sync {
     /// Nazwa do komunikatow ("pg_dump", "mysqldump").
     fn tool_name(&self) -> &'static str;
-    /// Nazwy plikow binarek (bez `.exe`).
+    /// Nazwy plikow binarek (bez `.exe`). Tylko pliki o tych nazwach sa uruchamiane.
     fn exe_names(&self) -> &'static [&'static str];
     /// Katalogi instalacji poza PATH; segmenty moga zawierac jedno `*`.
     fn install_dirs(&self) -> Vec<PathBuf>;
     /// Rozbior `--version`; `None` = to nie jest binarka tego silnika.
     fn parse_version(&self, output: &str) -> Option<ToolVersion>;
-    fn compat(&self, tool: &DumpTool, server: &DumpServerInfo) -> Compat;
+    fn compat(&self, tool: &DumpTool, server: &DumpServer) -> Compat;
     fn prepare(&self, req: &DumpRequest) -> Result<PreparedDump, DbError>;
     fn classify(&self, line: &str) -> StderrLine;
     /// Tekst, gdy nie znaleziono zadnej binarki.
@@ -190,30 +279,6 @@ pub fn arg_path(name: &str, path: &Path) -> OsString {
     a
 }
 
-/// Wzorzec sciezki z `*` w segmentach (`/usr/lib/postgresql/*/bin`) → istniejace katalogi.
-pub fn glob_dirs(pattern: &Path) -> Vec<PathBuf> {
-    let mut current = vec![PathBuf::new()];
-    for comp in pattern.components() {
-        let seg = comp.as_os_str().to_string_lossy();
-        let mut next = Vec::new();
-        if let Some((prefix, suffix)) = seg.split_once('*') {
-            for base in &current {
-                let Ok(entries) = std::fs::read_dir(base) else { continue };
-                for e in entries.flatten() {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    if name.len() >= prefix.len() + suffix.len() && name.starts_with(prefix) && name.ends_with(suffix) {
-                        next.push(base.join(&name));
-                    }
-                }
-            }
-        } else {
-            next = current.iter().map(|b| b.join(comp.as_os_str())).collect();
-        }
-        current = next;
-    }
-    current.into_iter().filter(|p| p.is_dir()).collect()
-}
-
 /// Katalogi Program Files (Windows) - do wzorcow `install_dirs`.
 pub fn program_files() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
@@ -228,68 +293,12 @@ pub fn program_files() -> Vec<PathBuf> {
     out
 }
 
-/// "8.0.36-27" / "16.2" / "18beta1" → X*10000+Y*100+Z (brakujace czesci = 0).
-pub fn dotted_version_num(version: &str) -> i64 {
-    let numeric: String = version.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    let mut parts = numeric.split('.').map(|p| p.parse::<i64>().unwrap_or(0));
-    let (a, b, c) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-    a * 10_000 + b * 100 + c
-}
-
-/// Uruchamia `<path> --version` i sprawdza, ze to binarka tego silnika.
-pub async fn probe(engine: &dyn DumpEngine, path: &Path) -> Result<DumpTool, DbError> {
-    let mut cmd = base_command(path);
-    cmd.arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
-        .await
-        .map_err(|_| DbError::from(format!("{} did not respond to --version", path.display())))?
-        .map_err(|e| DbError::from(format!("Cannot run {}: {}", path.display(), e)))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let v = engine.parse_version(&text).ok_or_else(|| {
-        DbError::from(format!("{} is not {} ({})", path.display(), engine.tool_name(), text.trim()))
-    })?;
-    Ok(DumpTool { path: path.to_string_lossy().into_owned(), version: v.version, version_num: v.version_num, flavor: v.flavor })
-}
-
-/// Wszystkie znalezione binarki silnika, od najnowszej. Ta sama binarka pod kilkoma
-/// sciezkami (symlinki) liczona raz.
-pub async fn discover(engine: &dyn DumpEngine) -> Vec<DumpTool> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    for pattern in engine.install_dirs() {
-        dirs.extend(glob_dirs(&pattern));
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut tools = Vec::new();
-    for dir in dirs {
-        for name in engine.exe_names() {
-            let exe = dir.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
-            if !exe.is_file() {
-                continue;
-            }
-            let key = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
-            if !seen.insert(key) {
-                continue;
-            }
-            if let Ok(tool) = probe(engine, &exe).await {
-                tools.push(tool);
-            }
-        }
-    }
-    // Najnowsza pierwsza; przy rownej wersji kolejnosc wykrycia (PATH przed reszta)
-    tools.sort_by_key(|t| std::cmp::Reverse(t.version_num));
-    tools
-}
-
-/// Plik roboczy obok docelowego: zrzut trafia do `<plik>.part`, a pod docelowa nazwe
+/// Robocza nazwa obok docelowej: zrzut trafia do `<cel>.<id>.part`, a pod docelowa nazwe
 /// dopiero po sukcesie - przerwany zrzut nie nadpisze poprzedniego dobrego backupu.
-pub fn part_path(output: &Path) -> PathBuf {
+/// Unikalna per zrzut: sprzatamy tylko to, co sami utworzylismy.
+pub fn part_path(output: &Path, unique: &str) -> PathBuf {
     let mut s = output.as_os_str().to_os_string();
-    s.push(".part");
+    s.push(format!(".{unique}.part"));
     PathBuf::from(s)
 }
 
@@ -298,14 +307,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dotted_versions() {
-        assert_eq!(dotted_version_num("8.0.36-27"), 80036);
-        assert_eq!(dotted_version_num("16.2"), 160200);
-        assert_eq!(dotted_version_num("18beta1"), 180000);
+    fn part_file_is_next_to_output() {
+        assert_eq!(part_path(Path::new("/b/x.dump"), "ab12"), PathBuf::from("/b/x.dump.ab12.part"));
     }
 
     #[test]
-    fn part_file_is_next_to_output() {
-        assert_eq!(part_path(Path::new("/b/x.dump")), PathBuf::from("/b/x.dump.part"));
+    fn temp_file_is_private_and_removed_on_drop() {
+        let f = write_private_temp_file("sukul-test", "tmp", "secret").unwrap();
+        let path = f.path().to_path_buf();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        drop(f);
+        assert!(!path.exists());
     }
 }

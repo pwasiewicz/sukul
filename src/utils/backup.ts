@@ -2,7 +2,7 @@
  * Okno "Back up database" (pg_dump, mysqldump): opcje domyslne per silnik, nazwa pliku,
  * wybor narzedzia, zapamietane ustawienia. Sciezki sa LOKALNE (narzedzie dziala tutaj).
  */
-import type { DumpOptions, DumpToolChoice, MysqlDumpOptions, PgDumpOptions } from "../types/database";
+import type { DumpOptions, DumpToolChoice, MysqlDumpOptions, PgDumpOptions, Version } from "../types/database";
 
 export type BackupEngine = DumpOptions["engine"];
 
@@ -14,7 +14,15 @@ export const PG_DEFAULTS: PgDumpOptions = {
   no_privileges: false,
   clean: false,
   create: false,
+  compression: "default",
+  jobs: 4,
 };
+
+/** Gorny limit `--jobs` (jak `MAX_JOBS` w backendzie). */
+export const PG_MAX_JOBS = 16;
+
+/** pg_dump z `--compress=lz4|zstd`. */
+export const PG_COMPRESS_METHODS_SINCE: Version = { major: 16, minor: 0, patch: 0 };
 
 export const MYSQL_DEFAULTS: MysqlDumpOptions = {
   engine: "mysql",
@@ -23,20 +31,31 @@ export const MYSQL_DEFAULTS: MysqlDumpOptions = {
   events: true,
   single_transaction: true,
   create_database: false,
+  compress: false,
 };
 
-const PG_EXT = { custom: "dump", plain: "sql", tar: "tar" } as const;
+export function compareVersions(a: Version, b: Version): number {
+  return a.major - b.major || a.minor - b.minor || a.patch - b.patch;
+}
 
-/** Rozszerzenie pliku dla opcji (PG wg formatu, MySQL zawsze .sql). */
+/** Format katalogowy PG: wynik to katalog, nie plik. */
+export function writesDirectory(options: DumpOptions): boolean {
+  return options.engine === "postgres" && options.format === "directory";
+}
+
+const PG_EXT = { custom: "dump", directory: "", plain: "sql", tar: "tar" } as const;
+
+/** Rozszerzenie wyniku (PG wg formatu, katalog bez; MySQL zawsze .sql). */
 export function extensionFor(options: DumpOptions): string {
   return options.engine === "postgres" ? PG_EXT[options.format] : "sql";
 }
 
-/** Filtr okna zapisu. */
-export function fileFilter(options: DumpOptions): { name: string; extensions: string[] } {
-  if (options.engine === "mysql") return { name: "SQL script", extensions: ["sql"] };
+/** Filtr okna zapisu (katalog — bez filtra). */
+export function fileFilters(options: DumpOptions): { name: string; extensions: string[] }[] {
+  if (options.engine === "mysql") return [{ name: "SQL script", extensions: ["sql"] }];
+  if (options.format === "directory") return [];
   const names = { custom: "Custom dump", plain: "SQL script", tar: "Tar archive" } as const;
-  return { name: names[options.format], extensions: [PG_EXT[options.format]] };
+  return [{ name: names[options.format], extensions: [PG_EXT[options.format]] }];
 }
 
 /** Zapamietane opcje silnika nalozone na domyslne (nowe pola dostaja wartosc domyslna). */
@@ -63,25 +82,29 @@ export function mergeTools(a: DumpToolChoice[], b: DumpToolChoice[]): DumpToolCh
   const seen = new Set<string>();
   return [...a, ...b]
     .filter((t) => (seen.has(t.path) ? false : (seen.add(t.path), true)))
-    .sort((x, y) => y.version_num - x.version_num);
+    .sort((x, y) => compareVersions(y.version, x.version));
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
-/** `sales_20261222_143005.dump` — znaki niedozwolone w nazwach plikow (Windows) → `_`. */
+/** `sales_20261222_143005.dump` — znaki niedozwolone w nazwach plikow (Windows) → `_`; bez `ext` = katalog. */
 export function backupFileName(database: string, ext: string, now: Date): string {
   // eslint-disable-next-line no-control-regex
   const safe = database.replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").replace(/[. ]+$/, "") || "database";
   const stamp =
     `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
     `_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-  return `${safe}_${stamp}.${ext}`;
+  return ext ? `${safe}_${stamp}.${ext}` : `${safe}_${stamp}`;
 }
 
-/** Zmiana formatu po wybraniu pliku: znane rozszerzenie zamieniane, inne zostaja. */
-export function withExtension(path: string, ext: string): string {
-  const m = /\.(dump|backup|sql|tar)$/i.exec(path);
-  return m ? path.slice(0, m.index) + "." + ext : path;
+/**
+ * Zmiana formatu po wybraniu sciezki: rozszerzenie starego formatu zamieniane na nowe
+ * (`""` = katalog, bez rozszerzenia); sciezka z innym rozszerzeniem zostaje.
+ */
+export function swapExtension(path: string, from: string, to: string): string {
+  const suffix = to ? "." + to : "";
+  if (!from) return path + suffix;
+  return path.toLowerCase().endsWith("." + from.toLowerCase()) ? path.slice(0, -(from.length + 1)) + suffix : path;
 }
 
 /** Katalog lokalnej sciezki (`/` albo `\`). */

@@ -2,23 +2,31 @@
 //! rozbior `--version` (MySQL vs MariaDB) i komunikatow `--verbose`.
 //!
 //! Logowanie: tymczasowy plik opcji (`--defaults-file`, prawa 0600, usuwany przy dropie
-//! `PreparedDump`) - haslo nie trafia do argumentow (widocznych w `ps`), a `MYSQL_PWD`
+//! `TempFile`) - haslo nie trafia do argumentow (widocznych w `ps`), a `MYSQL_PWD`
 //! jest przestarzale. `--defaults-file` (nie `-extra-`): bez ~/.my.cnf uzytkownika -
 //! polaczenie takie jak w aplikacji. Parametry polaczenia z tego samego parsera co
 //! backend (`parse_mysql_opts`), wiec URL i key-value znacza to samo.
 
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use super::{
-    arg_path, base_command, clear_env, dotted_version_num, program_files, Compat, DumpContent, DumpEngine,
-    DumpOptions, DumpRequest, DumpTool, PreparedDump, StderrLine, ToolVersion,
+    arg_path, base_command, clear_env, program_files, write_private_temp_file, Compat, DumpContent, DumpEngine,
+    DumpOptions, DumpRequest, DumpServer, DumpTool, Flavor, PreparedDump, StderrLine, ToolVersion,
 };
 use crate::db::mysql::parse_mysql_opts;
-use crate::db::types::{DbError, DumpServerInfo};
+use crate::db::types::DbError;
+use crate::state::ConnectionSource;
+use crate::version::Version;
+
+/// mysqldump z `--compression-algorithms` (zstd); starsze i MariaDB: `--compress` (zlib).
+const COMPRESSION_ALGORITHMS_SINCE: Version = Version::new(8, 0, 18);
+/// mysqldump z `--set-gtid-purged`.
+const GTID_PURGED_SINCE: Version = Version::new(5, 6, 0);
+/// mysqldump/serwer z COLUMN_STATISTICS.
+const COLUMN_STATISTICS_SINCE: Version = Version::new(8, 0, 0);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct MysqlDumpOptions {
@@ -31,6 +39,8 @@ pub struct MysqlDumpOptions {
     pub single_transaction: bool,
     /// `--databases`: CREATE DATABASE + USE na poczatku pliku.
     pub create_database: bool,
+    /// Kompresja ruchu klient-serwer (wolne lacze, tunel SSH).
+    pub compress: bool,
 }
 
 pub struct MysqlDump;
@@ -73,19 +83,17 @@ pub fn parse_version(output: &str) -> Option<ToolVersion> {
         .or_else(|| after("Ver "))?
         .split(|c: char| c == ',' || c.is_whitespace())
         .find(|t| !t.is_empty())?;
-    let version: String = token.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    if version.is_empty() {
-        return None;
-    }
-    let flavor = if line.contains("MariaDB") { "MariaDB" } else { "MySQL" };
-    Some(ToolVersion { version_num: dotted_version_num(&version), version, flavor: flavor.to_string() })
+    let version = Version::parse_dotted(token)?;
+    let label: String = token.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let flavor = if line.contains("MariaDB") { Flavor::MariaDB } else { Flavor::MySQL };
+    Some(ToolVersion { flavor, version, label })
 }
 
 /// Parametry polaczenia z ORYGINALNEGO connection stringa (+ uwagi dla uzytkownika).
 /// Przez tunel: 127.0.0.1:port tunelu; nazwy hosta nie da sie wtedy zweryfikowac
 /// (klient MySQL nie ma odpowiednika `hostaddr` z libpq) - VERIFY_IDENTITY → VERIFY_CA.
-pub fn connection_from(connection_string: &str, tunnel_port: Option<u16>) -> Result<(MysqlConn, Vec<String>), DbError> {
-    let opts = parse_mysql_opts(connection_string.trim())?;
+pub fn connection_from(source: &ConnectionSource) -> Result<(MysqlConn, Vec<String>), DbError> {
+    let opts = parse_mysql_opts(source.connection_string.trim())?;
     let mut notes = Vec::new();
     let mut ssl = match opts.ssl_opts() {
         None => SslMode::Disabled,
@@ -93,7 +101,7 @@ pub fn connection_from(connection_string: &str, tunnel_port: Option<u16>) -> Res
         Some(s) if s.skip_domain_validation() => SslMode::VerifyCa,
         Some(_) => SslMode::VerifyIdentity,
     };
-    let (host, port) = match tunnel_port {
+    let (host, port) = match source.tunnel_port {
         Some(p) => {
             if ssl == SslMode::VerifyIdentity {
                 ssl = SslMode::VerifyCa;
@@ -131,7 +139,7 @@ fn cnf_value(v: &str) -> String {
 
 /// Plik opcji `[client]`. Tylko opcje znane mysqldump/mariadb-dump (nieznana = blad).
 /// TLS: MySQL `ssl-mode`, MariaDB `ssl` + `ssl-verify-server-cert` (bez trybu "tylko CA").
-pub fn options_file(conn: &MysqlConn, mariadb_tool: bool) -> String {
+pub fn options_file(conn: &MysqlConn, tool_flavor: Flavor) -> String {
     let mut s = String::from("[client]\n");
     s += &format!("host={}\n", cnf_value(&conn.host));
     s += &format!("port={}\n", conn.port);
@@ -143,7 +151,7 @@ pub fn options_file(conn: &MysqlConn, mariadb_tool: bool) -> String {
     if let Some(p) = &conn.password {
         s += &format!("password={}\n", cnf_value(p));
     }
-    if mariadb_tool {
+    if tool_flavor == Flavor::MariaDB {
         match conn.ssl {
             SslMode::Disabled => s += "skip-ssl\n",
             SslMode::Required => s += "ssl\ndisable-ssl-verify-server-cert\n",
@@ -165,11 +173,11 @@ pub fn options_file(conn: &MysqlConn, mariadb_tool: bool) -> String {
 pub fn dump_args(
     opts: &MysqlDumpOptions,
     tool: &DumpTool,
-    server: &DumpServerInfo,
+    server: &DumpServer,
     database: &str,
     out_file: &Path,
 ) -> Vec<OsString> {
-    let mysql_tool = tool.flavor != "MariaDB";
+    let mysql_tool = tool.flavor == Flavor::MySQL;
     let mut args: Vec<OsString> = vec![
         "--verbose".into(),
         "--default-character-set=utf8mb4".into(),
@@ -199,12 +207,22 @@ pub fn dump_args(
     }
     if mysql_tool {
         // Bez SET @@GLOBAL.GTID_PURGED - inaczej plik nie wczyta sie na serwer z GTID
-        if tool.version_num >= 50600 {
+        if tool.version >= GTID_PURGED_SINCE {
             args.push("--set-gtid-purged=OFF".into());
         }
         // mysqldump 8 pyta o COLUMN_STATISTICS, ktorej nie ma w MariaDB i MySQL < 8
-        if tool.version_num >= 80000 && (server.flavor == "MariaDB" || server.version_num < 80000) {
+        if tool.version >= COLUMN_STATISTICS_SINCE
+            && (server.flavor == Flavor::MariaDB || server.version < COLUMN_STATISTICS_SINCE)
+        {
             args.push("--column-statistics=0".into());
+        }
+    }
+    if opts.compress {
+        if mysql_tool && tool.version >= COMPRESSION_ALGORITHMS_SINCE {
+            // Serwer bez zstd wynegocjuje zlib albo brak kompresji
+            args.push("--compression-algorithms=zstd,zlib,uncompressed".into());
+        } else {
+            args.push("--compress".into());
         }
     }
     args.push(arg_path("--result-file=", out_file));
@@ -217,26 +235,6 @@ pub fn dump_args(
     }
     args.push(database.into());
     args
-}
-
-fn write_options_file(text: &str) -> Result<PathBuf, DbError> {
-    let path = std::env::temp_dir().join(format!("sukul-dump-{}.cnf", uuid::Uuid::new_v4()));
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    let mut f = o
-        .open(&path)
-        .map_err(|e| DbError::from(format!("Cannot create a temporary options file: {e}")))?;
-    if let Err(e) = f.write_all(text.as_bytes()) {
-        drop(f);
-        let _ = std::fs::remove_file(&path);
-        return Err(DbError::from(format!("Cannot write a temporary options file: {e}")));
-    }
-    Ok(path)
 }
 
 impl DumpEngine for MysqlDump {
@@ -284,11 +282,9 @@ impl DumpEngine for MysqlDump {
 
     /// Bez blokowania: inna odmiana albo starsza wersja zwykle dziala, ale moze
     /// pominac albo nie obsluzyc nowszych funkcji serwera.
-    fn compat(&self, tool: &DumpTool, server: &DumpServerInfo) -> Compat {
-        let tool_maria = tool.flavor == "MariaDB";
-        let server_maria = server.flavor == "MariaDB";
-        if tool_maria != server_maria {
-            return Compat::warning(if server_maria {
+    fn compat(&self, tool: &DumpTool, server: &DumpServer) -> Compat {
+        if tool.flavor != server.flavor {
+            return Compat::warning(if server.flavor == Flavor::MariaDB {
                 "MySQL's mysqldump against a MariaDB server works for most databases; mariadb-dump is the safer choice."
                     .to_string()
             } else {
@@ -297,13 +293,13 @@ impl DumpEngine for MysqlDump {
             });
         }
         // Porownanie X.Y (bez poprawek)
-        if tool.version_num / 100 < server.version_num / 100 {
+        if tool.version.major_minor() < server.version.major_minor() {
             return Compat::warning(format!(
                 "{} {} is older than the server ({} {}); newer features may be skipped or fail.",
                 self.tool_name(),
-                tool.version,
+                tool.version_label,
                 server.flavor,
-                server.version
+                server.version_label
             ));
         }
         Compat::ok()
@@ -313,12 +309,12 @@ impl DumpEngine for MysqlDump {
         let DumpOptions::Mysql(opts) = req.options else {
             return Err(DbError::from("MySQL backup needs MySQL options".to_string()));
         };
-        let (conn, notes) = connection_from(req.connection_string, req.tunnel_port)?;
-        let cnf = write_options_file(&options_file(&conn, req.tool.flavor == "MariaDB"))?;
+        let (conn, notes) = connection_from(req.source)?;
+        let cnf = write_private_temp_file("sukul-dump", "cnf", &options_file(&conn, req.tool.flavor))?;
         let mut cmd = base_command(Path::new(&req.tool.path));
         // Plik opcji pierwszy (wymog klienta MySQL)
-        cmd.arg(arg_path("--defaults-file=", &cnf));
-        cmd.args(dump_args(opts, req.tool, req.server, req.database, req.out_file));
+        cmd.arg(arg_path("--defaults-file=", cnf.path()));
+        cmd.args(dump_args(opts, req.tool, req.server, req.database, req.out));
         clear_env(&mut cmd, &["MYSQL_", "MARIADB_"], &[]);
         Ok(PreparedDump { command: cmd, notes, temp_files: vec![cnf] })
     }
@@ -358,23 +354,23 @@ impl DumpEngine for MysqlDump {
 mod tests {
     use super::*;
 
-    fn tool(flavor: &str, version: &str) -> DumpTool {
+    use Flavor::{MariaDB, MySQL};
+
+    fn tool(flavor: Flavor, version: &str) -> DumpTool {
         DumpTool {
-            path: "mysqldump".into(),
-            version: version.into(),
-            version_num: dotted_version_num(version),
-            flavor: flavor.into(),
+            path: "/usr/bin/mysqldump".into(),
+            flavor,
+            version: Version::parse_dotted(version).unwrap(),
+            version_label: version.into(),
         }
     }
 
-    fn server(flavor: &str, version: &str) -> DumpServerInfo {
-        DumpServerInfo {
-            flavor: flavor.into(),
-            version: version.into(),
-            version_num: dotted_version_num(version),
-            data_tables: 0,
-            database_size: 0,
-        }
+    fn server(flavor: Flavor, version: &str) -> DumpServer {
+        DumpServer { flavor, version: Version::parse_dotted(version).unwrap(), version_label: version.into() }
+    }
+
+    fn src(cs: &str, tunnel_port: Option<u16>) -> ConnectionSource {
+        ConnectionSource { connection_string: cs.to_string(), tunnel_port }
     }
 
     fn opts() -> MysqlDumpOptions {
@@ -384,6 +380,7 @@ mod tests {
             events: true,
             single_transaction: true,
             create_database: false,
+            compress: false,
         }
     }
 
@@ -394,22 +391,22 @@ mod tests {
     #[test]
     fn parses_tool_versions() {
         let v = parse_version("mysqldump  Ver 8.0.36 for Linux on x86_64 (MySQL Community Server - GPL)").unwrap();
-        assert_eq!((v.version.as_str(), v.version_num, v.flavor.as_str()), ("8.0.36", 80036, "MySQL"));
+        assert_eq!((v.label.as_str(), v.version, v.flavor), ("8.0.36", Version::new(8, 0, 36), MySQL));
         let v = parse_version("mysqldump  Ver 10.13 Distrib 5.7.44, for Linux (x86_64)").unwrap();
-        assert_eq!((v.version.as_str(), v.flavor.as_str()), ("5.7.44", "MySQL"));
+        assert_eq!((v.label.as_str(), v.flavor), ("5.7.44", MySQL));
         let v = parse_version("mysqldump  Ver 10.19 Distrib 10.11.6-MariaDB, for debian-linux-gnu (x86_64)").unwrap();
-        assert_eq!((v.version.as_str(), v.flavor.as_str()), ("10.11.6", "MariaDB"));
+        assert_eq!((v.label.as_str(), v.flavor), ("10.11.6", MariaDB));
         let v = parse_version("mariadb-dump from 11.4.2-MariaDB, client 10.19 for Linux (x86_64)").unwrap();
-        assert_eq!((v.version.as_str(), v.version_num, v.flavor.as_str()), ("11.4.2", 110402, "MariaDB"));
+        assert_eq!((v.label.as_str(), v.version, v.flavor), ("11.4.2", Version::new(11, 4, 2), MariaDB));
         let v = parse_version("mysqldump  Ver 8.0.35-27 for Linux on x86_64 (Percona Server (GPL), Release '27')").unwrap();
-        assert_eq!(v.version, "8.0.35");
+        assert_eq!(v.label, "8.0.35");
         assert!(parse_version("mysql  Ver 8.0.36 for Linux").is_none());
         assert!(parse_version("pg_dump (PostgreSQL) 16.2").is_none());
     }
 
     #[test]
     fn connection_from_url_and_dotnet() {
-        let (c, notes) = connection_from("mysql://us%40er:p%23w@db.example:3307/app", None).unwrap();
+        let (c, notes) = connection_from(&src("mysql://us%40er:p%23w@db.example:3307/app", None)).unwrap();
         assert_eq!(c.host, "db.example");
         assert_eq!(c.port, 3307);
         assert_eq!(c.user.as_deref(), Some("us@er"));
@@ -417,16 +414,16 @@ mod tests {
         assert_eq!(c.ssl, SslMode::Disabled);
         assert!(notes.is_empty());
 
-        let (c, _) = connection_from("Server=db;Port=3306;Database=x;Uid=root;Pwd=;SslMode=VerifyCA", None).unwrap();
+        let (c, _) = connection_from(&src("Server=db;Port=3306;Database=x;Uid=root;Pwd=;SslMode=VerifyCA", None)).unwrap();
         assert_eq!(c.password, None);
         assert_eq!(c.ssl, SslMode::VerifyCa);
-        let (c, _) = connection_from("Server=db;Uid=root;SslMode=Required", None).unwrap();
+        let (c, _) = connection_from(&src("Server=db;Uid=root;SslMode=Required", None)).unwrap();
         assert_eq!(c.ssl, SslMode::Required);
     }
 
     #[test]
     fn tunnel_rewrites_address_and_downgrades_identity_check() {
-        let (c, notes) = connection_from("Server=db.example;Uid=u;Pwd=p;SslMode=VerifyFull", Some(41000)).unwrap();
+        let (c, notes) = connection_from(&src("Server=db.example;Uid=u;Pwd=p;SslMode=VerifyFull", Some(41000))).unwrap();
         assert_eq!((c.host.as_str(), c.port), ("127.0.0.1", 41000));
         assert_eq!(c.ssl, SslMode::VerifyCa);
         assert_eq!(notes.len(), 1);
@@ -441,44 +438,50 @@ mod tests {
             password: Some("a\"b\\c #d".into()),
             ssl: SslMode::Required,
         };
-        let my = options_file(&conn, false);
+        let my = options_file(&conn, MySQL);
         assert!(my.starts_with("[client]\n"));
         assert!(my.contains("password=\"a\\\"b\\\\c #d\"\n"), "{my}");
         assert!(my.contains("ssl-mode=REQUIRED\n") && my.contains("protocol=TCP\n"));
-        let maria = options_file(&conn, true);
+        let maria = options_file(&conn, MariaDB);
         assert!(maria.contains("ssl\ndisable-ssl-verify-server-cert\n") && !maria.contains("ssl-mode"));
     }
 
     #[test]
     fn args_follow_tool_and_server() {
         let out = Path::new("/b/x.sql.part");
-        let a = strs(dump_args(&opts(), &tool("MySQL", "8.0.36"), &server("MariaDB", "10.11.6"), "shop", out));
+        let a = strs(dump_args(&opts(), &tool(MySQL, "8.0.36"), &server(MariaDB, "10.11.6"), "shop", out));
         assert!(a.contains(&"--column-statistics=0".into()) && a.contains(&"--set-gtid-purged=OFF".into()));
         assert!(a.contains(&"--routines".into()) && a.contains(&"--events".into()));
         assert!(a.contains(&"--result-file=/b/x.sql.part".into()));
         assert_eq!(a.last().unwrap(), "shop");
 
-        let a = strs(dump_args(&opts(), &tool("MySQL", "8.0.36"), &server("MySQL", "8.0.30"), "shop", out));
+        let a = strs(dump_args(&opts(), &tool(MySQL, "8.0.36"), &server(MySQL, "8.0.30"), "shop", out));
         assert!(!a.contains(&"--column-statistics=0".into()));
 
-        let a = strs(dump_args(&opts(), &tool("MariaDB", "11.4.2"), &server("MariaDB", "11.4.2"), "-odd", out));
+        let a = strs(dump_args(&opts(), &tool(MariaDB, "11.4.2"), &server(MariaDB, "11.4.2"), "-odd", out));
         assert!(!a.iter().any(|x| x.starts_with("--set-gtid") || x.starts_with("--column-stat")));
         assert_eq!(&a[a.len() - 2..], &["--".to_string(), "-odd".to_string()]);
 
         let data_only = MysqlDumpOptions { content: DumpContent::DataOnly, create_database: true, ..opts() };
-        let a = strs(dump_args(&data_only, &tool("MySQL", "8.0.36"), &server("MySQL", "8.0.36"), "shop", out));
+        let a = strs(dump_args(&data_only, &tool(MySQL, "8.0.36"), &server(MySQL, "8.0.36"), "shop", out));
         assert!(a.contains(&"--no-create-info".into()) && a.contains(&"--skip-triggers".into()));
         assert!(!a.contains(&"--routines".into()) && !a.contains(&"--databases".into()));
+
+        let compressed = MysqlDumpOptions { compress: true, ..opts() };
+        let a = strs(dump_args(&compressed, &tool(MySQL, "8.0.36"), &server(MySQL, "8.0.36"), "shop", out));
+        assert!(a.contains(&"--compression-algorithms=zstd,zlib,uncompressed".into()));
+        let a = strs(dump_args(&compressed, &tool(MariaDB, "11.4.2"), &server(MariaDB, "11.4.2"), "shop", out));
+        assert!(a.contains(&"--compress".into()));
     }
 
     #[test]
     fn compat_warns_but_never_blocks() {
         use super::super::CompatLevel::*;
         let c = |t, s| MysqlDump.compat(&t, &s).level;
-        assert_eq!(c(tool("MySQL", "8.0.36"), server("MySQL", "8.0.30")), Ok);
-        assert_eq!(c(tool("MySQL", "5.7.44"), server("MySQL", "8.0.30")), Warning);
-        assert_eq!(c(tool("MySQL", "8.0.36"), server("MariaDB", "10.11.6")), Warning);
-        assert_eq!(c(tool("MariaDB", "11.4.2"), server("MariaDB", "10.11.6")), Ok);
+        assert_eq!(c(tool(MySQL, "8.0.36"), server(MySQL, "8.0.30")), Ok);
+        assert_eq!(c(tool(MySQL, "5.7.44"), server(MySQL, "8.0.30")), Warning);
+        assert_eq!(c(tool(MySQL, "8.0.36"), server(MariaDB, "10.11.6")), Warning);
+        assert_eq!(c(tool(MariaDB, "11.4.2"), server(MariaDB, "10.11.6")), Ok);
     }
 
     #[test]
@@ -493,18 +496,5 @@ mod tests {
         );
         assert_eq!(k("mysqldump: [Warning] x"), StderrLine::Warning("x".into()));
         assert!(matches!(k("mariadb-dump: Couldn't execute 'show events'"), StderrLine::Error(_)));
-    }
-
-    #[test]
-    fn options_file_is_private_and_removed_on_drop() {
-        let path = write_options_file("[client]\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        let prepared = PreparedDump { command: base_command(Path::new("x")), notes: vec![], temp_files: vec![path.clone()] };
-        drop(prepared);
-        assert!(!path.exists());
     }
 }

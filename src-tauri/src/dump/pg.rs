@@ -1,32 +1,61 @@
 //! pg_dump: conninfo z connection stringa polaczenia, argumenty, srodowisko,
 //! rozbior `--version` i komunikatow `--verbose`.
 //!
-//! Logowanie: conninfo (bez hasla) w `--dbname`, haslo w `PGPASSWORD` tylko w
-//! srodowisku procesu potomnego - nie ma go w argumentach (widocznych w `ps`) ani na
-//! dysku. `--no-password`: przy zlym/brakujacym hasle blad zamiast czekania na terminal.
+//! Logowanie: conninfo (bez hasla) w `--dbname`, haslo w tymczasowym pliku hasel
+//! (`PGPASSFILE`, 0600, usuwany po zakonczeniu) - nie ma go w argumentach (widocznych
+//! w `ps`) ani w srodowisku procesu. `--no-password`: przy zlym/brakujacym hasle blad
+//! zamiast czekania na terminal.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
 use super::{
-    arg_path, base_command, clear_env, program_files, Compat, DumpContent, DumpEngine, DumpOptions,
-    DumpRequest, DumpTool, PreparedDump, StderrLine, ToolVersion,
+    arg_path, base_command, clear_env, program_files, write_private_temp_file, Compat, DumpContent, DumpEngine,
+    DumpOptions, DumpRequest, DumpServer, DumpTool, Flavor, PreparedDump, StderrLine, ToolVersion,
 };
 use crate::db::postgres::{format_pg_kv, normalize_connection_string, parse_pg_kv};
-use crate::db::types::{DbError, DumpServerInfo};
+use crate::db::types::DbError;
+use crate::state::ConnectionSource;
+use crate::version::Version;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum PgDumpFormat {
     /// `-Fc`: skompresowany, do `pg_restore` (wybor obiektow, rownolegle odtwarzanie).
     Custom,
+    /// `-Fd`: katalog (plik na tabele) - jedyny format z rownoleglym zrzutem (`--jobs`).
+    Directory,
     /// `-Fp`: skrypt SQL do psql.
     Plain,
-    /// `-Ft`: tar, do `pg_restore`.
+    /// `-Ft`: tar, do `pg_restore` (bez kompresji).
     Tar,
 }
+
+impl PgDumpFormat {
+    fn compressible(self) -> bool {
+        matches!(self, PgDumpFormat::Custom | PgDumpFormat::Directory)
+    }
+}
+
+/// Kompresja custom/directory. lz4/zstd: pg_dump 16+ (i zbudowany z ich obsluga).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PgCompression {
+    /// Domyslna pg_dump (gzip, poziom 6).
+    Default,
+    None,
+    Gzip,
+    Lz4,
+    Zstd,
+}
+
+/// pg_dump z `--compress=METODA`.
+const COMPRESS_METHODS_SINCE: Version = Version::new(16, 0, 0);
+/// Gorny limit `--jobs` (kazdy watek = osobne polaczenie do serwera).
+pub const MAX_JOBS: u32 = 16;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PgDumpOptions {
@@ -40,45 +69,22 @@ pub struct PgDumpOptions {
     pub clean: bool,
     /// Tylko plain: `--create` (CREATE DATABASE + \connect).
     pub create: bool,
+    /// Tylko custom/directory.
+    pub compression: PgCompression,
+    /// Tylko directory: `--jobs` (1 = bez rownoleglosci).
+    pub jobs: u32,
 }
 
 pub struct PgDump;
 
-/// `pg_dump (PostgreSQL) 16.2 (Ubuntu 16.2-1.pgdg22.04+1)` → ("16.2", 160000).
-/// Wersja liczbowo = wersja GLOWNA w skali server_version_num (9.6 → 90600).
-pub fn parse_version(output: &str) -> Option<(String, i64)> {
+/// `pg_dump (PostgreSQL) 16.2 (Ubuntu 16.2-1.pgdg22.04+1)` → 16.2 ("16.2").
+pub fn parse_version(output: &str) -> Option<ToolVersion> {
     let line = output.lines().next()?.trim();
     let rest = line.strip_prefix("pg_dump ")?;
     let token = rest.split_whitespace().find(|t| t.starts_with(|c: char| c.is_ascii_digit()))?;
     // "17beta1", "18devel" - liczy sie prefiks liczbowy
-    let numeric: String = token.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    let mut parts = numeric.split('.').filter(|p| !p.is_empty()).map(|p| p.parse::<i64>().ok());
-    let major = parts.next()??;
-    let major_num = if major >= 10 {
-        major * 10_000
-    } else {
-        let minor = parts.next().flatten().unwrap_or(0);
-        major * 10_000 + minor * 100
-    };
-    Some((token.to_string(), major_num))
-}
-
-/// server_version_num → wersja glowna w tej samej skali (160002 → 160000, 90624 → 90600).
-pub fn server_major_num(server_version_num: i64) -> i64 {
-    if server_version_num >= 100_000 {
-        server_version_num / 10_000 * 10_000
-    } else {
-        server_version_num / 100 * 100
-    }
-}
-
-/// 160000 → "16", 90600 → "9.6".
-pub fn major_label(major_num: i64) -> String {
-    if major_num >= 100_000 {
-        (major_num / 10_000).to_string()
-    } else {
-        format!("{}.{}", major_num / 10_000, major_num / 100 % 100)
-    }
+    let version = Version::parse_dotted(token)?;
+    Some(ToolVersion { flavor: Flavor::PostgreSQL, version, label: token.to_string() })
 }
 
 /// Conninfo pg_dump: parametry polaczenia bez hasla + haslo osobno.
@@ -88,23 +94,8 @@ pub struct Conninfo {
     pub password: Option<String>,
 }
 
-pub(crate) fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |b: u8| (b as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+fn percent_decode(s: &str) -> String {
+    percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
 /// URL `postgresql://user:pass@host:port/db?opt=v` → pary key-value libpq.
@@ -155,8 +146,8 @@ fn set(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
 /// Przez tunel SSH: `host` = prawdziwy host, `hostaddr=127.0.0.1`, `port` = port tunelu.
 /// libpq laczy sie pod `hostaddr`, ale nazwe hosta bierze z `host` - do weryfikacji
 /// certyfikatu (`verify-full`), Kerberosa i dopasowania w `.pgpass`.
-pub fn build_conninfo(connection_string: &str, database: &str, tunnel_port: Option<u16>) -> Result<Conninfo, DbError> {
-    let cs = connection_string.trim();
+pub fn build_conninfo(source: &ConnectionSource, database: &str) -> Result<Conninfo, DbError> {
+    let cs = source.connection_string.trim();
     let mut pairs = if cs.starts_with("postgres://") || cs.starts_with("postgresql://") {
         url_to_pairs(cs)?
     } else {
@@ -172,7 +163,7 @@ pub fn build_conninfo(connection_string: &str, database: &str, tunnel_port: Opti
         }
     }
 
-    if let Some(port) = tunnel_port {
+    if let Some(port) = source.tunnel_port {
         let host = pairs
             .iter()
             .rev()
@@ -197,12 +188,22 @@ pub fn build_conninfo(connection_string: &str, database: &str, tunnel_port: Opti
     Ok(Conninfo { conninfo: format_pg_kv(&pairs), password: password.filter(|p| !p.is_empty()) })
 }
 
+/// Plik hasel libpq z jednym wpisem pasujacym do wszystkiego (`*:*:*:*:haslo`).
+/// `None`, gdy hasla nie da sie zapisac w tym formacie (nowa linia).
+pub fn passfile_line(password: &str) -> Option<String> {
+    if password.contains(['\n', '\r']) {
+        return None;
+    }
+    Some(format!("*:*:*:*:{}\n", password.replace('\\', "\\\\").replace(':', "\\:")))
+}
+
 /// Argumenty pg_dump (bez `--dbname`).
-pub fn dump_args(opts: &PgDumpOptions, out_file: &Path) -> Vec<OsString> {
+pub fn dump_args(opts: &PgDumpOptions, tool: &DumpTool, out: &Path) -> Result<Vec<OsString>, DbError> {
     let mut args: Vec<OsString> = vec!["--verbose".into(), "--no-password".into()];
     args.push(
         match opts.format {
             PgDumpFormat::Custom => "--format=custom",
+            PgDumpFormat::Directory => "--format=directory",
             PgDumpFormat::Plain => "--format=plain",
             PgDumpFormat::Tar => "--format=tar",
         }
@@ -219,7 +220,7 @@ pub fn dump_args(opts: &PgDumpOptions, out_file: &Path) -> Vec<OsString> {
     if opts.no_privileges {
         args.push("--no-privileges".into());
     }
-    // --clean/--create w custom/tar to decyzja pg_restore, nie zrzutu
+    // --clean/--create w custom/tar/directory to decyzja pg_restore, nie zrzutu
     if opts.format == PgDumpFormat::Plain && opts.content != DumpContent::DataOnly {
         if opts.clean {
             args.push("--clean".into());
@@ -229,8 +230,31 @@ pub fn dump_args(opts: &PgDumpOptions, out_file: &Path) -> Vec<OsString> {
             args.push("--create".into());
         }
     }
-    args.push(arg_path("--file=", out_file));
-    args
+    if opts.format.compressible() {
+        let methods = tool.version >= COMPRESS_METHODS_SINCE;
+        let method = match opts.compression {
+            PgCompression::Default => None,
+            PgCompression::None => Some("0"),
+            // Starszy pg_dump i tak kompresuje gzipem
+            PgCompression::Gzip => methods.then_some("gzip"),
+            PgCompression::Lz4 | PgCompression::Zstd if !methods => {
+                return Err(DbError::from(format!(
+                    "lz4/zstd compression needs pg_dump 16 or newer (this one is {}).",
+                    tool.version_label
+                )));
+            }
+            PgCompression::Lz4 => Some("lz4"),
+            PgCompression::Zstd => Some("zstd"),
+        };
+        if let Some(m) = method {
+            args.push(format!("--compress={m}").into());
+        }
+    }
+    if opts.format == PgDumpFormat::Directory && opts.jobs > 1 {
+        args.push(format!("--jobs={}", opts.jobs.min(MAX_JOBS)).into());
+    }
+    args.push(arg_path("--file=", out));
+    Ok(args)
 }
 
 impl DumpEngine for PgDump {
@@ -277,19 +301,18 @@ impl DumpEngine for PgDump {
     }
 
     fn parse_version(&self, output: &str) -> Option<ToolVersion> {
-        let (version, version_num) = parse_version(output)?;
-        Some(ToolVersion { version, version_num, flavor: "PostgreSQL".to_string() })
+        parse_version(output)
     }
 
     /// pg_dump musi byc co najmniej w wersji glownej serwera (starszy odmowi:
     /// "server version mismatch"); nowszy zrzuci starszy serwer.
-    fn compat(&self, tool: &DumpTool, server: &DumpServerInfo) -> Compat {
-        let server_major = server_major_num(server.version_num);
-        if tool.version_num < server_major {
-            let need = major_label(server_major);
+    fn compat(&self, tool: &DumpTool, server: &DumpServer) -> Compat {
+        let need = server.version.pg_major();
+        if tool.version.pg_major() < need {
+            let need = need.pg_major_label();
             return Compat::incompatible(format!(
                 "pg_dump {} cannot back up a PostgreSQL {} server. Use pg_dump {} or newer.",
-                tool.version, need, need
+                tool.version_label, need, need
             ));
         }
         Compat::ok()
@@ -299,11 +322,23 @@ impl DumpEngine for PgDump {
         let DumpOptions::Postgres(opts) = req.options else {
             return Err(DbError::from("PostgreSQL backup needs PostgreSQL options".to_string()));
         };
-        let conninfo = build_conninfo(req.connection_string, req.database, req.tunnel_port)?;
+        let args = dump_args(opts, req.tool, req.out)?;
+        let conninfo = build_conninfo(req.source, req.database)?;
         let mut cmd = base_command(Path::new(&req.tool.path));
         clear_env(&mut cmd, &["PG"], &["PGPASSFILE"]);
+        let mut temp_files = Vec::new();
         if let Some(p) = &conninfo.password {
-            cmd.env("PGPASSWORD", p);
+            match passfile_line(p) {
+                Some(line) => {
+                    let file = write_private_temp_file("sukul-pgpass", "conf", &line)?;
+                    cmd.env("PGPASSFILE", file.path());
+                    temp_files.push(file);
+                }
+                // Haslo z nowa linia nie zmiesci sie w pliku hasel - tylko srodowisko procesu
+                None => {
+                    cmd.env("PGPASSWORD", p);
+                }
+            }
         }
         // Komunikaty po angielsku - rozbior `--verbose`
         cmd.env("LC_MESSAGES", "C").env_remove("LANGUAGE");
@@ -312,8 +347,8 @@ impl DumpEngine for PgDump {
         }
         let mut dbname = OsString::from("--dbname=");
         dbname.push(&conninfo.conninfo);
-        cmd.args(dump_args(opts, req.out_file)).arg(dbname);
-        Ok(PreparedDump { command: cmd, notes: Vec::new(), temp_files: Vec::new() })
+        cmd.args(args).arg(dbname);
+        Ok(PreparedDump { command: cmd, notes: Vec::new(), temp_files })
     }
 
     fn classify(&self, line: &str) -> StderrLine {
@@ -344,55 +379,76 @@ impl DumpEngine for PgDump {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dump::CompatLevel;
 
     fn kv(conninfo: &str, key: &str) -> Option<String> {
         parse_pg_kv(conninfo).into_iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
-    fn server(version_num: i64) -> DumpServerInfo {
-        DumpServerInfo {
-            flavor: "PostgreSQL".into(),
-            version: String::new(),
-            version_num,
-            data_tables: 0,
-            database_size: 0,
+    fn src(cs: &str, tunnel_port: Option<u16>) -> ConnectionSource {
+        ConnectionSource { connection_string: cs.to_string(), tunnel_port }
+    }
+
+    fn server(v: Version) -> DumpServer {
+        DumpServer { flavor: Flavor::PostgreSQL, version: v, version_label: String::new() }
+    }
+
+    fn tool(label: &str) -> DumpTool {
+        DumpTool {
+            path: "/usr/bin/pg_dump".into(),
+            flavor: Flavor::PostgreSQL,
+            version: Version::parse_dotted(label).unwrap(),
+            version_label: label.into(),
         }
+    }
+
+    fn opts(format: PgDumpFormat) -> PgDumpOptions {
+        PgDumpOptions {
+            format,
+            content: DumpContent::All,
+            no_owner: true,
+            no_privileges: false,
+            clean: true,
+            create: true,
+            compression: PgCompression::Default,
+            jobs: 1,
+        }
+    }
+
+    fn strs(a: Vec<OsString>) -> Vec<String> {
+        a.into_iter().map(|x| x.to_string_lossy().into_owned()).collect()
     }
 
     #[test]
     fn parses_versions() {
-        assert_eq!(parse_version("pg_dump (PostgreSQL) 16.2\n"), Some(("16.2".into(), 160_000)));
+        let v = |s| parse_version(s).map(|t| (t.label, t.version));
+        assert_eq!(v("pg_dump (PostgreSQL) 16.2\n"), Some(("16.2".into(), Version::new(16, 2, 0))));
         assert_eq!(
-            parse_version("pg_dump (PostgreSQL) 15.6 (Ubuntu 15.6-1.pgdg22.04+1)"),
-            Some(("15.6".into(), 150_000))
+            v("pg_dump (PostgreSQL) 15.6 (Ubuntu 15.6-1.pgdg22.04+1)"),
+            Some(("15.6".into(), Version::new(15, 6, 0)))
         );
-        assert_eq!(parse_version("pg_dump (PostgreSQL) 9.6.24"), Some(("9.6.24".into(), 90_600)));
-        assert_eq!(parse_version("pg_dump (PostgreSQL) 18beta1"), Some(("18beta1".into(), 180_000)));
-        assert_eq!(parse_version("psql (PostgreSQL) 16.2"), None);
-        assert_eq!(parse_version(""), None);
-    }
-
-    #[test]
-    fn server_major_and_labels() {
-        assert_eq!(server_major_num(160_002), 160_000);
-        assert_eq!(server_major_num(90_624), 90_600);
-        assert_eq!(major_label(160_000), "16");
-        assert_eq!(major_label(90_600), "9.6");
+        assert_eq!(v("pg_dump (PostgreSQL) 9.6.24"), Some(("9.6.24".into(), Version::new(9, 6, 24))));
+        assert_eq!(v("pg_dump (PostgreSQL) 18beta1"), Some(("18beta1".into(), Version::new(18, 0, 0))));
+        assert_eq!(v("psql (PostgreSQL) 16.2"), None);
+        assert_eq!(v(""), None);
     }
 
     #[test]
     fn older_pg_dump_is_incompatible() {
-        let tool = DumpTool { path: "pg_dump".into(), version: "15.4".into(), version_num: 150_000, flavor: "PostgreSQL".into() };
-        assert_eq!(PgDump.compat(&tool, &server(150_010)).level, super::super::CompatLevel::Ok);
-        assert_eq!(PgDump.compat(&tool, &server(90_624)).level, super::super::CompatLevel::Ok);
-        let c = PgDump.compat(&tool, &server(160_001));
-        assert_eq!(c.level, super::super::CompatLevel::Incompatible);
+        let t = tool("15.4");
+        assert_eq!(PgDump.compat(&t, &server(Version::from_pg_num(150_010))).level, CompatLevel::Ok);
+        assert_eq!(PgDump.compat(&t, &server(Version::from_pg_num(90_624))).level, CompatLevel::Ok);
+        let c = PgDump.compat(&t, &server(Version::from_pg_num(160_001)));
+        assert_eq!(c.level, CompatLevel::Incompatible);
         assert!(c.message.unwrap().contains("PostgreSQL 16"));
+        let old = tool("9.5.25");
+        let c = PgDump.compat(&old, &server(Version::from_pg_num(90_624)));
+        assert!(c.message.unwrap().contains("PostgreSQL 9.6"));
     }
 
     #[test]
     fn password_leaves_conninfo_and_database_is_replaced() {
-        let c = build_conninfo("host=db.example user=app password='p w\\'x' dbname=postgres sslmode=require", "sales", None)
+        let c = build_conninfo(&src("host=db.example user=app password='p w\\'x' dbname=postgres sslmode=require", None), "sales")
             .unwrap();
         assert_eq!(c.password.as_deref(), Some("p w'x"));
         assert!(!c.conninfo.contains("password"), "{}", c.conninfo);
@@ -405,9 +461,8 @@ mod tests {
     #[test]
     fn url_is_decoded() {
         let c = build_conninfo(
-            "postgresql://us%40er:p%3Bw@[::1]:6543/old%20db?sslmode=verify-full&sslrootcert=/ca.pem",
+            &src("postgresql://us%40er:p%3Bw@[::1]:6543/old%20db?sslmode=verify-full&sslrootcert=/ca.pem", None),
             "new db",
-            None,
         )
         .unwrap();
         assert_eq!(c.password.as_deref(), Some("p;w"));
@@ -420,7 +475,7 @@ mod tests {
 
     #[test]
     fn dotnet_sslmode_becomes_libpq() {
-        let c = build_conninfo("Host=db;Port=5433;Database=x;Username=u;Password=;SSL Mode=VerifyFull", "x", None).unwrap();
+        let c = build_conninfo(&src("Host=db;Port=5433;Database=x;Username=u;Password=;SSL Mode=VerifyFull", None), "x").unwrap();
         assert_eq!(kv(&c.conninfo, "sslmode").as_deref(), Some("verify-full"));
         assert_eq!(kv(&c.conninfo, "port").as_deref(), Some("5433"));
         // Puste haslo = brak hasla (libpq sprobuje .pgpass)
@@ -429,33 +484,50 @@ mod tests {
 
     #[test]
     fn tunnel_keeps_real_host_for_tls() {
-        let c = build_conninfo("host=db.example hostaddr=10.0.0.5 port=5432 dbname=x sslmode=verify-full", "x", Some(40001))
+        let c = build_conninfo(&src("host=db.example hostaddr=10.0.0.5 port=5432 dbname=x sslmode=verify-full", Some(40001)), "x")
             .unwrap();
         assert_eq!(kv(&c.conninfo, "host").as_deref(), Some("db.example"));
         assert_eq!(kv(&c.conninfo, "hostaddr").as_deref(), Some("127.0.0.1"));
         assert_eq!(kv(&c.conninfo, "port").as_deref(), Some("40001"));
-        let c = build_conninfo("dbname=x", "x", Some(40001)).unwrap();
+        let c = build_conninfo(&src("dbname=x", Some(40001)), "x").unwrap();
         assert_eq!(kv(&c.conninfo, "host").as_deref(), Some("localhost"));
     }
 
     #[test]
+    fn passfile_escapes_separators() {
+        assert_eq!(passfile_line("a:b\\c").as_deref(), Some("*:*:*:*:a\\:b\\\\c\n"));
+        assert_eq!(passfile_line("x\ny"), None);
+    }
+
+    #[test]
     fn plain_only_options() {
-        let opts = |format| PgDumpOptions {
-            format,
-            content: DumpContent::All,
-            no_owner: true,
-            no_privileges: false,
-            clean: true,
-            create: true,
-        };
-        let s = |a: Vec<OsString>| a.into_iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        let plain = s(dump_args(&opts(PgDumpFormat::Plain), Path::new("/b/x.sql.part")));
+        let t = tool("16.2");
+        let plain = strs(dump_args(&opts(PgDumpFormat::Plain), &t, Path::new("/b/x.sql.part")).unwrap());
         assert!(plain.contains(&"--clean".into()) && plain.contains(&"--if-exists".into()));
         assert!(plain.contains(&"--create".into()) && plain.contains(&"--no-owner".into()));
         assert!(plain.contains(&"--file=/b/x.sql.part".into()));
-        let custom = s(dump_args(&opts(PgDumpFormat::Custom), Path::new("x")));
+        let custom = strs(dump_args(&opts(PgDumpFormat::Custom), &t, Path::new("x")).unwrap());
         assert!(!custom.contains(&"--clean".into()) && !custom.contains(&"--create".into()));
         assert!(custom.contains(&"--format=custom".into()) && custom.contains(&"--no-password".into()));
+    }
+
+    #[test]
+    fn compression_and_jobs() {
+        let with = |format, compression, jobs| PgDumpOptions { compression, jobs, ..opts(format) };
+        let a = strs(dump_args(&with(PgDumpFormat::Directory, PgCompression::Zstd, 4), &tool("16.2"), Path::new("d")).unwrap());
+        assert!(a.contains(&"--format=directory".into()) && a.contains(&"--compress=zstd".into()));
+        assert!(a.contains(&"--jobs=4".into()));
+        // jobs tylko dla directory, kompresja nie dla plain/tar
+        let a = strs(dump_args(&with(PgDumpFormat::Custom, PgCompression::None, 4), &tool("16.2"), Path::new("f")).unwrap());
+        assert!(a.contains(&"--compress=0".into()) && !a.iter().any(|x| x.starts_with("--jobs")));
+        let a = strs(dump_args(&with(PgDumpFormat::Plain, PgCompression::Zstd, 1), &tool("15.4"), Path::new("f")).unwrap());
+        assert!(!a.iter().any(|x| x.starts_with("--compress")));
+        // gzip na starym pg_dump = domyslna kompresja, lz4 = blad
+        let a = strs(dump_args(&with(PgDumpFormat::Custom, PgCompression::Gzip, 1), &tool("15.4"), Path::new("f")).unwrap());
+        assert!(!a.iter().any(|x| x.starts_with("--compress")));
+        assert!(dump_args(&with(PgDumpFormat::Custom, PgCompression::Lz4, 1), &tool("15.4"), Path::new("f")).is_err());
+        let a = strs(dump_args(&with(PgDumpFormat::Directory, PgCompression::Default, 99), &tool("16.2"), Path::new("d")).unwrap());
+        assert!(a.contains(&format!("--jobs={MAX_JOBS}")));
     }
 
     #[test]

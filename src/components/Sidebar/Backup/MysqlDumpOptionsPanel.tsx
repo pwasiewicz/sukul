@@ -46,6 +46,13 @@ export function MysqlDumpOptionsPanel({
           label="Create database"
           hint="CREATE DATABASE and USE at the top of the file"
         />
+        <CheckOption
+          checked={options.compress}
+          onChange={(v) => set("compress", v)}
+          disabled={disabled}
+          label="Compress traffic"
+          hint="zstd/zlib between server and tool — faster over slow links and SSH"
+        />
       </div>
     </section>
   );

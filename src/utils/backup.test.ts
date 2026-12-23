@@ -9,14 +9,19 @@ import {
   optionsFor,
   pickTool,
   saveEnginePrefs,
-  withExtension,
+  swapExtension,
+  writesDirectory,
 } from "./backup";
 
 const tool = (path: string, versionNum: number, level: DumpToolChoice["compat"]["level"] = "ok"): DumpToolChoice => ({
   path,
-  version: String(versionNum),
-  version_num: versionNum,
   flavor: "PostgreSQL",
+  version: {
+    major: Math.floor(versionNum / 10000),
+    minor: Math.floor(versionNum / 100) % 100,
+    patch: versionNum % 100,
+  },
+  version_label: String(versionNum),
   compat: { level, message: level === "ok" ? null : "x" },
 });
 
@@ -49,6 +54,11 @@ describe("options", () => {
     const my = optionsFor("mysql", { engine: "postgres", routines: false } as never);
     expect(my).toMatchObject({ engine: "mysql", routines: false, events: true });
     expect(extensionFor(my)).toBe("sql");
+    expect(my).toMatchObject({ compress: false });
+    const dir = optionsFor("postgres", { format: "directory" } as never);
+    expect(extensionFor(dir)).toBe("");
+    expect(writesDirectory(dir)).toBe(true);
+    expect(dir).toMatchObject({ compression: "default", jobs: 4 });
   });
 
   it("stores preferences per engine", () => {
@@ -66,12 +76,15 @@ describe("file names", () => {
     expect(backupFileName("sales", "dump", d)).toBe("sales_20261202_090507.dump");
     expect(backupFileName('a/b:c*"d', "sql", d)).toBe("a_b_c__d_20261202_090507.sql");
     expect(backupFileName("..", "tar", d)).toBe("database_20261202_090507.tar");
+    expect(backupFileName("sales", "", d)).toBe("sales_20261202_090507");
   });
 
-  it("swaps only known extensions", () => {
-    expect(withExtension("/x/db.dump", "sql")).toBe("/x/db.sql");
-    expect(withExtension("C:\\b\\db.SQL", "tar")).toBe("C:\\b\\db.tar");
-    expect(withExtension("/x/db.bak", "sql")).toBe("/x/db.bak");
+  it("swaps the previous format's extension only", () => {
+    expect(swapExtension("/x/db.dump", "dump", "sql")).toBe("/x/db.sql");
+    expect(swapExtension("C:\\b\\db.SQL", "sql", "tar")).toBe("C:\\b\\db.tar");
+    expect(swapExtension("/x/db.bak", "sql", "tar")).toBe("/x/db.bak");
+    expect(swapExtension("/x/db.dump", "dump", "")).toBe("/x/db");
+    expect(swapExtension("/x/db", "", "dump")).toBe("/x/db.dump");
   });
 
   it("takes the directory of local paths", () => {

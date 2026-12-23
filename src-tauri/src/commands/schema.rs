@@ -13,13 +13,7 @@ pub async fn get_databases(
     connection_id: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     backend.get_databases().await
 }
 
@@ -29,13 +23,7 @@ pub async fn get_schemas(
     database: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     backend.get_schemas(&database).await
 }
 
@@ -46,13 +34,7 @@ pub async fn get_tables(
     schema: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<TableInfo>, DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     backend
         .get_tables(&database, &schema)
         .await
@@ -66,13 +48,7 @@ pub async fn build_select_query(
     limit: u32,
     state: State<'_, AppState>,
 ) -> Result<String, DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     Ok(backend.build_select_query(&schema, &table, limit))
 }
 
@@ -83,13 +59,7 @@ pub async fn get_routines(
     schema: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<RoutineInfo>, DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     backend.get_routines(&database, &schema).await
 }
 
@@ -99,13 +69,7 @@ pub async fn get_object_index(
     database: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<ObjectInfo>, DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     backend.get_object_index(&database).await
 }
 
@@ -117,13 +81,7 @@ pub async fn get_routine_definition(
     routine_name: String,
     state: State<'_, AppState>,
 ) -> Result<String, DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     backend
         .get_routine_definition(&database, &schema, &routine_name)
         .await
@@ -137,13 +95,7 @@ pub async fn get_table_details(
     table: String,
     state: State<'_, AppState>,
 ) -> Result<TableDetails, DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     backend
         .get_table_details(&database, &schema, &table, false)
         .await
@@ -156,13 +108,7 @@ pub async fn get_foreign_keys(
     schema: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<ForeignKeyInfo>, DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     backend.get_foreign_keys(&database, &schema).await
 }
 
@@ -173,13 +119,7 @@ pub async fn get_schema_columns(
     schema: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<TableColumns>, DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     backend.get_schema_columns(&database, &schema).await
 }
 
@@ -191,13 +131,7 @@ pub async fn drop_database(
     force: bool,
     state: State<'_, AppState>,
 ) -> Result<(), DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     log::info!("drop_database: {} (force: {})", database, force);
     backend.drop_database(&database, force).await
 }
@@ -210,13 +144,7 @@ pub async fn rename_database(
     new_name: String,
     state: State<'_, AppState>,
 ) -> Result<(), DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     let engine = backend.engine();
     if !rename::can_rename_database(&engine) {
         return Err(rename::unsupported(&engine));
@@ -241,13 +169,7 @@ pub async fn script_object(
     action: ScriptAction,
     state: State<'_, AppState>,
 ) -> Result<String, DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     let engine = backend.engine();
     let columns = if action.needs_columns() {
         backend.get_script_columns(&database, &schema, &name).await?
@@ -283,13 +205,7 @@ pub async fn script_table_child(
     action: ChildScriptAction,
     state: State<'_, AppState>,
 ) -> Result<String, DbError> {
-    let backend = {
-        let connections = state.connections.lock().await;
-        connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or_else(|| DbError::from(format!("No connection found: {}", connection_id)))?
-    };
+    let backend = state.backend(&connection_id).await?;
     let details = backend.get_table_details(&database, &schema, &table, true).await?;
     let child = details.find(kind, &name).ok_or_else(|| {
         DbError::from(format!("\"{}\" no longer exists on {}.{} - refresh the tree", name, schema, table))

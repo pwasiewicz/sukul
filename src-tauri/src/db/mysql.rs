@@ -698,8 +698,12 @@ impl DatabaseBackend for MysqlBackend {
         self
     }
 
-    async fn dump_info(&self, database: &str) -> Result<DumpServerInfo, DbError> {
-        self.mysql_dump_info(database).await
+    async fn dump_server(&self, database: &str) -> Result<crate::dump::DumpServer, DbError> {
+        self.mysql_dump_server(database).await
+    }
+
+    async fn dump_stats(&self, database: &str) -> Result<crate::dump::DumpStats, DbError> {
+        self.mysql_dump_stats(database).await
     }
 }
 

@@ -5063,6 +5063,7 @@ dependencies = [
  "log",
  "mysql_async",
  "native-tls",
+ "percent-encoding",
  "postgres-native-tls",
  "postgres-protocol",
  "postgres-types",

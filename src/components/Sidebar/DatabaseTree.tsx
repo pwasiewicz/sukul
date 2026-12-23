@@ -1359,13 +1359,15 @@ export const DatabaseTree = memo(function DatabaseTree({
       items.push({ label: "Copy name", action: "copy-name" });
       items.push({ label: "Refresh", action: "refresh" });
       if (canRenameDatabase(node.meta?.engine)) items.push({ label: "Rename", action: "rename" });
-      if (node.meta?.engine === "mssql") {
-        items.push({ label: "Restore Database...", action: "restore-database", separator: true });
-      }
+      // Operacje na calej bazie: jedna grupa, separator przed pierwsza
+      const maintenance: MenuItem[] = [];
+      if (node.meta?.engine === "mssql") maintenance.push({ label: "Restore Database...", action: "restore-database" });
       if (canBackupDatabase(node.meta?.engine)) {
-        items.push({ label: "Back Up Database...", action: "backup-database", separator: true });
+        maintenance.push({ label: "Back Up Database...", action: "backup-database" });
       }
-      items.push({ label: "Drop Database...", action: "drop-database", separator: node.meta?.engine !== "mssql" && !canBackupDatabase(node.meta?.engine) });
+      maintenance.push({ label: "Drop Database...", action: "drop-database" });
+      maintenance[0].separator = true;
+      items.push(...maintenance);
     } else if (node.type === "table" || node.type === "view") {
       items.push({ label: "Select Top 1000 Rows", action: "select-top" });
       items.push(scriptAsMenu(node.type === "view"));

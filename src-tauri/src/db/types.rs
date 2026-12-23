@@ -339,21 +339,6 @@ pub struct ScriptColumn {
     pub is_generated: bool,
 }
 
-/// Serwer i baza przed backupem narzedziem zewnetrznym (pg_dump, mysqldump).
-#[derive(Debug, Clone, Serialize)]
-pub struct DumpServerInfo {
-    /// "PostgreSQL", "MySQL", "MariaDB".
-    pub flavor: String,
-    /// Wersja do wyswietlenia, np. "16.2", "8.0.36", "10.11.6".
-    pub version: String,
-    /// Wersja liczbowo: PG server_version_num (160002), MySQL/MariaDB X*10000+Y*100+Z.
-    pub version_num: i64,
-    /// Tabele z danymi do zrzutu - przyblizenie dla postepu "N z M".
-    pub data_tables: i64,
-    /// Rozmiar bazy wg serwera (tylko informacyjnie - zrzut ma inny).
-    pub database_size: i64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum DatabaseEngine {

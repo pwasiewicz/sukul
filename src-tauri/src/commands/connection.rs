@@ -9,7 +9,7 @@ use crate::db::types::{DbError, SshTunnelConfig, DatabaseEngine};
 use crate::commands::workspace::split_ado_pairs;
 use crate::db::DatabaseBackend;
 use crate::ssh_tunnel::SshTunnel;
-use crate::state::{AppState, ConnectionSource};
+use crate::state::{AppState, Connection};
 
 /// Startuje tunel SSH (jesli skonfigurowany) i zwraca connection string
 /// przepisany na lokalny koniec tunelu.
@@ -75,15 +75,11 @@ pub async fn connect(
     let (effective_cs, tunnel) = open_tunnel(&app, &engine, &connection_string, ssh_tunnel.as_ref()).await?;
     let backend: Arc<dyn DatabaseBackend> = connect_backend(&engine, &effective_cs).await?.into();
 
-    state.connections.lock().await.insert(connection_id.clone(), backend);
     state
-        .sources
+        .connections
         .lock()
         .await
-        .insert(connection_id.clone(), ConnectionSource { connection_string });
-    if let Some(t) = tunnel {
-        state.tunnels.lock().await.insert(connection_id.clone(), t);
-    }
+        .insert(connection_id.clone(), Connection::new(backend, connection_string, tunnel));
 
     Ok(connection_id)
 }
@@ -93,15 +89,13 @@ pub async fn disconnect(
     connection_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), DbError> {
-    let backend = state.connections.lock().await.remove(&connection_id);
-    state.sources.lock().await.remove(&connection_id);
-    let disconnect_result = match backend {
-        Some(backend) => backend.disconnect().await,
-        None => Ok(()),
+    let Some(connection) = state.connections.lock().await.remove(&connection_id) else {
+        return Ok(());
     };
+    let disconnect_result = connection.backend.disconnect().await;
 
     // Tunel zamykamy zawsze, nawet gdy disconnect backendu zwrocil blad
-    if let Some(tunnel) = state.tunnels.lock().await.remove(&connection_id) {
+    if let Some(tunnel) = connection.tunnel {
         tunnel.stop();
     }
 
