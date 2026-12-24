@@ -8,15 +8,17 @@ import {
   formatCount,
   loadActivityPrefs,
   oneLine,
+  reuseUnchanged,
   saveActivityPrefs,
   sessionKey,
+  sessionQueryScript,
   sortSessions,
 } from "./activity";
 
 function session(id: number, patch: Partial<ServerSession> = {}): ServerSession {
   return {
     id,
-    started: `t${id}`,
+    stamp: `t${id}`,
     origin: "other",
     state: "idle",
     state_label: "idle",
@@ -27,6 +29,7 @@ function session(id: number, patch: Partial<ServerSession> = {}): ServerSession 
     wait: null,
     blocked_by: [],
     query: "SELECT 1",
+    query_truncated: false,
     state_ms: 1000,
     transaction_ms: null,
     connected_ms: 60_000,
@@ -143,11 +146,68 @@ describe("formatting", () => {
   it("flattens queries", () => {
     expect(oneLine("SELECT *\n  FROM t\twhere 1=1")).toBe("SELECT * FROM t where 1=1");
     expect(oneLine("x".repeat(10), 4)).toBe("xxxx…");
+    // Dlugi tekst: przyciety przed splaszczeniem, z wielokropkiem
+    const long = `SELECT ${"a, ".repeat(100_000)}1`;
+    const line = oneLine(long, 50);
+    expect(line).toHaveLength(51);
+    expect(line.endsWith("…")).toBe(true);
+    // Biale znaki na koncu przycietego fragmentu nie gubia wielokropka
+    expect(oneLine(`x${" ".repeat(100)}y`, 10)).toBe("x…");
   });
 
-  it("keys sessions by id and start", () => {
-    expect(sessionKey({ id: 5, started: null })).toBe("5|");
-    expect(sessionKey(session(5))).not.toBe(sessionKey(session(5, { started: "later" })));
+  it("keys sessions by id and stamp", () => {
+    expect(sessionKey({ id: 5, stamp: "" })).toBe("5|");
+    expect(sessionKey(session(5))).not.toBe(sessionKey(session(5, { stamp: "later" })));
+  });
+});
+
+describe("reuseUnchanged", () => {
+  it("keeps objects of unchanged sessions", () => {
+    const prev = [session(1), session(2, { blocked_by: [1] }), session(3)];
+    const next = [session(1), session(2, { blocked_by: [1] }), session(3, { state_ms: 5000 }), session(4)];
+    const out = reuseUnchanged(prev, next);
+    expect(out[0]).toBe(prev[0]);
+    expect(out[1]).toBe(prev[1]);
+    expect(out[2]).toBe(next[2]);
+    expect(out[3]).toBe(next[3]);
+  });
+
+  it("does not reuse a session whose id now belongs to a new connection", () => {
+    const prev = [session(1)];
+    const next = [session(1, { stamp: "other" })];
+    expect(reuseUnchanged(prev, next)[0]).toBe(next[0]);
+  });
+
+  it("notices changed blockers", () => {
+    const prev = [session(2, { blocked_by: [1] })];
+    const next = [session(2, { blocked_by: [3] })];
+    expect(reuseUnchanged(prev, next)[0]).toBe(next[0]);
+  });
+});
+
+describe("sessionQueryScript", () => {
+  const at = new Date(2026, 0, 2, 3, 4, 5);
+
+  it("adds a header with the origin", () => {
+    const script = sessionQueryScript(session(7), { text: "DELETE FROM t", truncated: false, production: false, capturedAt: at });
+    expect(script.split("\n")[0]).toBe("-- Session 7 · app · shop · api");
+    expect(script.endsWith("\n\nDELETE FROM t")).toBe(true);
+    expect(script).not.toContain("incomplete");
+  });
+
+  it("comments the query out on production", () => {
+    const script = sessionQueryScript(session(7), {
+      text: "DELETE FROM t\r\nWHERE id = 1",
+      truncated: true,
+      production: true,
+      capturedAt: at,
+    });
+    expect(script).toContain("-- NOTE: the query text is incomplete");
+    expect(script).toContain("PRODUCTION");
+    expect(script.endsWith("-- DELETE FROM t\n-- WHERE id = 1")).toBe(true);
+    // Zadna linia tresci nie wykona sie od F5
+    const body = script.split("\n\n")[1];
+    expect(body.split("\n").every((l) => l.startsWith("--"))).toBe(true);
   });
 });
 

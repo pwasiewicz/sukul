@@ -2,9 +2,37 @@
 
 import type { ServerSession, SessionState } from "../types/database";
 
+/** Ile znakow zapytania niesie migawka (db/activity.rs `LIST_QUERY_CHARS`). */
+export const LIST_QUERY_CHARS = 2048;
+
+/** Kod bledu z backendu: sesji juz nie ma (db/activity.rs `SESSION_ENDED`). */
+export const SESSION_ENDED = "session_ended";
+
 /** Klucz sesji odporny na ponowne uzycie id (PID/SPID) przez nowa sesje. */
-export function sessionKey(s: Pick<ServerSession, "id" | "started">): string {
-  return `${s.id}|${s.started ?? ""}`;
+export function sessionKey(s: Pick<ServerSession, "id" | "stamp">): string {
+  return `${s.id}|${s.stamp}`;
+}
+
+function sameSession(a: ServerSession, b: ServerSession): boolean {
+  for (const k of Object.keys(b) as (keyof ServerSession)[]) {
+    if (k === "blocked_by") {
+      if (a.blocked_by.length !== b.blocked_by.length || a.blocked_by.some((x, i) => x !== b.blocked_by[i])) return false;
+    } else if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+/**
+ * Nowa migawka z obiektami poprzedniej tam, gdzie sesja sie nie zmienila — wiersze `memo`
+ * renderuja sie tylko dla zmienionych sesji (bezczynne zwykle zmieniaja tylko czas).
+ */
+export function reuseUnchanged(prev: ServerSession[], next: ServerSession[]): ServerSession[] {
+  if (prev.length === 0) return next;
+  const byKey = new Map(prev.map((s) => [sessionKey(s), s]));
+  return next.map((s) => {
+    const old = byKey.get(sessionKey(s));
+    return old && sameSession(old, s) ? old : s;
+  });
 }
 
 export interface BlockingInfo {
@@ -222,11 +250,43 @@ export function formatCount(n: number | null | undefined): string {
   return String(n);
 }
 
-/** Zapytanie w jednej linii do siatki. */
+/** Zapytanie w jednej linii do siatki. Przyciecie przed spłaszczeniem — regex nie przechodzi
+ *  calego tekstu (do kilku KB na wiersz przy kazdym renderze). */
 export function oneLine(sql: string | null, max = 300): string {
   if (!sql) return "";
-  const flat = sql.replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+  // Wystarczajaco duzo, zeby po zwinieciu bialych znakow zostalo `max` znakow tresci
+  const head = sql.length > max * 4 ? sql.slice(0, max * 4) : sql;
+  const flat = head.replace(/\s+/g, " ").trim();
+  return flat.length > max || head.length < sql.length ? `${flat.slice(0, max)}…` : flat;
+}
+
+export interface QueryScriptOptions {
+  /** Pelny tekst (moze byc dluzszy niz `session.query` z migawki). */
+  text: string;
+  /** Tekst nadal przyciety (serwer albo limit pelnego odczytu). */
+  truncated: boolean;
+  production: boolean;
+  capturedAt: Date;
+}
+
+/**
+ * Zapytanie sesji do nowej karty: naglowek z pochodzeniem; na polaczeniu produkcyjnym tresc
+ * zakomentowana — cudzy DML nie wykona sie od jednego F5.
+ */
+export function sessionQueryScript(s: ServerSession, opts: QueryScriptOptions): string {
+  const who = [s.user, s.database, s.application].filter(Boolean).join(" · ");
+  const header = [
+    `-- Session ${s.id}${who ? ` · ${who}` : ""}`,
+    `-- Captured ${opts.capturedAt.toLocaleString()} from the activity monitor`,
+  ];
+  if (opts.truncated) header.push("-- NOTE: the query text is incomplete (truncated)");
+  if (!opts.production) return `${header.join("\n")}\n\n${opts.text}`;
+  header.push("-- PRODUCTION connection: the query is commented out — uncomment to run it");
+  const body = opts.text
+    .split(/\r?\n/)
+    .map((line) => `-- ${line}`)
+    .join("\n");
+  return `${header.join("\n")}\n\n${body}`;
 }
 
 // Ustawienia okna (localStorage)

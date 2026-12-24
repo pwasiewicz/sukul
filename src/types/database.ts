@@ -617,7 +617,8 @@ export interface DumpResult {
 
 // Monitor aktywnosci serwera (db/activity.rs)
 
-export type SessionOrigin = "other" | "monitor" | "tab";
+/** monitor = polaczenie tej migawki, tab = karta edytora, app = inne polaczenie aplikacji (pula metadanych). */
+export type SessionOrigin = "other" | "monitor" | "tab" | "app";
 
 export type SessionState =
   | "active"
@@ -630,8 +631,8 @@ export type SessionState =
 export interface ServerSession {
   /** PID (PG), SPID (MSSQL), id polaczenia (MySQL). */
   id: number;
-  /** Znacznik polaczenia — konczenie sesji sprawdza, ze to wciaz ta sama sesja. */
-  started: string | null;
+  /** Znacznik tozsamosci (nieprzezroczysty) — konczenie sesji sprawdza, ze to wciaz ta sama sesja. */
+  stamp: string;
   origin: SessionOrigin;
   state: SessionState;
   state_label: string;
@@ -641,7 +642,9 @@ export interface ServerSession {
   application: string | null;
   wait: string | null;
   blocked_by: number[];
+  /** Poczatek zapytania (pelny tekst: `sessionQuery`, gdy `query_truncated`). */
   query: string | null;
+  query_truncated: boolean;
   /** Aktywna: czas zapytania; bezczynna: czas bezczynnosci. */
   state_ms: number | null;
   transaction_ms: number | null;
@@ -658,3 +661,13 @@ export interface ActivitySnapshot {
 }
 
 export type EndSessionMode = "cancel_query" | "terminate";
+
+export interface EndSessionOutcome {
+  /** Karty edytora, ktorych sesja to byla (stan transakcji do odswiezenia). */
+  tabs: string[];
+}
+
+export interface SessionQuery {
+  text: string | null;
+  truncated: boolean;
+}

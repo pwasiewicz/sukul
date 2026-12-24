@@ -63,6 +63,8 @@ pub struct PostgresBackend {
     running: Mutex<HashMap<String, CancelToken>>,
     /// server_version_num (Script as: kolumny/funkcje zalezne od wersji), raz na polaczenie.
     server_version: std::sync::OnceLock<i32>,
+    /// Polaczenia pul (metadane) - w monitorze aktywnosci jako polaczenia aplikacji.
+    app_connections: Arc<super::activity::AppConnections>,
 }
 
 impl PostgresBackend {
@@ -79,7 +81,7 @@ impl PostgresBackend {
         let mut config = self.base_config.clone();
         config.dbname(database);
 
-        let pool = build_pool(config, self.tls.clone(), 2).map_err(|e| DbError {
+        let pool = build_pool(config, self.tls.clone(), 2, self.app_connections.clone()).map_err(|e| DbError {
             message: format!("Failed to create pool for database '{}': {}", database, e.message),
             code: None,
         })?;
@@ -237,12 +239,25 @@ const PG_OBJECT_INDEX_SQL: &str = "\
 
 const MAINTENANCE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn build_pool(config: tokio_postgres::Config, tls: MakeTlsConnector, max_size: usize) -> Result<Pool, DbError> {
+fn build_pool(
+    config: tokio_postgres::Config,
+    tls: MakeTlsConnector,
+    max_size: usize,
+    app: Arc<super::activity::AppConnections>,
+) -> Result<Pool, DbError> {
     let mgr_config = ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     };
     let mgr = Manager::from_config(config, tls, mgr_config);
-    Pool::builder(mgr).max_size(max_size).build().map_err(|e| DbError {
+    // Kazde nowe polaczenie puli do rejestru polaczen aplikacji (monitor aktywnosci)
+    let register = deadpool_postgres::Hook::async_fn(move |client: &mut deadpool_postgres::ClientWrapper, _| {
+        let app = app.clone();
+        Box::pin(async move {
+            activity::register_app_connection(client, &app).await;
+            Ok(())
+        })
+    });
+    Pool::builder(mgr).max_size(max_size).post_create(register).build().map_err(|e| DbError {
         message: format!("Failed to create connection pool: {}", e),
         code: None,
     })
@@ -273,7 +288,8 @@ impl DatabaseBackend for PostgresBackend {
         Self: Sized,
     {
         let (pg_config, tls) = parse_pg_config(connection_string)?;
-        let pool = build_pool(pg_config.clone(), tls.clone(), 5)?;
+        let app_connections = Arc::new(super::activity::AppConnections::default());
+        let pool = build_pool(pg_config.clone(), tls.clone(), 5, app_connections.clone())?;
 
         // Verify the pool works
         let _client = pool.get().await.map_err(|e| DbError {
@@ -289,6 +305,7 @@ impl DatabaseBackend for PostgresBackend {
             sessions: Mutex::new(HashMap::new()),
             server_version: std::sync::OnceLock::new(),
             running: Mutex::new(HashMap::new()),
+            app_connections,
         }))
     }
 
@@ -841,11 +858,15 @@ impl DatabaseBackend for PostgresBackend {
         self.activity_snapshot().await
     }
 
+    async fn session_query(&self, target: &super::activity::SessionRef) -> Result<super::activity::SessionQuery, DbError> {
+        self.session_query_impl(target).await
+    }
+
     async fn end_session(
         &self,
         target: &super::activity::SessionRef,
         mode: super::activity::EndSessionMode,
-    ) -> Result<(), DbError> {
+    ) -> Result<super::activity::EndSessionOutcome, DbError> {
         self.end_session_impl(target, mode).await
     }
     fn security(&self) -> &dyn crate::db::security::SecurityAdmin {

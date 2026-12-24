@@ -56,8 +56,12 @@ pub struct MssqlBackend {
     /// laduje je sekwencyjnie, wiec nie ma sensu otwierac TCP+TLS+login na kazde.
     meta: Mutex<Option<MssqlClient>>,
     meta_broken: AtomicBool,
-    /// Polaczenie monitora aktywnosci (odswiezanie co kilka sekund, KILL).
+    /// Polaczenie monitora aktywnosci (odswiezanie co kilka sekund; KILL na osobnym).
     monitor: Mutex<Option<MssqlClient>>,
+    /// SPID + znacznik polaczenia monitora - odmowa KILL bez czekania na `monitor`.
+    monitor_identity: std::sync::Mutex<Option<(i64, super::activity::SessionStamp)>>,
+    /// Polaczenia aplikacji poza kartami (`meta`) - etykieta "app" w monitorze.
+    app_connections: super::activity::AppConnections,
 }
 
 impl MssqlBackend {
@@ -95,7 +99,9 @@ impl MssqlBackend {
             *guard = None;
         }
         if guard.is_none() {
-            *guard = Some(self.fresh_client().await?);
+            let mut client = self.fresh_client().await?;
+            self.register_app_connection(&mut client).await;
+            *guard = Some(client);
         }
         Ok(guard)
     }
@@ -297,22 +303,27 @@ impl DatabaseBackend for MssqlBackend {
         Self: Sized,
     {
         // Weryfikacja od razu; to polaczenie zostaje jako polaczenie na metadane
-        let client = open_client(connection_string).await?;
+        let mut client = open_client(connection_string).await?;
 
-        Ok(Box::new(MssqlBackend {
+        let backend = MssqlBackend {
             connection_string: connection_string.to_string(),
             sessions: Mutex::new(HashMap::new()),
             running_spids: Mutex::new(HashMap::new()),
-            meta: Mutex::new(Some(client)),
+            meta: Mutex::new(None),
             meta_broken: AtomicBool::new(false),
             monitor: Mutex::new(None),
-        }))
+            monitor_identity: std::sync::Mutex::new(None),
+            app_connections: Default::default(),
+        };
+        backend.register_app_connection(&mut client).await;
+        *backend.meta.lock().await = Some(client);
+        Ok(Box::new(backend))
     }
 
     async fn disconnect(&self) -> Result<(), DbError> {
         self.sessions.lock().await.clear();
         *self.meta.lock().await = None;
-        *self.monitor.lock().await = None;
+        self.close_activity().await;
         Ok(())
     }
 
@@ -1021,12 +1032,20 @@ impl DatabaseBackend for MssqlBackend {
         self.activity_snapshot().await
     }
 
+    async fn session_query(&self, target: &super::activity::SessionRef) -> Result<super::activity::SessionQuery, DbError> {
+        self.session_query_impl(target).await
+    }
+
     async fn end_session(
         &self,
         target: &super::activity::SessionRef,
         mode: super::activity::EndSessionMode,
-    ) -> Result<(), DbError> {
+    ) -> Result<super::activity::EndSessionOutcome, DbError> {
         self.end_session_impl(target, mode).await
+    }
+
+    async fn close_activity(&self) {
+        self.drop_monitor(&mut *self.monitor.lock().await);
     }
     fn security(&self) -> &dyn crate::db::security::SecurityAdmin {
         self
@@ -1263,6 +1282,8 @@ mod tests {
             meta: Mutex::new(None),
             meta_broken: AtomicBool::new(false),
             monitor: Mutex::new(None),
+            monitor_identity: std::sync::Mutex::new(None),
+            app_connections: Default::default(),
         }
     }
 

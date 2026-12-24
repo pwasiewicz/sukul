@@ -14,6 +14,7 @@ mod activity;
 mod details;
 mod dump;
 mod security;
+mod server;
 
 pub struct MysqlBackend {
     pool: Pool,
@@ -22,6 +23,12 @@ pub struct MysqlBackend {
     running_connection_ids: Mutex<HashMap<String, u32>>,
     /// Katalog kont tego serwera (kolumny mysql.user, tabele rol) - raz na polaczenie.
     security_flavor: tokio::sync::OnceCell<security::Flavor>,
+    /// Odmiana i wersja serwera (monitor aktywnosci) - raz na polaczenie.
+    server_info: tokio::sync::OnceCell<server::ServerInfo>,
+    /// Polaczenia pobierane z puli (metadane, sesje kart) - etykieta "app" w monitorze.
+    app_connections: super::activity::AppConnections,
+    /// Zrodlo listy watkow, ktore zadzialalo (uprawnienia, performance_schema) - raz ustalone.
+    activity_source: std::sync::Mutex<Option<activity::Source>>,
 }
 
 /// Stan transakcji z flagi SERVER_STATUS_IN_TRANS ostatniego pakietu OK/EOF (serwer wysyla ja
@@ -56,6 +63,14 @@ async fn session_tx_status(slot: &mut Option<Conn>) -> Option<TxStatus> {
 }
 
 impl MysqlBackend {
+    /// Polaczenie z puli, zapamietane jako polaczenie aplikacji (id polaczen MySQL rosna -
+    /// rejestr porzadkuje migawka monitora).
+    async fn pool_conn(&self) -> Result<Conn, mysql_async::Error> {
+        let conn = self.pool.get_conn().await?;
+        self.app_connections.register(i64::from(conn.id()), None);
+        Ok(conn)
+    }
+
     async fn session(&self, query_id: &str) -> Arc<Mutex<Option<Conn>>> {
         self.sessions
             .lock()
@@ -107,6 +122,9 @@ impl DatabaseBackend for MysqlBackend {
             sessions: Mutex::new(HashMap::new()),
             running_connection_ids: Mutex::new(HashMap::new()),
             security_flavor: tokio::sync::OnceCell::new(),
+            server_info: tokio::sync::OnceCell::new(),
+            app_connections: Default::default(),
+            activity_source: std::sync::Mutex::new(None),
         }))
     }
 
@@ -166,7 +184,7 @@ impl DatabaseBackend for MysqlBackend {
         let session = self.session(query_id).await;
         let mut slot = session.lock().await;
         if slot.is_none() {
-            *slot = Some(self.pool.get_conn().await.map_err(map_mysql_error)?);
+            *slot = Some(self.pool_conn().await.map_err(map_mysql_error)?);
         }
         let conn = slot.as_mut().expect("session connection");
 
@@ -338,7 +356,7 @@ impl DatabaseBackend for MysqlBackend {
             ))
         })?;
 
-        let mut control_conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut control_conn = self.pool_conn().await.map_err(map_mysql_error)?;
         control_conn
             .query_drop(format!("KILL QUERY {}", conn_id))
             .await
@@ -348,7 +366,7 @@ impl DatabaseBackend for MysqlBackend {
     }
 
     async fn get_databases(&self) -> Result<Vec<String>, DbError> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let rows: Vec<String> = conn.query("SHOW DATABASES").await.map_err(map_mysql_error)?;
 
         let system_dbs = [
@@ -374,7 +392,7 @@ impl DatabaseBackend for MysqlBackend {
         _database: &str,
         schema: &str,
     ) -> Result<Vec<TableInfo>, DbError> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let rows: Vec<mysql_async::Row> = conn
             .exec(
                 "SELECT TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES \
@@ -409,7 +427,7 @@ impl DatabaseBackend for MysqlBackend {
         _database: &str,
         schema: &str,
     ) -> Result<Vec<TableColumns>, DbError> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let rows: Vec<mysql_async::Row> = conn
             .exec(
                 "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, ORDINAL_POSITION, \
@@ -441,7 +459,7 @@ impl DatabaseBackend for MysqlBackend {
         _database: &str,
         schema: &str,
     ) -> Result<Vec<RoutineInfo>, DbError> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let rows: Vec<mysql_async::Row> = conn
             .exec(
                 "SELECT ROUTINE_NAME, ROUTINE_TYPE, DATA_TYPE \
@@ -465,7 +483,7 @@ impl DatabaseBackend for MysqlBackend {
 
     async fn get_object_index(&self, database: &str) -> Result<Vec<ObjectInfo>, DbError> {
         // database = schema
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let rows: Vec<mysql_async::Row> = conn
             .exec(
                 "SELECT TABLE_SCHEMA, TABLE_NAME, \
@@ -495,7 +513,7 @@ impl DatabaseBackend for MysqlBackend {
         _database: &str,
         schema: &str,
     ) -> Result<Vec<ForeignKeyInfo>, DbError> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let rows: Vec<mysql_async::Row> = conn
             .exec(
                 "SELECT CONSTRAINT_NAME, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, \
@@ -520,7 +538,7 @@ impl DatabaseBackend for MysqlBackend {
         schema: &str,
         routine_name: &str,
     ) -> Result<String, DbError> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let row: Option<String> = conn
             .exec_first(
                 "SELECT ROUTINE_DEFINITION FROM INFORMATION_SCHEMA.ROUTINES \
@@ -544,7 +562,7 @@ impl DatabaseBackend for MysqlBackend {
         sql: &str,
         database: Option<&str>,
     ) -> Result<ExplainResult, DbError> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
 
         if let Some(db) = database {
             conn.query_drop(format!("USE {}", quote_ident(db)))
@@ -578,7 +596,7 @@ impl DatabaseBackend for MysqlBackend {
         name: &str,
         is_view: bool,
     ) -> Result<String, DbError> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let sql = format!(
             "SHOW CREATE {} {}.{}",
             if is_view { "VIEW" } else { "TABLE" },
@@ -599,7 +617,7 @@ impl DatabaseBackend for MysqlBackend {
         schema: &str,
         name: &str,
     ) -> Result<Vec<ScriptColumn>, DbError> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let rows: Vec<mysql_async::Row> = conn
             .exec(
                 "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, \
@@ -629,7 +647,7 @@ impl DatabaseBackend for MysqlBackend {
 
     async fn drop_database(&self, database: &str, force: bool) -> Result<(), DbError> {
         // Niedostepny serwer nie moze zawiesic operacji (i dialogu) na czas TCP
-        let mut conn = tokio::time::timeout(MAINTENANCE_CONNECT_TIMEOUT, self.pool.get_conn())
+        let mut conn = tokio::time::timeout(MAINTENANCE_CONNECT_TIMEOUT, self.pool_conn())
             .await
             .map_err(|_| {
                 DbError::from(format!(
@@ -700,11 +718,15 @@ impl DatabaseBackend for MysqlBackend {
         self.activity_snapshot().await
     }
 
+    async fn session_query(&self, target: &super::activity::SessionRef) -> Result<super::activity::SessionQuery, DbError> {
+        self.session_query_impl(target).await
+    }
+
     async fn end_session(
         &self,
         target: &super::activity::SessionRef,
         mode: super::activity::EndSessionMode,
-    ) -> Result<(), DbError> {
+    ) -> Result<super::activity::EndSessionOutcome, DbError> {
         self.end_session_impl(target, mode).await
     }
     fn security(&self) -> &dyn crate::db::security::SecurityAdmin {

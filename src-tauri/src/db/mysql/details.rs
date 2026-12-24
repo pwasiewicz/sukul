@@ -265,7 +265,7 @@ impl MysqlBackend {
              ORDER BY tc.CONSTRAINT_NAME"
         );
 
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let mut result = conn.query_iter(sql).await.map_err(map_mysql_error)?;
         let col_rows: Vec<Row> = result.collect().await.map_err(map_mysql_error)?;
         let key_rows: Vec<Row> = result.collect().await.map_err(map_mysql_error)?;

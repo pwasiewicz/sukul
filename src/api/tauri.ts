@@ -35,7 +35,9 @@ import type {
   DumpResult,
   ActivitySnapshot,
   EndSessionMode,
+  EndSessionOutcome,
   ServerSession,
+  SessionQuery,
 } from "../types/database";
 import { getMaxRows } from "../utils/querySettings";
 
@@ -402,10 +404,23 @@ export async function serverActivity(connectionId: string): Promise<ActivitySnap
   return invoke<ActivitySnapshot>("server_activity", { connectionId });
 }
 
+type SessionTarget = Pick<ServerSession, "id" | "stamp">;
+
+const target = (s: SessionTarget) => ({ id: s.id, stamp: s.stamp });
+
+export async function sessionQuery(connectionId: string, session: SessionTarget): Promise<SessionQuery> {
+  return invoke<SessionQuery>("session_query", { connectionId, target: target(session) });
+}
+
 export async function endServerSession(
   connectionId: string,
-  session: Pick<ServerSession, "id" | "started">,
+  session: SessionTarget,
   mode: EndSessionMode
-): Promise<void> {
-  await invoke("end_server_session", { connectionId, target: { id: session.id, started: session.started }, mode });
+): Promise<EndSessionOutcome> {
+  return invoke<EndSessionOutcome>("end_server_session", { connectionId, target: target(session), mode });
+}
+
+/** Okno monitora zamkniete — backend zwalnia polaczenie monitora (MSSQL). */
+export async function closeServerActivity(connectionId: string): Promise<void> {
+  await invoke("close_server_activity", { connectionId });
 }

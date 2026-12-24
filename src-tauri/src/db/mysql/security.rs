@@ -180,7 +180,7 @@ impl SecurityAdmin for MysqlBackend {
             SecurityFolder::Roles => true,
             other => return Err(other.unsupported(ENGINE)),
         };
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let sql = format!("{} ORDER BY User, Host", self.flavor(&mut conn).await?.user_select());
         let rows: Vec<Row> = conn.query(sql).await.map_err(map_mysql_error)?;
         Ok(rows
@@ -206,7 +206,7 @@ impl SecurityAdmin for MysqlBackend {
             SecurityFolder::Roles => true,
             ref other => return Err(other.unsupported(ENGINE)),
         };
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let f = self.flavor(&mut conn).await?;
         let has_roles = f.role_edges || f.roles_mapping;
 
@@ -324,7 +324,7 @@ impl SecurityAdmin for MysqlBackend {
         password: Option<&Secret>,
     ) -> Result<(), DbError> {
         let current = verified_original(self, original).await?;
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let mode: Option<String> = conn.query_first("SELECT @@SESSION.sql_mode").await.map_err(map_mysql_error)?;
         let opts = ScriptOpts {
             no_backslash_escapes: mode.is_some_and(|m| m.to_uppercase().contains("NO_BACKSLASH_ESCAPES")),
@@ -335,7 +335,7 @@ impl SecurityAdmin for MysqlBackend {
 
     async fn drop_principal(&self, target: &PrincipalRef) -> Result<(), DbError> {
         let statements = drop_statements(target)?;
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         self.run_security(&mut conn, &statements).await
     }
 }

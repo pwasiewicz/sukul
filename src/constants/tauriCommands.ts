@@ -147,6 +147,10 @@ export const TAURI_COMMANDS = {
     logPrefix: "server_activity",
     errorMessage: "Failed to read server activity",
   },
+  sessionQuery: {
+    logPrefix: "session_query",
+    errorMessage: "Failed to read the session's query",
+  },
   endServerSession: {
     logPrefix: "end_server_session",
     errorMessage: "Failed to end the session",

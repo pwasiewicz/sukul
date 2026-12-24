@@ -74,7 +74,7 @@ const BackupDatabaseDialog = lazy(() =>
 
 // Monitor aktywnosci serwera — tez dopiero przy otwarciu
 const ActivityMonitorDialog = lazy(() =>
-  import("./ActivityMonitorDialog").then((m) => ({ default: m.ActivityMonitorDialog }))
+  import("./Activity/ActivityMonitorDialog").then((m) => ({ default: m.ActivityMonitorDialog }))
 );
 
 interface ActivityTarget {
