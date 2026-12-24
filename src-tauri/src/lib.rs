@@ -54,6 +54,8 @@ pub fn run() {
             commands::security::security_apply,
             commands::security::security_drop,
             commands::security::security_script_object,
+            commands::activity::server_activity,
+            commands::activity::end_server_session,
             commands::restore::restore_server_info,
             commands::restore::restore_list_dir,
             commands::restore::restore_read_headers,

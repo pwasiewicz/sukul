@@ -614,3 +614,47 @@ export interface DumpResult {
   elapsed_ms: number;
   warnings: string[];
 }
+
+// Monitor aktywnosci serwera (db/activity.rs)
+
+export type SessionOrigin = "other" | "monitor" | "tab";
+
+export type SessionState =
+  | "active"
+  | "idle"
+  | "idle_in_transaction"
+  | "aborted_transaction"
+  | "background"
+  | "other";
+
+export interface ServerSession {
+  /** PID (PG), SPID (MSSQL), id polaczenia (MySQL). */
+  id: number;
+  /** Znacznik polaczenia — konczenie sesji sprawdza, ze to wciaz ta sama sesja. */
+  started: string | null;
+  origin: SessionOrigin;
+  state: SessionState;
+  state_label: string;
+  user: string | null;
+  database: string | null;
+  client: string | null;
+  application: string | null;
+  wait: string | null;
+  blocked_by: number[];
+  query: string | null;
+  /** Aktywna: czas zapytania; bezczynna: czas bezczynnosci. */
+  state_ms: number | null;
+  transaction_ms: number | null;
+  connected_ms: number | null;
+  cpu_ms: number | null;
+  reads: number | null;
+  writes: number | null;
+}
+
+export interface ActivitySnapshot {
+  sessions: ServerSession[];
+  notes: string[];
+  can_cancel_query: boolean;
+}
+
+export type EndSessionMode = "cancel_query" | "terminate";

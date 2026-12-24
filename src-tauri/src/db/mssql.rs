@@ -14,6 +14,7 @@ use super::types::*;
 use super::progress::RowSink;
 use super::DatabaseBackend;
 
+mod activity;
 mod details;
 mod restore;
 mod rows;
@@ -55,6 +56,8 @@ pub struct MssqlBackend {
     /// laduje je sekwencyjnie, wiec nie ma sensu otwierac TCP+TLS+login na kazde.
     meta: Mutex<Option<MssqlClient>>,
     meta_broken: AtomicBool,
+    /// Polaczenie monitora aktywnosci (odswiezanie co kilka sekund, KILL).
+    monitor: Mutex<Option<MssqlClient>>,
 }
 
 impl MssqlBackend {
@@ -302,12 +305,14 @@ impl DatabaseBackend for MssqlBackend {
             running_spids: Mutex::new(HashMap::new()),
             meta: Mutex::new(Some(client)),
             meta_broken: AtomicBool::new(false),
+            monitor: Mutex::new(None),
         }))
     }
 
     async fn disconnect(&self) -> Result<(), DbError> {
         self.sessions.lock().await.clear();
         *self.meta.lock().await = None;
+        *self.monitor.lock().await = None;
         Ok(())
     }
 
@@ -1011,6 +1016,18 @@ impl DatabaseBackend for MssqlBackend {
         self.mark_sessions_for_reconnect(&spids).await;
         Ok(())
     }
+
+    async fn server_activity(&self) -> Result<super::activity::ActivitySnapshot, DbError> {
+        self.activity_snapshot().await
+    }
+
+    async fn end_session(
+        &self,
+        target: &super::activity::SessionRef,
+        mode: super::activity::EndSessionMode,
+    ) -> Result<(), DbError> {
+        self.end_session_impl(target, mode).await
+    }
     fn security(&self) -> &dyn crate::db::security::SecurityAdmin {
         self
     }
@@ -1245,6 +1262,7 @@ mod tests {
             running_spids: Mutex::new(HashMap::new()),
             meta: Mutex::new(None),
             meta_broken: AtomicBool::new(false),
+            monitor: Mutex::new(None),
         }
     }
 

@@ -33,6 +33,9 @@ import type {
   DumpToolChoice,
   DumpOptions,
   DumpResult,
+  ActivitySnapshot,
+  EndSessionMode,
+  ServerSession,
 } from "../types/database";
 import { getMaxRows } from "../utils/querySettings";
 
@@ -391,4 +394,18 @@ export async function generateInsertSql(
 
 export async function exportXlsx(path: string, columns: ColumnMeta[], rows: unknown[][]): Promise<void> {
   await invoke("export_xlsx", { path, columns, rows });
+}
+
+// Monitor aktywnosci serwera
+
+export async function serverActivity(connectionId: string): Promise<ActivitySnapshot> {
+  return invoke<ActivitySnapshot>("server_activity", { connectionId });
+}
+
+export async function endServerSession(
+  connectionId: string,
+  session: Pick<ServerSession, "id" | "started">,
+  mode: EndSessionMode
+): Promise<void> {
+  await invoke("end_server_session", { connectionId, target: { id: session.id, started: session.started }, mode });
 }

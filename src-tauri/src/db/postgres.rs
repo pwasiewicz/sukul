@@ -16,6 +16,7 @@ use super::types::*;
 use super::progress::RowSink;
 use super::DatabaseBackend;
 
+mod activity;
 mod details;
 mod dump;
 mod script;
@@ -835,6 +836,18 @@ impl DatabaseBackend for PostgresBackend {
         self.script_columns(database, schema, name).await
     }
 
+
+    async fn server_activity(&self) -> Result<super::activity::ActivitySnapshot, DbError> {
+        self.activity_snapshot().await
+    }
+
+    async fn end_session(
+        &self,
+        target: &super::activity::SessionRef,
+        mode: super::activity::EndSessionMode,
+    ) -> Result<(), DbError> {
+        self.end_session_impl(target, mode).await
+    }
     fn security(&self) -> &dyn crate::db::security::SecurityAdmin {
         self
     }

@@ -23,7 +23,7 @@ pub(super) fn s(r: &Row, i: usize) -> String {
     opt(r, i).unwrap_or_default()
 }
 
-fn opt_num(r: &Row, i: usize) -> Option<i64> {
+pub(super) fn opt_num(r: &Row, i: usize) -> Option<i64> {
     r.get_opt::<Option<i64>, _>(i).and_then(Result::ok).flatten()
 }
 
