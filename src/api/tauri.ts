@@ -33,6 +33,11 @@ import type {
   DumpToolChoice,
   DumpOptions,
   DumpResult,
+  ActivitySnapshot,
+  EndSessionMode,
+  EndSessionOutcome,
+  ServerSession,
+  SessionQuery,
 } from "../types/database";
 import { getMaxRows } from "../utils/querySettings";
 
@@ -391,4 +396,31 @@ export async function generateInsertSql(
 
 export async function exportXlsx(path: string, columns: ColumnMeta[], rows: unknown[][]): Promise<void> {
   await invoke("export_xlsx", { path, columns, rows });
+}
+
+// Monitor aktywnosci serwera
+
+export async function serverActivity(connectionId: string): Promise<ActivitySnapshot> {
+  return invoke<ActivitySnapshot>("server_activity", { connectionId });
+}
+
+type SessionTarget = Pick<ServerSession, "id" | "stamp">;
+
+const target = (s: SessionTarget) => ({ id: s.id, stamp: s.stamp });
+
+export async function sessionQuery(connectionId: string, session: SessionTarget): Promise<SessionQuery> {
+  return invoke<SessionQuery>("session_query", { connectionId, target: target(session) });
+}
+
+export async function endServerSession(
+  connectionId: string,
+  session: SessionTarget,
+  mode: EndSessionMode
+): Promise<EndSessionOutcome> {
+  return invoke<EndSessionOutcome>("end_server_session", { connectionId, target: target(session), mode });
+}
+
+/** Okno monitora zamkniete — backend zwalnia polaczenie monitora (MSSQL). */
+export async function closeServerActivity(connectionId: string): Promise<void> {
+  await invoke("close_server_activity", { connectionId });
 }

@@ -239,6 +239,12 @@ impl Client {
         }
     }
 
+    /// [Sukul patch] PID procesu serwera obslugujacego to polaczenie (z BackendKeyData,
+    /// jak libpq `PQbackendPID`) - do rozpoznania wlasnych sesji w pg_stat_activity.
+    pub fn backend_pid(&self) -> i32 {
+        self.process_id
+    }
+
     pub(crate) fn inner(&self) -> &Arc<InnerClient> {
         &self.inner
     }

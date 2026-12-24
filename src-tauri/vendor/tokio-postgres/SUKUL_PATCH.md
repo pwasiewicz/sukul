@@ -3,7 +3,8 @@
 Kopia `tokio-postgres 0.7.19` z crates.io, podpieta w `src-tauri/Cargo.toml` przez `[patch.crates-io]`.
 Usuniete tylko `[[test]]`/`[[bench]]` z `Cargo.toml` (katalogi `tests`/`benches` nie sa kopiowane).
 
-Zmiana (wszystkie miejsca oznaczone `[Sukul patch]`): status transakcji z ReadyForQuery.
+Zmiany (wszystkie miejsca oznaczone `[Sukul patch]`): status transakcji z ReadyForQuery oraz
+`Client::backend_pid()` (PID procesu serwera z BackendKeyData — monitor aktywnosci rozpoznaje sesje kart).
 
 - `codec.rs` — `PostgresCodec { tx_status: Arc<AtomicU8> }`; dekoder zapisuje bajt statusu ReadyForQuery
   (`I`/`T`/`E`) przed oddaniem odpowiedzi klientowi

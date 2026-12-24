@@ -14,6 +14,7 @@ import {
   TX_DIALOG_TITLE,
   txDropPrompt,
 } from "../utils/transactions";
+import { onTabSessionsEnded } from "../utils/sessionEvents";
 import { useToast } from "../components/ToastHost";
 import { useTauriCommand } from "./useTauriCommand";
 
@@ -164,6 +165,9 @@ export function useTabTransactions({ tabsRef, activeConnectionsRef, updateTab }:
       unlisten?.();
     };
   }, [tabsRef, activeConnectionsRef]);
+
+  // Sesja karty zakonczona/przerwana z monitora aktywnosci: transakcja mogla przepasc albo przejsc w failed
+  useEffect(() => onTabSessionsEnded(({ tabs }) => tabs.forEach((tabId) => void refreshTx(tabId))), [refreshTx]);
 
   return {
     isEndingTx,

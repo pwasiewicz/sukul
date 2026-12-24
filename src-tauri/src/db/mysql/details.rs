@@ -23,7 +23,7 @@ pub(super) fn s(r: &Row, i: usize) -> String {
     opt(r, i).unwrap_or_default()
 }
 
-fn opt_num(r: &Row, i: usize) -> Option<i64> {
+pub(super) fn opt_num(r: &Row, i: usize) -> Option<i64> {
     r.get_opt::<Option<i64>, _>(i).and_then(Result::ok).flatten()
 }
 
@@ -265,7 +265,7 @@ impl MysqlBackend {
              ORDER BY tc.CONSTRAINT_NAME"
         );
 
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let mut result = conn.query_iter(sql).await.map_err(map_mysql_error)?;
         let col_rows: Vec<Row> = result.collect().await.map_err(map_mysql_error)?;
         let key_rows: Vec<Row> = result.collect().await.map_err(map_mysql_error)?;

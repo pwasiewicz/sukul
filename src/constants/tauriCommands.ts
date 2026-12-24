@@ -143,6 +143,18 @@ export const TAURI_COMMANDS = {
     logPrefix: "security_script_object",
     errorMessage: "Failed to generate script",
   },
+  serverActivity: {
+    logPrefix: "server_activity",
+    errorMessage: "Failed to read server activity",
+  },
+  sessionQuery: {
+    logPrefix: "session_query",
+    errorMessage: "Failed to read the session's query",
+  },
+  endServerSession: {
+    logPrefix: "end_server_session",
+    errorMessage: "Failed to end the session",
+  },
   importDbeaver: {
     logPrefix: "import_dbeaver",
     errorMessage: "Failed to import from DBeaver",

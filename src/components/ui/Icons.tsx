@@ -292,6 +292,12 @@ export const RefreshIcon = (p: IconProps) => (
   </Svg>
 );
 
+export const ActivityIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3 12h4l2.5-6.5 5 13L17 12h4" />
+  </Svg>
+);
+
 export const HardDriveIcon = (p: IconProps) => (
   <Svg {...p}>
     <path d="M3.5 13.5 6 6.2A1.5 1.5 0 0 1 7.4 5.2h9.2A1.5 1.5 0 0 1 18 6.2l2.5 7.3" />

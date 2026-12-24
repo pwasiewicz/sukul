@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod mssql;
 pub mod mysql;
 pub mod postgres;
@@ -200,6 +201,24 @@ pub trait DatabaseBackend: Send + Sync {
     async fn rename_database(&self, _database: &str, _new_name: &rename::NewDatabaseName) -> Result<(), DbError> {
         Err(rename::unsupported(&self.engine()))
     }
+
+    /// Migawka sesji serwera (monitor aktywnosci). Osobne polaczenie albo pula metadanych -
+    /// nie blokuje drzewa; sesje kart tej aplikacji oznaczone `SessionOrigin::Tab`.
+    async fn server_activity(&self) -> Result<activity::ActivitySnapshot, DbError>;
+
+    /// Pelny tekst zapytania sesji (migawka niesie tylko poczatek), jesli to wciaz ta sama sesja.
+    async fn session_query(&self, target: &activity::SessionRef) -> Result<activity::SessionQuery, DbError>;
+
+    /// Przerywa zapytanie albo zamyka sesje `target`, jesli to wciaz ta sama sesja
+    /// (`SessionRef::stamp`). Polaczenie monitora = odmowa. Zwraca karty, ktorych sesja to byla.
+    async fn end_session(
+        &self,
+        target: &activity::SessionRef,
+        mode: activity::EndSessionMode,
+    ) -> Result<activity::EndSessionOutcome, DbError>;
+
+    /// Okno monitora zamkniete - zwolnienie jego wlasnego polaczenia (jesli silnik je trzyma).
+    async fn close_activity(&self) {}
 
     /// Konta i role (folder Security w drzewie).
     fn security(&self) -> &dyn SecurityAdmin;

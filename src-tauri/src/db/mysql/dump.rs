@@ -7,12 +7,12 @@ use mysql_async::Row;
 
 use super::{map_mysql_error, MysqlBackend};
 use crate::db::types::DbError;
-use crate::dump::{DumpServer, DumpStats, Flavor};
-use crate::version::Version;
+use super::server::ServerInfo;
+use crate::dump::{DumpServer, DumpStats};
 
 impl MysqlBackend {
     pub(super) async fn mysql_dump_server(&self, database: &str) -> Result<DumpServer, DbError> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let row: Option<Row> = conn
             .exec_first(
                 "SELECT VERSION(), EXISTS(SELECT 1 FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?)",
@@ -29,7 +29,7 @@ impl MysqlBackend {
     }
 
     pub(super) async fn mysql_dump_stats(&self, database: &str) -> Result<DumpStats, DbError> {
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut conn = self.pool_conn().await.map_err(map_mysql_error)?;
         let row: Option<Row> = conn
             .exec_first(
                 "SELECT CAST(COUNT(CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN 1 END) AS SIGNED), \
@@ -47,18 +47,16 @@ impl MysqlBackend {
     }
 }
 
-/// `VERSION()` → odmiana i wersja. MariaDB 10.x przez replikacje potrafi zglaszac
-/// "5.5.5-10.11.6-MariaDB".
 fn server_from_version(full: &str) -> DumpServer {
-    let flavor = if full.to_ascii_lowercase().contains("mariadb") { Flavor::MariaDB } else { Flavor::MySQL };
-    let version = full.strip_prefix("5.5.5-").unwrap_or(full);
-    let label: String = version.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    DumpServer { flavor, version: Version::parse_dotted(version).unwrap_or(Version::new(0, 0, 0)), version_label: label }
+    let info = ServerInfo::parse(full);
+    DumpServer { flavor: info.flavor, version: info.version, version_label: info.label }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dump::Flavor;
+    use crate::version::Version;
 
     #[test]
     fn reads_flavor_and_version() {

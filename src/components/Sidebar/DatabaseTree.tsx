@@ -72,6 +72,18 @@ const BackupDatabaseDialog = lazy(() =>
   import("./Backup/BackupDatabaseDialog").then((m) => ({ default: m.BackupDatabaseDialog }))
 );
 
+// Monitor aktywnosci serwera — tez dopiero przy otwarciu
+const ActivityMonitorDialog = lazy(() =>
+  import("./Activity/ActivityMonitorDialog").then((m) => ({ default: m.ActivityMonitorDialog }))
+);
+
+interface ActivityTarget {
+  connectionId: string;
+  workspaceId: string;
+  engine: DatabaseEngine | undefined;
+  serverLabel: string;
+}
+
 interface BackupTarget {
   connectionId: string;
   workspaceId: string;
@@ -327,6 +339,7 @@ export const DatabaseTree = memo(function DatabaseTree({
   const [dropTarget, setDropTarget] = useState<DbTreeNode | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<RestoreTarget | null>(null);
   const [backupTarget, setBackupTarget] = useState<BackupTarget | null>(null);
+  const [activityTarget, setActivityTarget] = useState<ActivityTarget | null>(null);
   // Ostatnio klikniety wiersz (podswietlenie + cel klawisza Delete)
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
   // Edycja nazwy w wierszu (F2): stan do renderu, ref do synchronicznych sprawdzen
@@ -1189,6 +1202,18 @@ export const DatabaseTree = memo(function DatabaseTree({
           });
           break;
         }
+        case "activity-monitor": {
+          const meta = node?.meta;
+          if (!meta?.connectionId || !meta.workspaceId) return;
+          const item = findWorkspaceItem(workspace.items, meta.workspaceId);
+          setActivityTarget({
+            connectionId: meta.connectionId,
+            workspaceId: meta.workspaceId,
+            engine: meta.engine,
+            serverLabel: item?.kind === "Connection" ? item.config.display_name : node!.name,
+          });
+          break;
+        }
         case "backup-database": {
           const meta = node?.meta;
           if (!meta?.connectionId || !meta.workspaceId || !meta.database) return;
@@ -1261,6 +1286,15 @@ export const DatabaseTree = memo(function DatabaseTree({
   const closeDropDialog = useCallback(() => setDropTarget(null), []);
   const closeRestoreDialog = useCallback(() => setRestoreTarget(null), []);
   const closeBackupDialog = useCallback(() => setBackupTarget(null), []);
+  const closeActivityMonitor = useCallback(() => setActivityTarget(null), []);
+  /** Zapytanie sesji z monitora w nowej karcie; okno sie zamyka, zeby karta byla widoczna. */
+  const openActivityQuery = useCallback(
+    (sql: string, workspaceId: string, database?: string) => {
+      onOpenScript(sql, workspaceId, database);
+      setActivityTarget(null);
+    },
+    [onOpenScript]
+  );
 
   /** Po restore: nowa/nadpisana baza w drzewie i w podpowiedziach. */
   const handleRestored = useCallback(
@@ -1346,8 +1380,9 @@ export const DatabaseTree = memo(function DatabaseTree({
       if (node.meta?.isConnected) {
         items.push({ label: "Disconnect", action: "disconnect" });
         items.push({ label: "Refresh", action: "refresh" });
+        items.push({ label: "Activity Monitor...", action: "activity-monitor", separator: true });
         if (node.meta.engine === "mssql") {
-          items.push({ label: "Restore Database...", action: "restore-database", separator: true });
+          items.push({ label: "Restore Database...", action: "restore-database" });
         }
       } else {
         items.push({ label: "Connect", action: "connect" });
@@ -1560,6 +1595,19 @@ export const DatabaseTree = memo(function DatabaseTree({
         />
       )}
       {securityDialog}
+      {activityTarget && (
+        <Suspense fallback={null}>
+          <ActivityMonitorDialog
+            connectionId={activityTarget.connectionId}
+            workspaceId={activityTarget.workspaceId}
+            engine={activityTarget.engine}
+            serverLabel={activityTarget.serverLabel}
+            isProduction={isProductionConnection(activityTarget.workspaceId)}
+            onOpenScript={openActivityQuery}
+            onClose={closeActivityMonitor}
+          />
+        </Suspense>
+      )}
       {backupTarget && (
         <Suspense fallback={null}>
           <BackupDatabaseDialog
