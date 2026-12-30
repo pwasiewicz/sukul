@@ -7,15 +7,17 @@ import type { editor } from "monaco-editor";
 import type * as monacoNs from "monaco-editor";
 import type { ExplainResult, DbError, DatabaseEngine, MultiQueryResult, QueryMessage } from "../../types/database";
 import { normalizeError } from "../../utils/errors";
+import { useToast } from "../ToastHost";
 import { EngineBadge } from "../ui/EngineBadge";
 import { ChevronDownIcon, ChevronRightIcon, DatabaseIcon } from "../ui/Icons";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { executeQuery, explainQuery } from "../../api/tauri";
 import { isQueryRunning } from "../../utils/queryProgress";
 import { provideSqlCompletions } from "./sqlCompletion";
 import { emptySchemaCache, getDatabaseList, getSchemaCache, type SchemaCache } from "./schemaMetadata";
 import { onDatabaseRenamed } from "../../utils/databaseEvents";
 import { registerMonaco, tabModelPath } from "./editorModels";
-import { findParams, lexSql, splitStatements, statementAt, substituteParams } from "../../utils/sqlLexer";
+import { findParams, lexSql, mayModifyData, splitStatements, statementAt, substituteParams } from "../../utils/sqlLexer";
 import { getBlankLineSeparates, getParamsEnabled, loadParamValues, saveParamValues } from "../../utils/querySettings";
 import { connectionColorHex } from "../../utils/connectionColors";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
@@ -125,6 +127,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
   color,
 }, ref) {
   const { runSilent } = useTauriCommand();
+  const { showToast } = useToast();
   const { monacoTheme } = useTheme();
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null);
   const executeRef = useRef<() => void>(() => {});
@@ -437,7 +440,22 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
     const tabId = queryId;
     if (isQueryRunning(tabId)) return;
     const queryText = (await resolveQuery("statement"))?.text;
-    if (!queryText || isQueryRunning(tabId)) return;
+    if (!queryText) return;
+
+    if (engineRef.current === "mssql") {
+      // Plan rzeczywisty (STATISTICS XML) powstaje przez wykonanie zapytania
+      if (mayModifyData(queryText, "mssql")) {
+        const ok = await ask(
+          "SQL Server runs the query to get its actual execution plan. This one may modify data, and the changes will be saved. Run it?",
+          { title: "Explain", kind: "warning" }
+        );
+        if (!ok) return;
+      }
+    } else if (splitStatements(queryText, engineRef.current, { blankLineSeparates: false }).length > 1) {
+      showToast("Explain works on one statement. Select a single statement.", "warning", 3500);
+      return;
+    }
+    if (isQueryRunning(tabId)) return;
 
     onExecutingChange(tabId, true);
     onQueryError(tabId, null);
@@ -455,7 +473,7 @@ export const SqlEditor = memo(forwardRef<SqlEditorHandle, SqlEditorProps>(functi
     } finally {
       onExecutingChange(tabId, false);
     }
-  }, [connectionId, queryId, resolveQuery, onQueryResult, onQueryError, onExplainResult, onExecutingChange, onRequestConnect, runSilent]);
+  }, [connectionId, queryId, resolveQuery, onQueryResult, onQueryError, onExplainResult, onExecutingChange, onRequestConnect, runSilent, showToast]);
 
   executeRef.current = handleExecute;
   executeAllRef.current = handleExecuteAll;

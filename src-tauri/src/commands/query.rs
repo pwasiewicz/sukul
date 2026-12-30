@@ -15,6 +15,7 @@ async fn backend(state: &AppState, connection_id: &str) -> Result<Arc<dyn Databa
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // argumenty komendy = pola wywolania z frontendu
 pub async fn execute_query(
     connection_id: String,
     query_id: String,

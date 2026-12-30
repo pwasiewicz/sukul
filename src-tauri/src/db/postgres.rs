@@ -38,6 +38,9 @@ pub struct PostgresBackend {
     tls: MakeTlsConnector,
     db_pools: Mutex<HashMap<String, Pool>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// Karty w trakcie laczenia (poza blokada `sessions`): brak wpisu po polaczeniu = karta
+    /// zamknieta w miedzyczasie, sesji nie zapisujemy.
+    connecting: std::sync::Mutex<HashMap<String, Arc<()>>>,
     running: Mutex<HashMap<String, CancelToken>>,
     /// server_version_num (Script as: kolumny/funkcje zalezne od wersji), raz na polaczenie.
     server_version: std::sync::OnceLock<i32>,
@@ -46,27 +49,66 @@ pub struct PostgresBackend {
 }
 
 impl PostgresBackend {
+    fn new(
+        pool: Pool,
+        base_config: tokio_postgres::Config,
+        tls: MakeTlsConnector,
+        app_connections: Arc<super::activity::AppConnections>,
+    ) -> Self {
+        PostgresBackend {
+            pool,
+            base_config,
+            tls,
+            db_pools: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            connecting: Default::default(),
+            running: Mutex::new(HashMap::new()),
+            server_version: std::sync::OnceLock::new(),
+            app_connections,
+        }
+    }
+
+    /// Backend bez sprawdzenia polaczenia (pula laczy sie leniwie).
+    #[cfg(test)]
+    fn for_tests(connection_string: &str) -> Self {
+        let (config, tls) = parse_pg_config(connection_string).unwrap();
+        let app = Arc::new(super::activity::AppConnections::default());
+        let pool = build_pool(config.clone(), tls.clone(), 1, app.clone()).unwrap();
+        Self::new(pool, config, tls, app)
+    }
+
     async fn client_for_db(&self, database: &str) -> Result<deadpool_postgres::Object, DbError> {
         if self.base_config.get_dbname() == Some(database) {
             return self.pool.get().await.map_err(map_pool_error);
         }
 
-        let mut pools = self.db_pools.lock().await;
-        if let Some(pool) = pools.get(database) {
-            return pool.get().await.map_err(map_pool_error);
+        // Blokada tylko na odczyt/wpis puli: czekanie na polaczenie z jedna baza nie moze
+        // wstrzymywac pozostalych
+        let (pool, created) = {
+            let mut pools = self.db_pools.lock().await;
+            match pools.get(database) {
+                Some(pool) => (pool.clone(), false),
+                None => {
+                    let mut config = self.base_config.clone();
+                    config.dbname(database);
+                    let pool = build_pool(config, self.tls.clone(), 2, self.app_connections.clone()).map_err(|e| {
+                        DbError {
+                            message: format!("Failed to create pool for database '{}': {}", database, e.message),
+                            code: None,
+                        }
+                    })?;
+                    pools.insert(database.to_string(), pool.clone());
+                    (pool, true)
+                }
+            }
+        };
+
+        let client = pool.get().await.map_err(map_pool_error);
+        if client.is_err() && created {
+            // Baza niedostepna - nie zostawiamy po niej pustej puli
+            self.db_pools.lock().await.remove(database);
         }
-
-        let mut config = self.base_config.clone();
-        config.dbname(database);
-
-        let pool = build_pool(config, self.tls.clone(), 2, self.app_connections.clone()).map_err(|e| DbError {
-            message: format!("Failed to create pool for database '{}': {}", database, e.message),
-            code: None,
-        })?;
-
-        let client = pool.get().await.map_err(map_pool_error)?;
-        pools.insert(database.to_string(), pool);
-        Ok(client)
+        client
     }
 
     /// Zapytanie w bazie `database` bez zostawiania puli: baza domyslna albo juz
@@ -150,7 +192,7 @@ impl DatabaseBackend for PostgresBackend {
             }
         });
 
-        client.simple_query("SELECT 1").await.map_err(|e| map_query_error(e))?;
+        client.simple_query("SELECT 1").await.map_err(map_query_error)?;
 
         Ok(())
     }
@@ -169,20 +211,12 @@ impl DatabaseBackend for PostgresBackend {
             code: None,
         })?;
 
-        Ok(Box::new(PostgresBackend {
-            pool,
-            base_config: pg_config,
-            tls,
-            db_pools: Mutex::new(HashMap::new()),
-            sessions: Mutex::new(HashMap::new()),
-            server_version: std::sync::OnceLock::new(),
-            running: Mutex::new(HashMap::new()),
-            app_connections,
-        }))
+        Ok(Box::new(PostgresBackend::new(pool, pg_config, tls, app_connections)))
     }
 
     async fn disconnect(&self) -> Result<(), DbError> {
         // Zrzucenie klientow zamyka ich polaczenia (taski connection koncza sie same).
+        self.cancel_connecting(None);
         self.sessions.lock().await.clear();
         self.db_pools.lock().await.clear();
         self.pool.close();
@@ -190,39 +224,15 @@ impl DatabaseBackend for PostgresBackend {
     }
 
     async fn close_session(&self, query_id: &str) {
-        self.sessions.lock().await.remove(query_id);
+        self.close_tab_session(query_id).await;
     }
 
     async fn end_transaction(&self, query_id: &str, commit: bool) -> Result<EndTransactionResult, DbError> {
-        let session = self.sessions.lock().await.get(query_id).cloned();
-        let Some(session) = session.filter(|s| !s.client.is_closed()) else {
-            return Ok(EndTransactionResult::no_transaction());
-        };
-        let _exec = session.exec_lock.lock().await;
-        if let Some(early) = EndTransactionResult::precheck(session.tx_status(false).await, commit) {
-            return Ok(early);
-        }
-        let result = session
-            .client
-            .simple_query(if commit { "COMMIT" } else { "ROLLBACK" })
-            .await;
-        // "there is no transaction in progress" itp. nie nalezy do nastepnego uruchomienia
-        session.drain_notices();
-        let error = match result {
-            Ok(_) => None,
-            Err(e) if e.as_db_error().is_some() => Some(map_query_error(e)),
-            Err(e) => return Err(map_query_error(e)),
-        };
-        // Po COMMIT/ROLLBACK serwer i tak konczy transakcje (takze przy bledzie COMMIT)
-        let status = session.tx_status(error.is_some()).await.unwrap_or(TxStatus::Idle);
-        Ok(EndTransactionResult::finished(status, error))
+        self.end_tab_transaction(query_id, commit).await
     }
 
     async fn transaction_status(&self, query_id: &str) -> Option<TxStatus> {
-        let session = self.sessions.lock().await.get(query_id).cloned();
-        let Some(session) = session else { return Some(TxStatus::Idle) };
-        let _exec = session.exec_lock.lock().await;
-        session.tx_status(false).await
+        self.tab_transaction_status(query_id).await
     }
 
     async fn execute_query(
@@ -236,18 +246,7 @@ impl DatabaseBackend for PostgresBackend {
     }
 
     async fn cancel_query(&self, query_id: &str) -> Result<(), DbError> {
-        let token = self.running.lock().await.get(query_id).cloned();
-        let token = token.ok_or_else(|| {
-            DbError::from(format!(
-                "No running PostgreSQL query to cancel for query_id '{}'",
-                query_id
-            ))
-        })?;
-
-        token
-            .cancel_query(self.tls.clone())
-            .await
-            .map_err(map_query_error)
+        self.cancel_running(query_id).await
     }
 
     async fn get_databases(&self) -> Result<Vec<String>, DbError> {

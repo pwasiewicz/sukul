@@ -27,7 +27,6 @@ function AppInner() {
   const { run } = useTauriCommand();
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [activeConnections, setActiveConnections] = useState<Map<string, string>>(new Map());
-  const [activeConnectionId, setActiveConnectionId] = useState<string | null>(null);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [lastConnectedId, setLastConnectedId] = useState<string | null>(null);
 
@@ -71,7 +70,6 @@ function AppInner() {
             )
         );
         setActiveConnections((prev) => new Map(prev).set(workspaceId, runtimeId));
-        setActiveConnectionId(runtimeId);
         setLastConnectedId(workspaceId);
       } catch (e) {
         // handled by useTauriCommand
@@ -94,7 +92,6 @@ function AppInner() {
         next.delete(workspaceId);
         return next;
       });
-      setActiveConnectionId((prev) => (prev === runtimeId ? null : prev));
     },
     [activeConnections, run]
   );
@@ -157,7 +154,6 @@ function AppInner() {
             )
         );
         setActiveConnections((prev) => new Map(prev).set(workspaceId, runtimeId));
-        setActiveConnectionId(runtimeId);
         setLastConnectedId(workspaceId);
       } catch (e) {
         // handled by useTauriCommand
@@ -188,7 +184,6 @@ function AppInner() {
           next.delete(workspaceId);
           return next;
         });
-        setActiveConnectionId((prev) => (prev === runtimeId ? null : prev));
       }
     },
     [activeConnections, run, workspace]
@@ -218,13 +213,6 @@ function AppInner() {
     setWorkspace((prev) => (prev ? toggleFolderExpanded(prev, folderId) : prev));
   }, []);
 
-  const handleActiveConnectionChange = useCallback(
-    (runtimeId: string) => {
-      setActiveConnectionId(runtimeId);
-    },
-    []
-  );
-
   const getTargetFolderId = useCallback(() => {
     if (!workspace || !selectedWorkspaceId) return null;
     return findActiveFolder(workspace.items, selectedWorkspaceId);
@@ -236,9 +224,7 @@ function AppInner() {
     <AppLayout
       workspace={workspace}
       activeConnections={activeConnections}
-      activeConnectionId={activeConnectionId}
       selectedWorkspaceId={selectedWorkspaceId}
-      onActiveConnectionChange={handleActiveConnectionChange}
       onSelectedWorkspaceIdChange={setSelectedWorkspaceId}
       onConnect={handleConnect}
       onDisconnect={handleDisconnect}

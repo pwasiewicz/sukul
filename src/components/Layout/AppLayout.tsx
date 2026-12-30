@@ -56,9 +56,7 @@ function EditorFallback() {
 interface AppLayoutProps {
   workspace: Workspace;
   activeConnections: Map<string, string>;
-  activeConnectionId: string | null;
   selectedWorkspaceId: string | null;
-  onActiveConnectionChange: (runtimeId: string) => void;
   onSelectedWorkspaceIdChange: (id: string | null) => void;
   onConnect: (workspaceId: string) => void;
   onDisconnect: (workspaceId: string) => void;
@@ -78,9 +76,7 @@ interface AppLayoutProps {
 export function AppLayout({
   workspace,
   activeConnections,
-  activeConnectionId,
   selectedWorkspaceId,
-  onActiveConnectionChange,
   onSelectedWorkspaceIdChange,
   onConnect,
   onDisconnect,
@@ -106,7 +102,7 @@ export function AppLayout({
     createTab,
     updateTab,
     closeTab,
-  } = useTabs({ workspace, activeConnections, onActiveConnectionChange });
+  } = useTabs({ workspace });
 
   // Dla callbackow, ktore nie powinny zmieniac sie z kazda zmiana kart (memo SqlEditor, listener okna)
   const tabsRef = useRef(tabs);
@@ -156,21 +152,6 @@ export function AppLayout({
     const id = window.setTimeout(() => void loadSqlEditor(), 300);
     return () => window.clearTimeout(id);
   }, []);
-
-  // --- Tab helpers ---
-
-  const switchTab = useCallback(
-    (tabId: string) => {
-      // Tresc kart Monaco zyje w ich modelach (editorModels) — przelaczenie nie kopiuje tekstu
-      setActiveTabId(tabId);
-      const tab = tabs.find((t) => t.id === tabId);
-      if (tab) {
-        const runtimeId = activeConnections.get(tab.workspaceId);
-        if (runtimeId) onActiveConnectionChange(runtimeId);
-      }
-    },
-    [tabs, activeConnections, onActiveConnectionChange, setActiveTabId]
-  );
 
   // --- Tab-aware editor callbacks ---
 
@@ -305,7 +286,6 @@ export function AppLayout({
       const item = findWorkspaceItem(workspace.items, wsId);
       const title = item?.kind === "Connection" ? item.config.display_name : "Query";
       const tabId = createTab(wsId, { sql, title, isExecuting: true, initialDatabase: database });
-      onActiveConnectionChange(connId);
 
       try {
         const result = await run(
@@ -326,7 +306,7 @@ export function AppLayout({
         updateTab(tabId, { queryError: normalizeError(e, "Query failed"), isExecuting: false });
       }
     },
-    [activeConnections, workspace.items, onActiveConnectionChange, updateTab, createTab, run, txPatch]
+    [activeConnections, workspace.items, updateTab, createTab, run, txPatch]
   );
 
   // --- Wyszukiwarka obiektow (Ctrl+T) ---
@@ -588,7 +568,6 @@ export function AppLayout({
               <DatabaseTree
                 workspace={workspace}
                 activeConnections={activeConnections}
-                activeConnectionId={activeConnectionId}
                 selectedWorkspaceId={selectedWorkspaceId}
                 onSelectedChange={onSelectedWorkspaceIdChange}
                 onConnect={onConnect}
@@ -634,7 +613,7 @@ export function AppLayout({
                   activeTabId={activeTabId}
                   activeConnections={activeConnections}
                   connConfigs={connConfigs}
-                  onSelect={switchTab}
+                  onSelect={setActiveTabId}
                   onClose={closeTabWithCleanup}
                   onNewSql={handleNewSql}
                 />

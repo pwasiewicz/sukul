@@ -7,13 +7,13 @@ import {
   getTables,
   securityList,
 } from "../../../api/tauri";
+import { databaseChildren, schemaChildren, serverChildren } from "./dbNodes";
 import { tableChildren } from "./tableNodes";
 import { collectAllIds, collectSubtreeIds, updateNodeChildren } from "./treeNodes";
-import { principalNodes, securityCategory } from "../useSecurityTree";
+import { principalNodes } from "../useSecurityTree";
 import { useTauriCommand } from "../../../hooks/useTauriCommand";
 import type { DatabaseEngine, DbTreeNode, WorkspaceItem } from "../../../types/database";
 import { formatError, normalizeError } from "../../../utils/errors";
-import { databaseSecurity, SERVER_SECURITY } from "../../../utils/principal";
 import { findWorkspaceItem } from "../../../utils/workspace";
 
 interface UseTreeLoaderOptions {
@@ -77,6 +77,7 @@ export function useTreeLoader({
       const connId = node.meta.connectionId;
       const wsId = node.meta.workspaceId;
       const engine = node.meta.engine ?? "postgres";
+      const baseMeta = { connectionId: connId, workspaceId: wsId, engine };
 
       setLoadingNodes((prev) => new Set(prev).add(node.id));
       try {
@@ -85,16 +86,7 @@ export function useTreeLoader({
         switch (node.type) {
           case "server": {
             const databases = await runSilent("getDatabases", () => getDatabases(connId));
-            children = databases.map((db) => ({
-              id: `db-${wsId}-${db}`,
-              name: db,
-              type: "database" as const,
-              children: [],
-              meta: { connectionId: connId, workspaceId: wsId, engine, database: db },
-            }));
-            children.push(
-              securityCategory(wsId, SERVER_SECURITY[engine], { connectionId: connId, workspaceId: wsId, engine })
-            );
+            children = serverChildren(baseMeta, databases);
             const keepExcept = opts?.keepExcept;
             const previous = dbChildrenRef.current.get(wsId);
             if (keepExcept && previous) {
@@ -118,30 +110,7 @@ export function useTreeLoader({
               "getSchemas",
               () => getSchemas(connId, node.meta!.database!)
             );
-            children = schemas.map((schema) => ({
-              id: `schema-${wsId}-${node.meta!.database}-${schema}`,
-              name: schema,
-              type: "schema" as const,
-              children: [],
-              meta: {
-                connectionId: connId,
-                workspaceId: wsId,
-                engine,
-                database: node.meta!.database,
-                schema,
-              },
-            }));
-            if (engine === "mssql") {
-              const db = node.meta!.database!;
-              children.push(
-                securityCategory(`${wsId}-${db}`, databaseSecurity(db), {
-                  connectionId: connId,
-                  workspaceId: wsId,
-                  engine,
-                  database: db,
-                })
-              );
-            }
+            children = databaseChildren({ ...baseMeta, database: node.meta.database! }, schemas);
             break;
           }
           case "security": {
@@ -157,79 +126,11 @@ export function useTreeLoader({
               runSilent("getRoutines", () => getRoutines(connId, node.meta!.database!, node.meta!.schema!)),
             ]);
 
-            const db = node.meta!.database;
-            const sch = node.meta!.schema;
-            const baseMeta = { connectionId: connId, workspaceId: wsId, engine, database: db, schema: sch };
-
-            const tableNodes = tables
-              .filter((t) => t.table_type === "BASE TABLE")
-              .map((t) => ({
-                id: `table-${wsId}-${db}-${sch}-${t.name}`,
-                name: t.name,
-                type: "table" as const,
-                children: [] as DbTreeNode[],
-                meta: { ...baseMeta, table: t.name },
-              }));
-
-            const viewNodes = tables
-              .filter((t) => t.table_type !== "BASE TABLE")
-              .map((t) => ({
-                id: `view-${wsId}-${db}-${sch}-${t.name}`,
-                name: t.name,
-                type: "view" as const,
-                children: [] as DbTreeNode[],
-                meta: { ...baseMeta, table: t.name },
-              }));
-
-            // Indeks w id: przeciazone funkcje (PG) maja te sama nazwe — id musi byc unikalne (klucz React)
-            const funcNodes = routines
-              .filter((r) => r.routine_type === "FUNCTION")
-              .map((r, i) => ({
-                id: `routine-${wsId}-${db}-${sch}-${r.name}-f${i}`,
-                name: r.data_type ? `${r.name} -> ${r.data_type}` : r.name,
-                type: "routine" as const,
-                meta: { ...baseMeta, routineType: "FUNCTION" },
-              }));
-
-            const procNodes = routines
-              .filter((r) => r.routine_type === "PROCEDURE")
-              .map((r, i) => ({
-                id: `routine-${wsId}-${db}-${sch}-${r.name}-p${i}`,
-                name: r.name,
-                type: "routine" as const,
-                meta: { ...baseMeta, routineType: "PROCEDURE" },
-              }));
-
-            children = [
-              {
-                id: `cat-tables-${wsId}-${db}-${sch}`,
-                name: `Tables (${tableNodes.length})`,
-                type: "category" as const,
-                children: tableNodes,
-                meta: baseMeta,
-              },
-              {
-                id: `cat-views-${wsId}-${db}-${sch}`,
-                name: `Views (${viewNodes.length})`,
-                type: "category" as const,
-                children: viewNodes,
-                meta: baseMeta,
-              },
-              {
-                id: `cat-functions-${wsId}-${db}-${sch}`,
-                name: `Functions (${funcNodes.length})`,
-                type: "category" as const,
-                children: funcNodes,
-                meta: baseMeta,
-              },
-              {
-                id: `cat-procedures-${wsId}-${db}-${sch}`,
-                name: `Procedures (${procNodes.length})`,
-                type: "category" as const,
-                children: procNodes,
-                meta: baseMeta,
-              },
-            ];
+            children = schemaChildren(
+              { ...baseMeta, database: node.meta.database!, schema: node.meta.schema! },
+              tables,
+              routines
+            );
             break;
           }
           case "category": {

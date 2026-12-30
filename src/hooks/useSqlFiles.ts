@@ -22,7 +22,7 @@ interface UseSqlFilesOptions {
 /** Otwieranie i zapis plikow SQL (tryb edytora wg rozmiaru pliku). */
 export function useSqlFiles({ activeTab, activeConnections, editorRef, createTab, updateTab }: UseSqlFilesOptions) {
   const { showToast } = useToast();
-  const { runSilent } = useTauriCommand();
+  const { run, runSilent } = useTauriCommand();
   const [isOpeningFile, setIsOpeningFile] = useState(false);
 
   const handleOpenSql = useCallback(async () => {
@@ -51,7 +51,12 @@ export function useSqlFiles({ activeTab, activeConnections, editorRef, createTab
     }
 
     // Check file size before loading
-    const size = await runSilent("fileSize", () => fileSize(path));
+    let size: number;
+    try {
+      size = await run("fileSize", () => fileSize(path));
+    } catch {
+      return; // toast z useTauriCommand
+    }
     const sizeMB = (size / (1024 * 1024)).toFixed(1);
     const isLarge = size > LARGE_FILE_THRESHOLD;
     const useTextarea = size > TEXTAREA_THRESHOLD;
@@ -78,9 +83,22 @@ export function useSqlFiles({ activeTab, activeConnections, editorRef, createTab
     } finally {
       setIsOpeningFile(false);
     }
-  }, [activeTab, activeConnections, createTab, updateTab, showToast, runSilent]);
+  }, [activeTab, activeConnections, createTab, updateTab, showToast, run, runSilent]);
 
   // --- Save / Save As ---
+
+  /** Zapis pliku; blad (brak miejsca, uprawnien) pokazuje toast. false = nie zapisano. */
+  const writeSql = useCallback(
+    async (path: string, content: string) => {
+      try {
+        await run("writeFile", () => writeFile(path, content));
+        return true;
+      } catch {
+        return false; // toast z useTauriCommand
+      }
+    },
+    [run]
+  );
 
   const handleSaveAs = useCallback(async () => {
     if (!activeTab) return;
@@ -92,14 +110,11 @@ export function useSqlFiles({ activeTab, activeConnections, editorRef, createTab
     if (!filePath) return;
 
     const content = editorRef.current?.getContent() ?? activeTab.sqlContent;
-    await runSilent(
-      "writeFile",
-      () => writeFile(filePath, content)
-    );
+    if (!(await writeSql(filePath, content))) return;
 
     const fileName = filePath.split(/[/\\]/).pop() ?? "query.sql";
     updateTab(activeTab.id, { filePath, title: fileName });
-  }, [activeTab, updateTab, runSilent, editorRef]);
+  }, [activeTab, updateTab, writeSql, editorRef]);
 
   const handleSave = useCallback(async () => {
     if (!activeTab) return;
@@ -110,11 +125,8 @@ export function useSqlFiles({ activeTab, activeConnections, editorRef, createTab
     }
 
     const content = editorRef.current?.getContent() ?? activeTab.sqlContent;
-    await runSilent(
-      "writeFile",
-      () => writeFile(activeTab.filePath!, content)
-    );
-  }, [activeTab, handleSaveAs, runSilent, editorRef]);
+    await writeSql(activeTab.filePath, content);
+  }, [activeTab, handleSaveAs, writeSql, editorRef]);
 
   return { isOpeningFile, handleOpenSql, handleSave, handleSaveAs };
 }

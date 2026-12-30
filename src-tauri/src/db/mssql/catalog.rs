@@ -1,22 +1,23 @@
 //! Metadane dla drzewa, podpowiedzi i wyszukiwarki obiektow (polaczenie `meta`).
 
+use tiberius::{Row, ToSql};
+
 use super::{quote_ident, MssqlBackend};
 use crate::db::types::*;
 
 impl MssqlBackend {
-    pub(super) async fn list_databases(&self) -> Result<Vec<String>, DbError> {
+    /// Pierwszy zestaw wynikow zapytania na polaczeniu metadanych.
+    async fn meta_rows(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Vec<Row>, DbError> {
         let mut guard = self.meta_client().await?;
         let client = guard.as_mut().expect("meta client");
-        let rows = client
-            .query(
-                "SELECT name FROM sys.databases WHERE database_id > 4 ORDER BY name",
-                &[],
-            )
-            .await
-            .map_err(|e| self.meta_err(e))?
-            .into_first_result()
-            .await
-            .map_err(|e| self.meta_err(e))?;
+        let rows = async { client.query(sql, params).await?.into_first_result().await }.await;
+        rows.map_err(|e| self.meta_err(e))
+    }
+
+    pub(super) async fn list_databases(&self) -> Result<Vec<String>, DbError> {
+        let rows = self
+            .meta_rows("SELECT name FROM sys.databases WHERE database_id > 4 ORDER BY name", &[])
+            .await?;
 
         Ok(rows
             .iter()
@@ -25,8 +26,6 @@ impl MssqlBackend {
     }
 
     pub(super) async fn list_schemas(&self, database: &str) -> Result<Vec<String>, DbError> {
-        let mut guard = self.meta_client().await?;
-        let client = guard.as_mut().expect("meta client");
         let query = format!(
             "SELECT SCHEMA_NAME FROM {db}.INFORMATION_SCHEMA.SCHEMATA \
              WHERE SCHEMA_NAME NOT IN (\
@@ -37,13 +36,7 @@ impl MssqlBackend {
              ) ORDER BY SCHEMA_NAME",
             db = quote_ident(database)
         );
-        let rows = client
-            .query(query, &[])
-            .await
-            .map_err(|e| self.meta_err(e))?
-            .into_first_result()
-            .await
-            .map_err(|e| self.meta_err(e))?;
+        let rows = self.meta_rows(&query, &[]).await?;
 
         Ok(rows
             .iter()
@@ -56,21 +49,12 @@ impl MssqlBackend {
         database: &str,
         schema: &str,
     ) -> Result<Vec<TableInfo>, DbError> {
-        let mut guard = self.meta_client().await?;
-        let client = guard.as_mut().expect("meta client");
         let query = format!(
             "SELECT TABLE_NAME, TABLE_TYPE FROM {db}.INFORMATION_SCHEMA.TABLES \
              WHERE TABLE_SCHEMA = @P1 ORDER BY TABLE_NAME",
             db = quote_ident(database)
         );
-        let schema_owned = schema.to_string();
-        let rows = client
-            .query(query, &[&schema_owned])
-            .await
-            .map_err(|e| self.meta_err(e))?
-            .into_first_result()
-            .await
-            .map_err(|e| self.meta_err(e))?;
+        let rows = self.meta_rows(&query, &[&schema]).await?;
 
         Ok(rows
             .iter()
@@ -86,8 +70,6 @@ impl MssqlBackend {
         database: &str,
         schema: &str,
     ) -> Result<Vec<TableColumns>, DbError> {
-        let mut guard = self.meta_client().await?;
-        let client = guard.as_mut().expect("meta client");
         let query = format!(
             "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE, c.ORDINAL_POSITION, \
              CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 1 ELSE 0 END AS is_pk \
@@ -105,14 +87,7 @@ impl MssqlBackend {
              ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
             db = quote_ident(database)
         );
-        let schema_owned = schema.to_string();
-        let rows = client
-            .query(query, &[&schema_owned])
-            .await
-            .map_err(|e| self.meta_err(e))?
-            .into_first_result()
-            .await
-            .map_err(|e| self.meta_err(e))?;
+        let rows = self.meta_rows(&query, &[&schema]).await?;
 
         Ok(crate::db::group_table_columns(rows.iter().map(|r| {
             (
@@ -133,8 +108,6 @@ impl MssqlBackend {
         database: &str,
         schema: &str,
     ) -> Result<Vec<RoutineInfo>, DbError> {
-        let mut guard = self.meta_client().await?;
-        let client = guard.as_mut().expect("meta client");
         let query = format!(
             "SELECT ROUTINE_NAME, ROUTINE_TYPE, DATA_TYPE \
              FROM {db}.INFORMATION_SCHEMA.ROUTINES \
@@ -142,14 +115,7 @@ impl MssqlBackend {
              ORDER BY ROUTINE_TYPE, ROUTINE_NAME",
             db = quote_ident(database)
         );
-        let schema_owned = schema.to_string();
-        let rows = client
-            .query(query, &[&schema_owned])
-            .await
-            .map_err(|e| self.meta_err(e))?
-            .into_first_result()
-            .await
-            .map_err(|e| self.meta_err(e))?;
+        let rows = self.meta_rows(&query, &[&schema]).await?;
 
         Ok(rows
             .iter()
@@ -162,8 +128,6 @@ impl MssqlBackend {
     }
 
     pub(super) async fn object_index(&self, database: &str) -> Result<Vec<ObjectInfo>, DbError> {
-        let mut guard = self.meta_client().await?;
-        let client = guard.as_mut().expect("meta client");
         // Schematy systemowe jak w get_schemas (sys/INFORMATION_SCHEMA i role db_*)
         let query = format!(
             "SELECT TABLE_SCHEMA, TABLE_NAME, \
@@ -177,13 +141,7 @@ impl MssqlBackend {
              WHERE ROUTINE_SCHEMA NOT IN ('sys', 'INFORMATION_SCHEMA')",
             db = quote_ident(database)
         );
-        let rows = client
-            .query(query, &[])
-            .await
-            .map_err(|e| self.meta_err(e))?
-            .into_first_result()
-            .await
-            .map_err(|e| self.meta_err(e))?;
+        let rows = self.meta_rows(&query, &[]).await?;
 
         Ok(rows
             .iter()
@@ -200,8 +158,6 @@ impl MssqlBackend {
         database: &str,
         schema: &str,
     ) -> Result<Vec<ForeignKeyInfo>, DbError> {
-        let mut guard = self.meta_client().await?;
-        let client = guard.as_mut().expect("meta client");
         let query = format!(
             "SELECT fk.name, s.name, t.name, c.name, rs.name, rt.name, rc.name \
              FROM {db}.sys.foreign_keys fk \
@@ -216,16 +172,9 @@ impl MssqlBackend {
              ORDER BY t.name, fk.name, fkc.constraint_column_id",
             db = quote_ident(database)
         );
-        let schema_owned = schema.to_string();
-        let rows = client
-            .query(query, &[&schema_owned])
-            .await
-            .map_err(|e| self.meta_err(e))?
-            .into_first_result()
-            .await
-            .map_err(|e| self.meta_err(e))?;
+        let rows = self.meta_rows(&query, &[&schema]).await?;
 
-        let s = |r: &tiberius::Row, i: usize| r.get::<&str, _>(i).unwrap_or("").to_string();
+        let s = |r: &Row, i: usize| r.get::<&str, _>(i).unwrap_or("").to_string();
         Ok(crate::db::group_foreign_keys(rows.iter().map(|r| {
             (s(r, 0), s(r, 1), s(r, 2), s(r, 3), s(r, 4), s(r, 5), s(r, 6))
         })))
@@ -237,22 +186,19 @@ impl MssqlBackend {
         schema: &str,
         routine_name: &str,
     ) -> Result<String, DbError> {
-        let mut guard = self.meta_client().await?;
-        let client = guard.as_mut().expect("meta client");
+        // Pelna nazwa jako parametr: `quote_ident` nie escapuje `'`, wiec w literale
+        // nazwa bazy z apostrofem przerwalaby tekst (SQL injection)
+        let object = format!(
+            "{}.{}.{}",
+            quote_ident(database),
+            quote_ident(schema),
+            quote_ident(routine_name)
+        );
         let query = format!(
-            "SELECT definition FROM {db}.sys.sql_modules \
-             WHERE object_id = OBJECT_ID('{db}.[' + @P1 + '].[' + @P2 + ']')",
+            "SELECT definition FROM {db}.sys.sql_modules WHERE object_id = OBJECT_ID(@P1)",
             db = quote_ident(database)
         );
-        let schema_owned = schema.to_string();
-        let name_owned = routine_name.to_string();
-        let rows = client
-            .query(query, &[&schema_owned, &name_owned])
-            .await
-            .map_err(|e| self.meta_err(e))?
-            .into_first_result()
-            .await
-            .map_err(|e| self.meta_err(e))?;
+        let rows = self.meta_rows(&query, &[&object]).await?;
 
         match rows.first() {
             Some(r) => Ok(r.get::<&str, _>(0).unwrap_or("").to_string()),

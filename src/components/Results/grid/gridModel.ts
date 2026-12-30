@@ -1,7 +1,5 @@
 // Siatka wynikow bez Reacta: wymiary, zaznaczenie, tekst komorek.
 
-
-
 export const ROW_HEIGHT = 25;
 export const OVERSCAN = 20;
 /** startIndex zmienia sie skokowo co SCROLL_STEP wierszy — re-render co ~10 wierszy scrolla, nie co piksel */

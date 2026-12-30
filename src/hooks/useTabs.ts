@@ -5,8 +5,6 @@ import { onDatabaseRenamed } from "../utils/databaseEvents";
 
 interface UseTabsOptions {
   workspace: Workspace;
-  activeConnections: Map<string, string>;
-  onActiveConnectionChange: (runtimeId: string) => void;
 }
 
 interface CreateTabOptions {
@@ -18,7 +16,7 @@ interface CreateTabOptions {
   isExecuting?: boolean;
 }
 
-export function useTabs({ workspace, activeConnections, onActiveConnectionChange }: UseTabsOptions) {
+export function useTabs({ workspace }: UseTabsOptions) {
   const [tabs, setTabs] = useState<EditorTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
 
@@ -58,11 +56,9 @@ export function useTabs({ workspace, activeConnections, onActiveConnectionChange
       };
       setTabs((prev) => [...prev, tab]);
       setActiveTabId(tab.id);
-      const runtimeId = activeConnections.get(workspaceId);
-      if (runtimeId) onActiveConnectionChange(runtimeId);
       return tab.id;
     },
-    [workspace.items, activeConnections, onActiveConnectionChange]
+    [workspace.items]
   );
 
   const updateTab = useCallback((tabId: string, patch: Partial<EditorTab>) => {

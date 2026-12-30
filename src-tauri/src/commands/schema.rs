@@ -195,6 +195,7 @@ pub async fn script_object(
 /// "Script as" dla klucza, ograniczenia, indeksu albo triggera tabeli. Skrypt z aktualnego
 /// katalogu serwera (drzewo moze byc nieaktualne), z pelnymi definicjami (ciala triggerow).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // argumenty komendy = pola wywolania z frontendu
 pub async fn script_table_child(
     connection_id: String,
     database: String,

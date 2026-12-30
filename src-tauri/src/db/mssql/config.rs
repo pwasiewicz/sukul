@@ -40,10 +40,9 @@ pub(super) fn parse_mssql_config(input: &str) -> Result<Config, DbError> {
     }
     if parts.is_empty() {
         return Err(DbError {
-            message: format!(
-                "Invalid connection string. Expected format: \
+            message: "Invalid connection string. Expected format: \
                  Server=tcp:hostname,port;Database=db;User Id=user;Password=pass;TrustServerCertificate=true;"
-            ),
+                .to_string(),
             code: None,
         });
     }
@@ -78,7 +77,7 @@ mod tests {
             "Server=h;Trusted_Connection=yes;",
             "Server=h;IntegratedSecurity='SSPI';",
         ] {
-            let err = parse_mssql_config(s).err().expect(s);
+            let err = parse_mssql_config(s).expect_err(s);
             assert!(err.message.contains("only supported on Windows"), "{s}");
         }
         assert!(parse_mssql_config("Server=h;Integrated Security=false;User Id=sa;Password=x;").is_ok());

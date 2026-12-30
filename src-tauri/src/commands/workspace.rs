@@ -262,7 +262,7 @@ fn redact_connection_string(cs: &str) -> String {
             .into_iter()
             .filter(|part| {
                 part.split_once('=')
-                    .map_or(true, |(k, _)| !is_password_key(k.trim()))
+                    .is_none_or(|(k, _)| !is_password_key(k.trim()))
             })
             .collect();
         return parts.join(";");

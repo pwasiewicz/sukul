@@ -24,6 +24,15 @@ pub(super) fn error_chain(e: &dyn std::error::Error) -> String {
     msg
 }
 
+/// Dopisuje DETAIL/HINT/CONTEXT (o ile serwer je podal).
+fn push_details(out: &mut String, db: &tokio_postgres::error::DbError) {
+    for (label, value) in [("DETAIL", db.detail()), ("HINT", db.hint()), ("CONTEXT", db.where_())] {
+        if let Some(value) = value {
+            out.push_str(&format!("\n{}: {}", label, value));
+        }
+    }
+}
+
 pub(super) fn map_query_error(e: tokio_postgres::Error) -> DbError {
     if let Some(db_err) = e.as_db_error() {
         let code = db_err.code().code().to_string();
@@ -31,15 +40,7 @@ pub(super) fn map_query_error(e: tokio_postgres::Error) -> DbError {
 
         let mut msg = format!("{}: {} - {}", severity, code, db_err.message());
 
-        if let Some(detail) = db_err.detail() {
-            msg.push_str(&format!("\nDETAIL: {}", detail));
-        }
-        if let Some(hint) = db_err.hint() {
-            msg.push_str(&format!("\nHINT: {}", hint));
-        }
-        if let Some(where_) = db_err.where_() {
-            msg.push_str(&format!("\nCONTEXT: {}", where_));
-        }
+        push_details(&mut msg, db_err);
         if let Some(schema) = db_err.schema() {
             msg.push_str(&format!("\nSCHEMA: {}", schema));
         }
@@ -84,14 +85,6 @@ pub(super) fn pg_message(db: &tokio_postgres::error::DbError, kind: MessageKind,
         format!("{} {}", db.severity(), code)
     };
     let mut text = db.message().to_string();
-    if let Some(detail) = db.detail() {
-        text.push_str(&format!("\nDETAIL: {}", detail));
-    }
-    if let Some(hint) = db.hint() {
-        text.push_str(&format!("\nHINT: {}", hint));
-    }
-    if let Some(where_) = db.where_() {
-        text.push_str(&format!("\nCONTEXT: {}", where_));
-    }
+    push_details(&mut text, db);
     QueryMessage::new(kind, Some(prefix), text, line)
 }

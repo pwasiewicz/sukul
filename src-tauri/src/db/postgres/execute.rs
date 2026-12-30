@@ -6,7 +6,7 @@ use tokio_postgres::types::{ToSql, Type};
 
 use super::errors::{map_pool_error, map_query_error, pg_message};
 use super::statements::{error_line, returns_no_rows, split_sql_statements};
-use super::values::{pg_type_to_string, pg_value_to_json};
+use super::values::{pg_type_to_string, pg_value_to_json, RawPgBytes};
 use super::PostgresBackend;
 use crate::db::progress::RowSink;
 use crate::db::types::*;
@@ -168,6 +168,21 @@ impl PostgresBackend {
         })
     }
 
+    pub(super) async fn cancel_running(&self, query_id: &str) -> Result<(), DbError> {
+        let token = self.running.lock().await.get(query_id).cloned();
+        let token = token.ok_or_else(|| {
+            DbError::from(format!(
+                "No running PostgreSQL query to cancel for query_id '{}'",
+                query_id
+            ))
+        })?;
+
+        token
+            .cancel_query(self.tls.clone())
+            .await
+            .map_err(map_query_error)
+    }
+
     pub(super) async fn explain(
         &self,
         sql: &str,
@@ -180,17 +195,17 @@ impl PostgresBackend {
 
         let start = Instant::now();
         let explain_sql = format!("EXPLAIN (FORMAT JSON) {}", sql);
-        let messages = client.simple_query(&explain_sql).await.map_err(map_query_error)?;
+        // Protokol rozszerzony (Parse) przyjmuje jedna instrukcje. Simple query wykonaloby
+        // naprawde wszystko po pierwszym `;`
+        let rows = client.query(&explain_sql, &[]).await.map_err(map_query_error)?;
         let execution_time_ms = start.elapsed().as_millis() as u64;
 
-        let mut plan_parts = Vec::new();
-        for msg in &messages {
-            if let tokio_postgres::SimpleQueryMessage::Row(row) = msg {
-                if let Some(val) = row.get(0) {
-                    plan_parts.push(val.to_string());
-                }
-            }
-        }
+        // Tekst planu wprost z bajtow (json): bez parsowania i limitu zagniezdzenia serde
+        let plan_parts: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.try_get::<_, Option<RawPgBytes>>(0).ok().flatten())
+            .map(|raw| String::from_utf8_lossy(raw.0).into_owned())
+            .collect();
         let plan = if plan_parts.is_empty() { "[]".to_string() } else { plan_parts.join("\n") };
 
         Ok(ExplainResult {

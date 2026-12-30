@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(cut.unwrap().chars().count(), 10);
         assert!(truncated);
         // Dokladnie limit = nie przyciety
-        assert_eq!(query_text(Some("ż".repeat(10)), 10).1, false);
+        assert!(!query_text(Some("ż".repeat(10)), 10).1);
     }
 
     #[test]

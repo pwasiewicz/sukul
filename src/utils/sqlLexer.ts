@@ -406,3 +406,31 @@ export function guessSourceTables(sql: string, engine: DatabaseEngine | undefine
   if (resultCount === 1) return [guessSourceTable(sql, engine)];
   return Array(resultCount).fill(null);
 }
+
+/** Pierwsze slowa wsadu, ktory moze tylko czytac. */
+const READ_STARTS = new Set(["SELECT", "WITH", "DECLARE", "SET", "IF", "WHILE", "BEGIN", "USE", "PRINT"]);
+/** Slowa, po ktorych wsad moze cos zmienic (INTO = SELECT ... INTO). */
+const WRITE_WORDS = new Set([
+  "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "INTO", "EXEC", "EXECUTE", "CREATE", "ALTER", "DROP",
+  "GRANT", "REVOKE", "DENY", "BACKUP", "RESTORE", "KILL", "DBCC", "BULK", "RECONFIGURE", "SHUTDOWN",
+  "WRITETEXT", "UPDATETEXT", "RECEIVE", "SEND",
+]);
+
+/**
+ * Czy wykonanie `text` moze zmienic dane albo serwer. Ostroznie: nieznany poczatek (np. sama
+ * nazwa procedury) = tak. Stringi, komentarze i nazwy w cudzyslowach sie nie licza.
+ */
+export function mayModifyData(text: string, engine: DatabaseEngine | undefined): boolean {
+  let first = true;
+  for (const t of lexSql(text, engine)) {
+    if (!isSignificant(t)) continue;
+    const token = text.slice(t.start, t.end).toUpperCase();
+    if (first) {
+      if (token === "(" || token === ";") continue;
+      if (!READ_STARTS.has(token)) return true;
+      first = false;
+    }
+    if (t.type === "word" && WRITE_WORDS.has(token)) return true;
+  }
+  return false;
+}

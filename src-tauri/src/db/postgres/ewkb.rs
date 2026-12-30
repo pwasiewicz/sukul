@@ -117,7 +117,7 @@ impl<'a> EwkbReader<'a> {
                 }
                 format!("POLYGON{}({})", dim_suffix, rings.join(", "))
             }
-            4 | 5 | 6 | 7 => {
+            4..=7 => {
                 let type_name = match geom_type {
                     4 => "MULTIPOINT",
                     5 => "MULTILINESTRING",

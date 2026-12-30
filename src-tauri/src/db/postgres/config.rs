@@ -114,7 +114,7 @@ pub(crate) fn kv_get(pairs: &[(String, String)], key: &str) -> Option<String> {
 /// Semantyka `sslmode` jak w libpq:
 /// - `disable` - bez TLS
 /// - `allow`/`prefer` (domyslnie) - TLS jesli serwer obsluguje, bez weryfikacji certyfikatu
-/// - `require` - TLS wymagany, bez weryfikacji certyfikatu
+/// - `require` - TLS wymagany, bez weryfikacji certyfikatu; z `sslrootcert` jak `verify-ca`
 /// - `verify-ca` - TLS + weryfikacja lancucha (bez nazwy hosta)
 /// - `verify-full` - TLS + weryfikacja lancucha i nazwy hosta
 ///
@@ -128,21 +128,7 @@ pub(super) fn parse_pg_config(connection_string: &str) -> Result<(tokio_postgres
         code: None,
     })?;
 
-    // .NET (Npgsql) uzywa `VerifyFull`/`VerifyCA`, libpq `verify-full`/`verify-ca`
-    let mode = sslmode.as_deref().map(|m| m.to_ascii_lowercase().replace(['-', '_'], ""));
-    let (ssl_mode, verify_chain, verify_host) = match mode.as_deref() {
-        None | Some("prefer") | Some("allow") => (SslMode::Prefer, false, false),
-        Some("disable") => (SslMode::Disable, false, false),
-        Some("require") => (SslMode::Require, false, false),
-        Some("verifyca") => (SslMode::Require, true, false),
-        Some("verifyfull") => (SslMode::Require, true, true),
-        Some(other) => {
-            return Err(DbError::from(format!(
-                "Invalid sslmode '{}' (expected disable, allow, prefer, require, verify-ca, verify-full)",
-                other
-            )))
-        }
-    };
+    let (ssl_mode, verify_chain, verify_host) = tls_policy(sslmode.as_deref(), sslrootcert.is_some())?;
     config.ssl_mode(ssl_mode);
 
     let mut builder = native_tls::TlsConnector::builder();
@@ -161,6 +147,26 @@ pub(super) fn parse_pg_config(connection_string: &str) -> Result<(tokio_postgres
         .map_err(|e| DbError::from(format!("Failed to initialize TLS: {}", e)))?;
 
     Ok((config, MakeTlsConnector::new(connector)))
+}
+
+/// `sslmode` → (tryb, weryfikacja lancucha, weryfikacja nazwy hosta).
+fn tls_policy(sslmode: Option<&str>, has_root_cert: bool) -> Result<(SslMode, bool, bool), DbError> {
+    // .NET (Npgsql) uzywa `VerifyFull`/`VerifyCA`, libpq `verify-full`/`verify-ca`
+    let mode = sslmode.map(|m| m.to_ascii_lowercase().replace(['-', '_'], ""));
+    Ok(match mode.as_deref() {
+        None | Some("prefer") | Some("allow") => (SslMode::Prefer, false, false),
+        Some("disable") => (SslMode::Disable, false, false),
+        // Jak libpq: podane CA przy `require` ma byc uzyte do weryfikacji, nie pominiete po cichu
+        Some("require") => (SslMode::Require, has_root_cert, false),
+        Some("verifyca") => (SslMode::Require, true, false),
+        Some("verifyfull") => (SslMode::Require, true, true),
+        Some(other) => {
+            return Err(DbError::from(format!(
+                "Invalid sslmode '{}' (expected disable, allow, prefer, require, verify-ca, verify-full)",
+                other
+            )))
+        }
+    })
 }
 
 /// Wycina `sslmode`/`sslrootcert` z connection stringa - tokio-postgres nie zna
@@ -205,4 +211,18 @@ fn extract_tls_params(cs: &str) -> (String, Option<String>, Option<String>) {
         }
     }
     (re.replace_all(cs, "").trim().to_string(), sslmode, sslrootcert)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_with_root_cert_verifies_chain() {
+        assert_eq!(tls_policy(Some("require"), false).unwrap(), (SslMode::Require, false, false));
+        assert_eq!(tls_policy(Some("require"), true).unwrap(), (SslMode::Require, true, false));
+        assert_eq!(tls_policy(Some("VerifyFull"), false).unwrap(), (SslMode::Require, true, true));
+        assert_eq!(tls_policy(None, true).unwrap(), (SslMode::Prefer, false, false));
+        assert!(tls_policy(Some("bogus"), false).is_err());
+    }
 }

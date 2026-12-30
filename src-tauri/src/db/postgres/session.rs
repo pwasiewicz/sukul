@@ -1,6 +1,7 @@
 //! Sesja karty: dedykowane polaczenie, bufor NOTICE, stan transakcji.
 
 use futures_util::StreamExt;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_postgres::{AsyncMessage, Client};
@@ -8,7 +9,7 @@ use tokio_postgres::{AsyncMessage, Client};
 use super::errors::{map_query_error, pg_message};
 use super::statements::reports_row_count;
 use super::PostgresBackend;
-use crate::db::types::{rows_affected_text, DbError, MessageKind, QueryMessage, QueryResult, TxStatus};
+use crate::db::types::{rows_affected_text, DbError, EndTransactionResult, MessageKind, QueryMessage, QueryResult, TxStatus};
 
 /// Dedykowane polaczenie jednej karty edytora. Dzieki temu `SET`, tabele tymczasowe
 /// i otwarte transakcje zyja miedzy kolejnymi uruchomieniami w tej samej karcie
@@ -46,10 +47,11 @@ impl PostgresBackend {
     /// polaczenie = nowa sesja (stara jest zamykana).
     pub(super) async fn session_for(&self, query_id: &str, database: Option<&str>) -> Result<Arc<Session>, DbError> {
         let wanted = database.map(str::to_string);
-        let mut sessions = self.sessions.lock().await;
-        if let Some(existing) = sessions.get(query_id) {
+        // Laczenie bez blokady `sessions` - wolny serwer w jednej karcie nie wstrzymuje innych
+        let existing = self.sessions.lock().await.get(query_id).cloned();
+        if let Some(existing) = existing {
             if existing.database == wanted && !existing.client.is_closed() {
-                return Ok(existing.clone());
+                return Ok(existing);
             }
             // Nowa sesja zamknelaby stara, a z nia otwarta transakcje — bez pytania nie wolno
             // (status z ReadyForQuery — po kazdym uruchomieniu zsynchronizowany, patrz `Session::tx_status`)
@@ -63,14 +65,15 @@ impl PostgresBackend {
             }
         }
 
+        let ticket = self.begin_connecting(query_id);
         let mut config = self.base_config.clone();
         if let Some(db) = database {
             config.dbname(db);
         }
-        let (client, mut connection) = config
-            .connect(self.tls.clone())
-            .await
-            .map_err(map_query_error)?;
+        let (client, mut connection) = config.connect(self.tls.clone()).await.map_err(|e| {
+            self.finish_connecting(query_id, &ticket);
+            map_query_error(e)
+        })?;
         // Zamiast `connection.await` (ten po cichu gubi NOTICE): komunikaty asynchroniczne do bufora.
         // Polaczenie czyta odpowiedz po kolei, wiec NOTICE instrukcji jest w buforze, zanim klient
         // dostanie jej CommandComplete.
@@ -100,8 +103,79 @@ impl PostgresBackend {
             exec_lock: Mutex::new(()),
             notices,
         });
+        let mut sessions = self.sessions.lock().await;
+        // Sprawdzane pod blokada `sessions`: pozniejsze `close_tab_session` usunie juz wpis
+        if !self.finish_connecting(query_id, &ticket) {
+            return Err(DbError::from("The tab was closed while connecting".to_string()));
+        }
         sessions.insert(query_id.to_string(), session.clone());
         Ok(session)
+    }
+
+    fn begin_connecting(&self, query_id: &str) -> Arc<()> {
+        let ticket = Arc::new(());
+        self.connecting_map().insert(query_id.to_string(), ticket.clone());
+        ticket
+    }
+
+    /// true = karta nadal czeka na to polaczenie.
+    fn finish_connecting(&self, query_id: &str, ticket: &Arc<()>) -> bool {
+        let mut map = self.connecting_map();
+        let current = map.get(query_id).is_some_and(|t| Arc::ptr_eq(t, ticket));
+        if current {
+            map.remove(query_id);
+        }
+        current
+    }
+
+    /// Porzuca laczenie karty (`None` = wszystkich): gotowe polaczenie zostanie zamkniete.
+    pub(super) fn cancel_connecting(&self, query_id: Option<&str>) {
+        let mut map = self.connecting_map();
+        match query_id {
+            Some(id) => drop(map.remove(id)),
+            None => map.clear(),
+        }
+    }
+
+    fn connecting_map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<()>>> {
+        self.connecting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) async fn close_tab_session(&self, query_id: &str) {
+        self.cancel_connecting(Some(query_id));
+        self.sessions.lock().await.remove(query_id);
+    }
+
+    pub(super) async fn end_tab_transaction(&self, query_id: &str, commit: bool) -> Result<EndTransactionResult, DbError> {
+        let session = self.sessions.lock().await.get(query_id).cloned();
+        let Some(session) = session.filter(|s| !s.client.is_closed()) else {
+            return Ok(EndTransactionResult::no_transaction());
+        };
+        let _exec = session.exec_lock.lock().await;
+        if let Some(early) = EndTransactionResult::precheck(session.tx_status(false).await, commit) {
+            return Ok(early);
+        }
+        let result = session
+            .client
+            .simple_query(if commit { "COMMIT" } else { "ROLLBACK" })
+            .await;
+        // "there is no transaction in progress" itp. nie nalezy do nastepnego uruchomienia
+        session.drain_notices();
+        let error = match result {
+            Ok(_) => None,
+            Err(e) if e.as_db_error().is_some() => Some(map_query_error(e)),
+            Err(e) => return Err(map_query_error(e)),
+        };
+        // Po COMMIT/ROLLBACK serwer i tak konczy transakcje (takze przy bledzie COMMIT)
+        let status = session.tx_status(error.is_some()).await.unwrap_or(TxStatus::Idle);
+        Ok(EndTransactionResult::finished(status, error))
+    }
+
+    pub(super) async fn tab_transaction_status(&self, query_id: &str) -> Option<TxStatus> {
+        let session = self.sessions.lock().await.get(query_id).cloned();
+        let Some(session) = session else { return Some(TxStatus::Idle) };
+        let _exec = session.exec_lock.lock().await;
+        session.tx_status(false).await
     }
 }
 
@@ -184,6 +258,50 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use crate::db::postgres::PostgresBackend;
+    use crate::db::DatabaseBackend;
+    use std::sync::Arc;
+
+    /// Serwer, ktory przyjmuje TCP i nigdy nie odpowiada; pula bez polaczen.
+    async fn backend_with_silent_server() -> (Arc<PostgresBackend>, tokio::net::TcpListener) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cs = format!(
+            "host=127.0.0.1 port={} user=u dbname=d sslmode=disable",
+            listener.local_addr().unwrap().port()
+        );
+        (Arc::new(PostgresBackend::for_tests(&cs)), listener)
+    }
+
+    /// Laczenie jednej karty nie blokuje innych, a karta zamknieta w trakcie nie zostawia sesji.
+    #[tokio::test]
+    async fn connecting_tab_does_not_block_others() {
+        let (b, listener) = backend_with_silent_server().await;
+        let b2 = b.clone();
+        let pending = tokio::spawn(async move { b2.session_for("a", None).await.map(|_| ()) });
+        let (socket, _) = listener.accept().await.unwrap();
+
+        let other = tokio::time::timeout(std::time::Duration::from_secs(1), b.close_session("b")).await;
+        assert!(other.is_ok(), "sessions lock must not be held while connecting");
+
+        b.close_session("a").await;
+        assert!(b.connecting.lock().unwrap().is_empty());
+        drop(socket);
+        assert!(pending.await.unwrap().is_err());
+        assert!(b.sessions.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_connect_ticket_is_rejected() {
+        let (b, _listener) = backend_with_silent_server().await;
+        let old = b.begin_connecting("a");
+        let new = b.begin_connecting("a");
+        assert!(!b.finish_connecting("a", &old));
+        assert!(b.finish_connecting("a", &new));
+        let closed = b.begin_connecting("a");
+        b.cancel_connecting(Some("a"));
+        assert!(!b.finish_connecting("a", &closed));
+    }
+
     /// Latka tokio-postgres (vendor/tokio-postgres): status transakcji z ReadyForQuery.
     /// Atrapa serwera na `duplex` — startup, potem odpowiedzi z podanym statusem.
     #[tokio::test]
@@ -213,7 +331,7 @@ mod tests {
             out.extend(msg(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
             out.extend(msg(b'Z', b"I"));
             server.write_all(&out).await.unwrap();
-            for status in [b'T', b'E', b'I'] {
+            for status in *b"TEI" {
                 read_frontend(&mut server, true).await; // Query
                 let mut out = msg(b'I', b""); // EmptyQueryResponse
                 out.extend(msg(b'Z', &[status]));

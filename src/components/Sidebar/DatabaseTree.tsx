@@ -28,7 +28,6 @@ const FILTER_DEBOUNCE_MS = 150;
 interface DatabaseTreeProps {
   workspace: Workspace;
   activeConnections: Map<string, string>;
-  activeConnectionId: string | null;
   selectedWorkspaceId: string | null;
   onSelectedChange: (id: string | null) => void;
   onConnect: (workspaceId: string) => void;
@@ -310,172 +309,118 @@ export const DatabaseTree = memo(function DatabaseTree({
     [onSelectedChange, onToggleFolder, loadChildren, dragRef, setOpenNodes]
   );
 
-  // Context menu actions
-  const menuAction = useCallback(
-    (action: string) => async (e: React.MouseEvent) => {
-      e.stopPropagation();
-      const node = contextMenu?.node;
-      setContextMenu(null);
+  const importFromDbeaver = useCallback(
+    async (targetFolderId: string | null) => {
+      try {
+        const path = await open({
+          title: "Select DBeaver data-sources.json",
+          filters: [{ name: "JSON", extensions: ["json"] }],
+          multiple: false,
+        });
+        if (!path) return;
 
-      if (handleSecurityAction(action, node)) return;
-
-      if (action.startsWith("child:")) {
-        if (node) openChildScript(node, action.slice("child:".length) as ChildScriptAction);
-        return;
-      }
-
-      if (action.startsWith("script:")) {
-        if (node) openObjectScript(node, action.slice("script:".length) as ScriptAction);
-        return;
-      }
-
-      switch (action) {
-        case "new-folder": {
-          const name = window.prompt("Folder name:");
-          if (!name) return;
-          const parentId = node?.type === "folder" ? node.meta!.workspaceId! : null;
-          onAddFolder(name, parentId);
-          break;
+        const configs = await run("importDbeaver", () => importDbeaver(path));
+        if (configs.length === 0) {
+          showToast("No supported connections found in DBeaver config", "warning", 3000);
+          return;
         }
-        case "new-connection": {
-          const targetId = node?.type === "folder" ? node.meta!.workspaceId! : null;
-          onNewConnection(targetId);
-          break;
-        }
-        case "rename": {
-          if (node) startRename(node);
-          break;
-        }
-        case "delete": {
-          if (!node?.meta?.workspaceId) return;
-          const label =
-            node.type === "folder" ? "folder i cala zawartosc" : "polaczenie";
-          const confirmed = await ask(`Usunac ${label}?`, {
-            title: "Potwierdzenie",
-            kind: "warning",
-          });
-          if (!confirmed) return;
-          onDeleteItem(node.meta.workspaceId);
-          break;
-        }
-        case "edit-connection": {
-          if (node?.meta?.workspaceId) onEditConnection(node.meta.workspaceId);
-          break;
-        }
-        case "connect": {
-          if (node?.meta?.workspaceId) onConnect(node.meta.workspaceId);
-          break;
-        }
-        case "disconnect": {
-          if (node?.meta?.workspaceId) onDisconnect(node.meta.workspaceId);
-          break;
-        }
-        case "new-query": {
-          if (node?.meta?.workspaceId) {
-            onNewQuery(node.meta.workspaceId, node.meta.database);
-          }
-          break;
-        }
-        case "copy-name": {
-          if (!node?.name) return;
-          try {
-            await navigator.clipboard.writeText(node.name);
-            showToast("Copied to clipboard!", "success", 2000);
-          } catch (e) {
-            const err = normalizeError(e, "Failed to copy database name");
-            showToast(formatError(err), "error", 3500);
-          }
-          break;
-        }
-        case "select-top": {
-          if (node) selectFromTable(node, 1000, true);
-          break;
-        }
-        case "script-routine": {
-          if (node) openRoutineDefinition(node);
-          break;
-        }
-        case "refresh": {
-          if (!node) break;
-          // Odswiezenie uniewaznia tez cache podpowiedzi edytora (serwer: z lista baz)
-          const connId = node.meta?.connectionId;
-          if (connId) {
-            if (node.type === "server") invalidateSchemaCache(connId);
-            else if (node.meta?.database) invalidateSchemaCache(connId, node.meta.database);
-          }
-          loadChildren(node);
-          break;
-        }
-        case "drop-database": {
-          if (node?.meta?.connectionId && node.meta.database) openDrop(node);
-          break;
-        }
-        case "restore-database": {
-          if (node) openRestore(node);
-          break;
-        }
-        case "activity-monitor": {
-          if (node) openActivityMonitor(node);
-          break;
-        }
-        case "backup-database": {
-          if (node) openBackup(node);
-          break;
-        }
-        case "import-dbeaver": {
-          const targetId = node?.type === "folder" ? node.meta!.workspaceId! : null;
-          try {
-            const filePath = await open({
-              title: "Select DBeaver data-sources.json",
-              filters: [{ name: "JSON", extensions: ["json"] }],
-            });
-            if (!filePath) return;
-            const selected = Array.isArray(filePath) ? filePath[0] : filePath;
-            if (!selected) return;
-            const path = typeof selected === "string" ? selected : (selected as { path: string }).path;
-            if (!path) return;
-
-            const configs = await run("importDbeaver", () => importDbeaver(path));
-            if (!configs || configs.length === 0) {
-              showToast("No supported connections found in DBeaver config", "warning", 3000);
-              return;
-            }
-            for (const config of configs) {
-              onSaveConnection(config, targetId);
-            }
-            showToast(`Imported ${configs.length} connection${configs.length > 1 ? "s" : ""}`, "success", 3000);
-          } catch (e) {
-            // handled by useTauriCommand
-          }
-          break;
-        }
+        for (const config of configs) onSaveConnection(config, targetFolderId);
+        showToast(`Imported ${configs.length} connection${configs.length > 1 ? "s" : ""}`, "success", 3000);
+      } catch {
+        // toast z useTauriCommand
       }
     },
-    [
-      contextMenu,
-      onAddFolder,
-      onNewConnection,
-      startRename,
-      onDeleteItem,
-      onConnect,
-      onDisconnect,
-      onNewQuery,
-      onEditConnection,
-      selectFromTable,
-      loadChildren,
-      onSaveConnection,
-      openChildScript,
-      openObjectScript,
-      openRoutineDefinition,
-      handleSecurityAction,
-      openDrop,
-      openRestore,
-      openBackup,
-      openActivityMonitor,
-      run,
-      showToast,
-    ]
+    [run, showToast, onSaveConnection]
   );
+
+  const deleteWorkspaceItem = useCallback(
+    async (node: DbTreeNode) => {
+      const id = node.meta?.workspaceId;
+      if (!id) return;
+      const what = node.type === "folder" ? `folder "${node.name}" and everything in it` : `connection "${node.name}"`;
+      if (await ask(`Delete ${what}?`, { title: "Delete", kind: "warning" })) onDeleteItem(id);
+    },
+    [onDeleteItem]
+  );
+
+  const copyName = useCallback(
+    async (node: DbTreeNode) => {
+      if (!node.name) return;
+      try {
+        await navigator.clipboard.writeText(node.name);
+        showToast("Copied to clipboard!", "success", 2000);
+      } catch (e) {
+        showToast(formatError(normalizeError(e, "Failed to copy name")), "error", 3500);
+      }
+    },
+    [showToast]
+  );
+
+  const refreshNode = useCallback(
+    (node: DbTreeNode) => {
+      // Odswiezenie uniewaznia tez cache podpowiedzi edytora (serwer: z lista baz)
+      const connId = node.meta?.connectionId;
+      if (connId) {
+        if (node.type === "server") invalidateSchemaCache(connId);
+        else if (node.meta?.database) invalidateSchemaCache(connId, node.meta.database);
+      }
+      void loadChildren(node);
+    },
+    [loadChildren]
+  );
+
+  // Akcje menu PPM: na pustym miejscu drzewa / folderze i na wezle. Budowane przy kliknieciu
+  const runRootAction = (action: string, folderId: string | null): boolean => {
+    switch (action) {
+      case "new-folder": {
+        const name = window.prompt("Folder name:");
+        if (name) onAddFolder(name, folderId);
+        return true;
+      }
+      case "new-connection":
+        onNewConnection(folderId);
+        return true;
+      case "import-dbeaver":
+        void importFromDbeaver(folderId);
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  const runNodeAction = (action: string, node: DbTreeNode) => {
+    const workspaceId = node.meta?.workspaceId;
+    const actions: Record<string, () => unknown> = {
+      rename: () => startRename(node),
+      delete: () => deleteWorkspaceItem(node),
+      "edit-connection": () => workspaceId && onEditConnection(workspaceId),
+      connect: () => workspaceId && onConnect(workspaceId),
+      disconnect: () => workspaceId && onDisconnect(workspaceId),
+      "new-query": () => workspaceId && onNewQuery(workspaceId, node.meta?.database),
+      "copy-name": () => copyName(node),
+      "select-top": () => selectFromTable(node, 1000, true),
+      "script-routine": () => openRoutineDefinition(node),
+      refresh: () => refreshNode(node),
+      "drop-database": () => node.meta?.connectionId && node.meta.database && openDrop(node),
+      "restore-database": () => openRestore(node),
+      "backup-database": () => openBackup(node),
+      "activity-monitor": () => openActivityMonitor(node),
+    };
+    actions[action]?.();
+  };
+
+  const menuAction = (action: string) => (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const node = contextMenu?.node;
+    setContextMenu(null);
+
+    if (handleSecurityAction(action, node)) return;
+    if (runRootAction(action, node?.type === "folder" ? node.meta!.workspaceId! : null)) return;
+    if (!node) return;
+    if (action.startsWith("child:")) void openChildScript(node, action.slice("child:".length) as ChildScriptAction);
+    else if (action.startsWith("script:")) void openObjectScript(node, action.slice("script:".length) as ScriptAction);
+    else runNodeAction(action, node);
+  };
 
   const activeRow = useMemo(
     () => (activeNodeId ? rows.find((r) => r.node.id === activeNodeId)?.node : undefined),
