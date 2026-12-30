@@ -56,132 +56,168 @@ fn first_keyword(stmt: &str) -> String {
         .to_ascii_uppercase()
 }
 
-/// Split SQL text into individual statements on semicolons,
-/// respecting single-quoted strings, double-quoted identifiers,
-/// dollar-quoted strings ($$...$$, $tag$...$tag$), line comments (--),
-/// and block comments (/* */).
-pub(super) fn split_sql_statements(sql: &str) -> Vec<&str> {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut splits = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
+/// Znak identyfikatora PG. Bajty >= 0x80 (UTF-8) serwer tez traktuje jak litery.
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
 
-    while i < len {
-        match bytes[i] {
-            b'\'' => {
-                // Single-quoted string: skip to closing '.
-                // E'...' (escape string) dodatkowo pozwala na \' wewnatrz.
-                let is_escape_string = i > 0
-                    && matches!(bytes[i - 1], b'E' | b'e')
-                    && (i < 2 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
-                i += 1;
-                while i < len {
-                    if is_escape_string && bytes[i] == b'\\' {
-                        i += 2;
-                    } else if bytes[i] == b'\'' {
-                        i += 1;
-                        if i < len && bytes[i] == b'\'' {
-                            i += 1; // escaped ''
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'"' => {
-                // Double-quoted identifier: skip to closing "
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        if i < len && bytes[i] == b'"' {
-                            i += 1; // escaped ""
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'$' => {
-                // Dollar-quoted string: find the tag ($$ or $tag$)
-                let tag_start = i;
-                i += 1;
-                let in_identifier = tag_start > 0
-                    && (bytes[tag_start - 1].is_ascii_alphanumeric() || bytes[tag_start - 1] == b'_');
-                if in_identifier || (i < len && bytes[i].is_ascii_digit()) {
-                    continue; // `a$b` albo `$1` - nie dollar quote
-                }
-                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                if i < len && bytes[i] == b'$' {
-                    let tag = &sql[tag_start..=i];
-                    i += 1;
-                    // Find closing tag
-                    match sql[i..].find(tag) {
-                        Some(pos) => i += pos + tag.len(),
-                        // Unterminated dollar quote: reszta to jeden statement
-                        None => i = len,
-                    }
-                }
-                // else: just a $ sign, continue
-            }
-            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
-                // Line comment: skip to end of line
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                // Block comment: skip to */  (supports nesting)
-                i += 2;
-                let mut depth = 1;
-                while i + 1 < len && depth > 0 {
-                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b';' => {
-                splits.push(&sql[start..i]);
-                i += 1;
-                start = i;
-            }
-            _ => {
-                i += 1;
-            }
+fn is_ident_byte(b: u8) -> bool {
+    is_ident_start(b) || b.is_ascii_digit() || b == b'$'
+}
+
+/// Koniec ciagu bajtow spelniajacych `pred`, od `from`.
+fn scan_while(bytes: &[u8], from: usize, pred: impl Fn(u8) -> bool) -> usize {
+    bytes[from..].iter().position(|&b| !pred(b)).map_or(bytes.len(), |n| from + n)
+}
+
+/// Koniec napisu otwartego cudzyslowem na `open` (podwojony cudzyslow = znak w srodku).
+fn quoted_end(bytes: &[u8], open: usize, backslash: bool) -> usize {
+    let quote = bytes[open];
+    let mut i = open + 1;
+    while i < bytes.len() {
+        if backslash && bytes[i] == b'\\' {
+            i += 2;
+        } else if bytes[i] != quote {
+            i += 1;
+        } else if bytes.get(i + 1) == Some(&quote) {
+            i += 2;
+        } else {
+            return i + 1;
         }
     }
+    bytes.len()
+}
 
-    // Last segment (after last semicolon or entire string if no semicolons)
-    let last = &sql[start..];
-    if !last.trim().is_empty() {
-        splits.push(last);
+/// Koniec komentarza blokowego (PG pozwala zagniezdzac); niedomkniety siega konca tekstu.
+fn block_comment_end(bytes: &[u8], open: usize) -> usize {
+    let mut i = open + 2;
+    let mut depth = 1;
+    while i < bytes.len() && depth > 0 {
+        if bytes[i..].starts_with(b"/*") {
+            depth += 1;
+            i += 2;
+        } else if bytes[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Koniec tokenu od `$`: `$tag$ ... $tag$` (niedomkniety = do konca tekstu) albo `$1`.
+fn dollar_end(sql: &str, open: usize) -> usize {
+    let bytes = sql.as_bytes();
+    let mut i = open + 1;
+    if i < bytes.len() && is_ident_start(bytes[i]) {
+        i = scan_while(bytes, i, |b| is_ident_byte(b) && b != b'$');
+    }
+    if bytes.get(i) == Some(&b'$') {
+        let tag = &sql[open..=i];
+        return sql[i + 1..].find(tag).map_or(sql.len(), |pos| i + 1 + pos + tag.len());
+    }
+    scan_while(bytes, open + 1, |b| b.is_ascii_digit())
+}
+
+/// Dzieli skrypt na instrukcje po `;` poza napisami, identyfikatorami w cudzyslowie, `$$`,
+/// komentarzami i cialem `BEGIN ATOMIC ... END` (funkcje SQL od PG 14). Instrukcja zaczyna sie
+/// od pierwszego tokenu (takze komentarza nad nia), a konczy na ostatnim tokenie kodu;
+/// fragmenty puste i z samych komentarzy sa pomijane.
+///
+/// Edytor dzieli ten sam tekst w `src/utils/sqlLexer.ts` (`splitStatements`) i oba podzialy musza
+/// byc identyczne — pilnuje tego wspolny zestaw `test-fixtures/pg-statement-split.json`.
+pub(super) fn split_sql_statements(sql: &str) -> Vec<&str> {
+    let bytes = sql.as_bytes();
+    let mut statements = Vec::new();
+    let mut first: Option<usize> = None; // poczatek biezacej instrukcji
+    let mut code_end: Option<usize> = None; // koniec ostatniego tokenu kodu
+    let mut atomic_depth = 0usize; // BEGIN ATOMIC i CASE wewnatrz niego
+    let mut after_begin = false; // poprzedni token kodu to BEGIN
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let start = i;
+        let b = bytes[i];
+        if matches!(b, b' ' | 9..=13) {
+            i += 1;
+            continue;
+        }
+        if b == b';' && atomic_depth == 0 {
+            if let (Some(from), Some(to)) = (first, code_end) {
+                statements.push(&sql[from..to]);
+            }
+            first = None;
+            code_end = None;
+            after_begin = false;
+            i += 1;
+            continue;
+        }
+        first.get_or_insert(start);
+        if bytes[i..].starts_with(b"--") {
+            i = scan_while(bytes, i, |b| b != b'\n');
+            continue;
+        }
+        if bytes[i..].starts_with(b"/*") {
+            i = block_comment_end(bytes, i);
+            continue;
+        }
+
+        let mut is_begin = false;
+        i = match b {
+            b'\'' | b'"' => quoted_end(bytes, i, false),
+            b'$' => dollar_end(sql, i),
+            b'0'..=b'9' => scan_while(bytes, i, |b| is_ident_byte(b) || b == b'.'),
+            _ if is_ident_start(b) => {
+                let end = scan_while(bytes, i, is_ident_byte);
+                let word = &sql[start..end];
+                if word.eq_ignore_ascii_case("E") && bytes.get(end) == Some(&b'\'') {
+                    quoted_end(bytes, end, true) // E'..' — backslash escapuje
+                } else {
+                    if word.eq_ignore_ascii_case("BEGIN") {
+                        is_begin = true;
+                    } else if word.eq_ignore_ascii_case("ATOMIC") && after_begin
+                        || word.eq_ignore_ascii_case("CASE") && atomic_depth > 0
+                    {
+                        atomic_depth += 1;
+                    } else if word.eq_ignore_ascii_case("END") {
+                        atomic_depth = atomic_depth.saturating_sub(1);
+                    }
+                    end
+                }
+            }
+            _ => i + 1,
+        };
+        after_begin = is_begin;
+        code_end = Some(i);
     }
 
-    // If no splits found but input is non-empty, return the whole input
-    if splits.is_empty() && !sql.trim().is_empty() {
-        splits.push(sql);
+    if let (Some(from), Some(to)) = (first, code_end) {
+        statements.push(&sql[from..to]);
     }
-
-    splits
+    statements
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Te same przypadki sprawdza Vitest (`src/utils/sqlLexer.test.ts`) dla podzialu w edytorze.
+    #[test]
+    fn split_matches_shared_fixture() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            sql: String,
+            statements: Vec<String>,
+        }
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("../../../../test-fixtures/pg-statement-split.json")).unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            assert_eq!(split_sql_statements(&case.sql), case.statements, "{}", case.name);
+        }
+    }
 
     #[test]
     fn returns_no_rows_only_for_statements_without_result() {

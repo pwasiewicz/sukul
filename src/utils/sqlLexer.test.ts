@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import pgSplitCases from "../../test-fixtures/pg-statement-split.json";
 import type { DatabaseEngine } from "../types/database";
 import {
   findParams,
@@ -78,6 +79,13 @@ describe("lexSql", () => {
     expect(tokens("a\n  go 3  \nb", "mssql")).toEqual([["word", "a"], ["delim", "go 3  "], ["word", "b"]]);
     expect(tokens("select go from t", "mssql").map(([t]) => t)).not.toContain("delim");
     expect(tokens("a\nGO\nb", "postgres").map(([t]) => t)).not.toContain("delim");
+  });
+});
+
+// Te same przypadki sprawdza `cargo test` dla podzialu w backendzie (`db/postgres/statements.rs`)
+describe("splitStatements matches the PostgreSQL backend", () => {
+  it.each(pgSplitCases)("$name", ({ sql, statements }) => {
+    expect(split(sql, "postgres")).toEqual(statements);
   });
 });
 

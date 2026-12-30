@@ -27,6 +27,8 @@ const isLetter = (code: number) =>
   (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || code === 95 /* _ */ || code >= 0xc0;
 const isDigitCode = (code: number) => code >= 48 && code <= 57;
 const isWordStartCode = (code: number) => isLetter(code) || code === 64 /* @ */ || code === 35 /* # */;
+/** Tag dollar-quote PG od `lastIndex` (`$$`, `$fn$`); litery spoza ASCII dozwolone jak w identyfikatorach. */
+const DOLLAR_TAG = /\$(?:[A-Za-z_\x80-\uffff][\w\x80-\uffff]*)?\$/y;
 const isWordCode = (code: number) => isWordStartCode(code) || isDigitCode(code) || code === 36 /* $ */;
 const isSpaceCode = (code: number) => code === 32 || (code >= 9 && code <= 13);
 const isWordChar = (c: string) => c !== "" && isWordCode(c.charCodeAt(0));
@@ -49,6 +51,9 @@ export function lexSql(text: string, engine: DatabaseEngine | undefined): Token[
   const mysql = engine === "mysql";
   const mssql = engine === "mssql";
   const pg = engine === "postgres" || engine === undefined;
+  // W PG `@` i `#` to operatory (`@@`, `#>>`), nie czesc nazwy jak @zmienna / #tmp
+  const isAtOrHash = (code: number) => code === 64 || code === 35;
+  const strictPg = engine === "postgres";
   let delimiter = ";"; // MySQL: zmieniany przez DELIMITER
   let i = 0;
 
@@ -106,8 +111,8 @@ export function lexSql(text: string, engine: DatabaseEngine | undefined): Token[
       continue;
     }
 
-    // Stringi z prefiksem: N'..' E'..' X'..' B'..'
-    if (STRING_PREFIXES.has(c) && text[i + 1] === "'" && (i === 0 || !isWordChar(text[i - 1]))) {
+    // Stringi z prefiksem: N'..' E'..' X'..' B'..' (slowa sa czytane w calosci, wiec to poczatek tokenu)
+    if (STRING_PREFIXES.has(c) && text[i + 1] === "'") {
       const backslash = mysql || ((c === "E" || c === "e") && pg);
       push("string", start, readQuoted(i + 1, "'", backslash));
       continue;
@@ -128,7 +133,8 @@ export function lexSql(text: string, engine: DatabaseEngine | undefined): Token[
 
     // PG: $tag$ ... $tag$ (dollar quoting); $1 = parametr pozycyjny
     if (c === "$" && pg) {
-      const m = /^\$([A-Za-z_][\w]*)?\$/.exec(text.slice(i, i + 64));
+      DOLLAR_TAG.lastIndex = i;
+      const m = DOLLAR_TAG.exec(text);
       if (m) {
         const tag = m[0];
         const close = text.indexOf(tag, i + tag.length);
@@ -143,14 +149,14 @@ export function lexSql(text: string, engine: DatabaseEngine | undefined): Token[
 
     if (isDigitCode(code) || (c === "." && isDigit(text[i + 1] ?? ""))) {
       let j = i + 1;
-      while (j < n && (isWordCode(text.charCodeAt(j)) || text.charCodeAt(j) === 46 /* . */)) j++;
+      while (j < n && (isWordCode(text.charCodeAt(j)) || text.charCodeAt(j) === 46 /* . */) && !(strictPg && isAtOrHash(text.charCodeAt(j)))) j++;
       push("number", start, j);
       continue;
     }
 
-    if (isWordStartCode(code)) {
+    if (isWordStartCode(code) && !(strictPg && isAtOrHash(code))) {
       let j = i + 1;
-      while (j < n && isWordCode(text.charCodeAt(j))) j++;
+      while (j < n && isWordCode(text.charCodeAt(j)) && !(strictPg && isAtOrHash(text.charCodeAt(j)))) j++;
       const word = text.slice(start, j);
       const upper = word.toUpperCase();
 
@@ -224,6 +230,9 @@ export interface SplitOptions {
 /**
  * Dzieli tekst na zapytania. Separatory: `;` (poza BEGIN..END / CASE..END), GO w osobnej linii (MSSQL),
  * DELIMITER (MySQL), opcjonalnie pusta linia. Zwraca tylko fragmenty zawierajace kod.
+ *
+ * PG: backend dzieli wyslany tekst jeszcze raz (`split_sql_statements` w `db/postgres/statements.rs`),
+ * wiec podzial po `;` musi byc identyczny — pilnuje tego `test-fixtures/pg-statement-split.json`.
  */
 export function splitStatements(
   text: string,
@@ -236,6 +245,9 @@ export function splitStatements(
   let lastCode = -1; // indeks ostatniego tokenu kodu
   let paren = 0;
   let block = 0;
+  // PG: `;` chroni tylko BEGIN ATOMIC ... END (cialo funkcji SQL); inne BEGIN to transakcja
+  const pg = engine === "postgres";
+  let atomic = false;
 
   const nextWord = (from: number): string | null => {
     for (let k = from; k < tokens.length; k++) {
@@ -262,6 +274,7 @@ export function splitStatements(
     lastCode = -1;
     paren = 0;
     block = 0;
+    atomic = false;
   };
 
   for (let k = 0; k < tokens.length; k++) {
@@ -293,10 +306,10 @@ export function splitStatements(
       const ch = text[t.start];
       if (ch === "(") paren++;
       else if (ch === ")") paren = Math.max(0, paren - 1);
-      else if (ch === ";" && block === 0) {
+      else if (ch === ";" && (pg ? !atomic : block === 0)) {
         lastCode = k - 1;
         while (lastCode >= first && !isSignificant(tokens[lastCode])) lastCode--;
-        if (lastCode < first) { first = -1; lastCode = -1; continue; } // samotny `;`
+        if (lastCode < first) { first = -1; lastCode = -1; paren = 0; block = 0; continue; } // samotny `;`
         close(k + 1, t.end, true);
       }
       continue;
@@ -307,10 +320,16 @@ export function splitStatements(
       if (w === "CASE") block++;
       else if (w === "BEGIN") {
         const nw = nextWord(k + 1);
-        if (nw !== null && nw !== ";" && !BEGIN_NOT_BLOCK.has(nw)) block++;
+        if (pg) {
+          if (nw === "ATOMIC") {
+            block = atomic ? block + 1 : 1;
+            atomic = true;
+          }
+        } else if (nw !== null && nw !== ";" && !BEGIN_NOT_BLOCK.has(nw)) block++;
       } else if (w === "END") {
         const nw = nextWord(k + 1);
-        if (!(nw && END_NOT_BLOCK.has(nw))) block = Math.max(0, block - 1);
+        if (pg || !(nw && END_NOT_BLOCK.has(nw))) block = Math.max(0, block - 1);
+        if (block === 0) atomic = false;
       }
     }
   }
