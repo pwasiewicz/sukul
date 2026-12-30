@@ -37,6 +37,13 @@ describe("buildConnectionString", () => {
     );
   });
 
+  it("writes the SQL Server command timeout only when it is a limit", () => {
+    expect(buildConnectionString("mssql", params("mssql", { commandTimeout: "120" }))).toContain(";Command Timeout=120;");
+    expect(buildConnectionString("mssql", params("mssql", { commandTimeout: "0" }))).not.toContain("Command Timeout");
+    expect(parseConnectionString("mssql", "Server=h;CommandTimeout=0")?.commandTimeout).toBe("");
+    expect(parseConnectionString("mssql", "Server=h;Command Timeout=90")?.commandTimeout).toBe("90");
+  });
+
   it("omits the account for SQL Server Windows authentication", () => {
     expect(buildConnectionString("mssql", params("mssql", { integrated: true, password: "x", trustCert: false }))).toBe(
       "Server=tcp:localhost,1433;Database=master;Integrated Security=true;"
@@ -121,6 +128,7 @@ describe("round trip build → parse", () => {
     ["postgres key=value", "postgres", { host: "db.local", user: "a user", password: `p a'ss"w=o\\rd`, database: "my db", ssl: "verify-ca", extra: [["application_name", "x y"]] }],
     ["postgres URL (';' in password)", "postgres", { user: "u", password: TRICKY, database: "d b", ssl: "require", extra: [["connect_timeout", "5"]] }],
     ["mssql", "mssql", { host: "srv", user: "do main\\u", password: TRICKY, database: "d;b", ssl: "false", extra: [["Application Name", "a;'b"]] }],
+    ["mssql command timeout", "mssql", { commandTimeout: "300" }],
     ["mssql integrated", "mssql", { user: "", password: "", integrated: true, trustCert: false }],
     ["mysql required", "mysql", { user: "u@x", password: TRICKY, database: "d b", ssl: "required", extra: [["pool_min", "1"]] }],
     ["mysql verify-ca", "mysql", { ssl: "verify-ca" }],

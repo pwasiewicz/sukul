@@ -1,10 +1,34 @@
 //! Connection string SQL Servera (ADO.NET albo key-value) → konfiguracja tiberius.
 
+use std::time::Duration;
 use tiberius::Config;
 
 use crate::db::types::DbError;
 
+/// `Command Timeout=<sekundy>` z connection stringa (tiberius pomija ten klucz).
+/// Brak albo 0 = bez limitu, jak w SSMS.
+pub(super) fn command_timeout(input: &str) -> Result<Option<Duration>, DbError> {
+    for pair in input.split(';') {
+        let Some((key, value)) = pair.split_once('=') else { continue };
+        let key: String = key.chars().filter(|c| !c.is_whitespace()).collect();
+        if !key.eq_ignore_ascii_case("commandtimeout") {
+            continue;
+        }
+        let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
+        let secs: u32 = value.parse().map_err(|_| {
+            DbError::from(format!(
+                "Invalid Command Timeout '{}': expected a number of seconds (0 = no limit)",
+                value
+            ))
+        })?;
+        return Ok((secs > 0).then(|| Duration::from_secs(secs.into())));
+    }
+    Ok(None)
+}
+
 pub(super) fn parse_mssql_config(input: &str) -> Result<Config, DbError> {
+    // Zla wartosc ma wyjsc przy laczeniu, nie dopiero przy pierwszym zapytaniu
+    command_timeout(input)?;
     // If it contains semicolons, it's ADO.NET format (tiberius native)
     if input.contains(';') {
         // Poza Windows tiberius (bez winauth/gssapi) po cichu zrobilby z tego logowanie SQL
@@ -68,6 +92,18 @@ fn uses_integrated_security(input: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_timeout_from_connection_string() {
+        let get = |s: &str| command_timeout(s).unwrap();
+        assert_eq!(get("Server=h;User Id=sa;Password=x;"), None);
+        assert_eq!(get("Server=h;Command Timeout=0;"), None);
+        assert_eq!(get("Server=h;Command Timeout=120;"), Some(Duration::from_secs(120)));
+        assert_eq!(get("Server=h;commandtimeout = '5'"), Some(Duration::from_secs(5)));
+        assert!(command_timeout("Server=h;Command Timeout=abc;").is_err());
+        assert!(parse_mssql_config("Server=h;User Id=sa;Password=x;Command Timeout=-1;").is_err());
+        assert!(parse_mssql_config("Server=h;User Id=sa;Password=x;Command Timeout=60;").is_ok());
+    }
 
     #[cfg(not(windows))]
     #[test]

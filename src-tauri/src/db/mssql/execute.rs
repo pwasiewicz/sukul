@@ -62,7 +62,7 @@ impl MssqlBackend {
                 log::info!("MSSQL: reconnecting session for tab '{}'", query_id);
             }
             *slot = None;
-            let mut client = self.fresh_client().await?;
+            let mut client = self.query_client().await?;
             let spid = client
                 .query("SELECT CAST(@@SPID AS smallint)", &[])
                 .await
@@ -165,6 +165,8 @@ impl MssqlBackend {
             Err(e) => {
                 // Polaczenie w nieznanym stanie (zerwane, KILL, blad protokolu)
                 session.needs_reconnect.store(true, Ordering::Relaxed);
+                // Zamkniecie od razu: po Command Timeout serwer dalej wykonuje zapytanie i trzyma blokady
+                *slot = None;
                 return Err(map_tiberius_error(e));
             }
         };
@@ -233,7 +235,7 @@ impl MssqlBackend {
         database: Option<&str>,
     ) -> Result<ExplainResult, DbError> {
         // Osobne polaczenie: STATISTICS XML nie moze zostac w sesji karty
-        let mut client = self.fresh_client().await?;
+        let mut client = self.query_client().await?;
 
         if let Some(db) = database {
             client

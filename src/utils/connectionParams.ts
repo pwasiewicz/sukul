@@ -20,13 +20,15 @@ export interface ConnParams {
   trustCert: boolean;
   /** Tylko MSSQL: Integrated Security (konto Windows, bez user/password) */
   integrated: boolean;
+  /** Tylko MSSQL: Command Timeout w sekundach, "" = bez limitu */
+  commandTimeout: string;
   extra: [string, string][];
 }
 
 export const DEFAULT_PARAMS: Record<DatabaseEngine, ConnParams> = {
-  postgres: { host: "localhost", port: "5432", database: "postgres", user: "postgres", password: "", ssl: "", trustCert: false, integrated: false, extra: [] },
-  mssql: { host: "localhost", port: "1433", database: "master", user: "sa", password: "", ssl: "", trustCert: true, integrated: false, extra: [] },
-  mysql: { host: "localhost", port: "3306", database: "mysql", user: "root", password: "", ssl: "", trustCert: false, integrated: false, extra: [] },
+  postgres: { host: "localhost", port: "5432", database: "postgres", user: "postgres", password: "", ssl: "", trustCert: false, integrated: false, commandTimeout: "", extra: [] },
+  mssql: { host: "localhost", port: "1433", database: "master", user: "sa", password: "", ssl: "", trustCert: true, integrated: false, commandTimeout: "", extra: [] },
+  mysql: { host: "localhost", port: "3306", database: "mysql", user: "root", password: "", ssl: "", trustCert: false, integrated: false, commandTimeout: "", extra: [] },
 };
 
 export const SSL_LABEL: Record<DatabaseEngine, string> = {
@@ -114,6 +116,7 @@ export function buildConnectionString(engine: DatabaseEngine, p: ConnParams): st
     }
     if (p.ssl) parts.push(`Encrypt=${p.ssl}`);
     if (p.trustCert) parts.push("TrustServerCertificate=true");
+    if (Number(p.commandTimeout) > 0) parts.push(`Command Timeout=${p.commandTimeout}`);
     for (const [k, v] of p.extra) parts.push(`${k}=${adoQuote(v)}`);
     return parts.join(";") + ";";
   }
@@ -222,7 +225,7 @@ function parseAdo(s: string): [string, string][] | null {
 }
 
 function emptyParams(): ConnParams {
-  return { host: "", port: "", database: "", user: "", password: "", ssl: "", trustCert: false, integrated: false, extra: [] };
+  return { host: "", port: "", database: "", user: "", password: "", ssl: "", trustCert: false, integrated: false, commandTimeout: "", extra: [] };
 }
 
 function parsePostgres(s: string): ConnParams | null {
@@ -311,6 +314,10 @@ function parseMssql(s: string): ConnParams | null {
       case "encrypt": p.ssl = v.toLowerCase(); break;
       case "trustservercertificate": p.trustCert = /^(true|yes)$/i.test(v); break;
       case "integratedsecurity": case "trustedconnection": p.integrated = /^(true|yes|sspi)$/i.test(v); break;
+      case "commandtimeout":
+        if (/^\d+$/.test(v)) p.commandTimeout = Number(v) > 0 ? v : "";
+        else p.extra.push([k, v]);
+        break;
       default: p.extra.push([k, v]);
     }
   }

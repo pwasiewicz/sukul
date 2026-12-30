@@ -27,7 +27,7 @@ mod session;
 mod values;
 pub use restore::{build_restore_sql, BackupSet, BackupFile, DirListing, RestoreOptions, RestoreServerInfo, TargetInfo};
 
-use config::parse_mssql_config;
+use config::{command_timeout, parse_mssql_config};
 use execute::RunningQuery;
 use maintenance::sessions_in_database;
 use messages::{is_connection_error, map_io_error, map_tiberius_error};
@@ -36,6 +36,8 @@ use session::Session;
 type MssqlClient = Client<Compat<TcpStream>>;
 
 const MAINTENANCE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Metadane (drzewo, podpowiedzi) dziela jedno polaczenie - milczacy serwer nie moze go zablokowac.
+const META_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub struct MssqlBackend {
     connection_string: String,
@@ -54,9 +56,14 @@ pub struct MssqlBackend {
 }
 
 impl MssqlBackend {
-    /// Nowe, osobne polaczenie (KILL, EXPLAIN).
+    /// Nowe, osobne polaczenie bez limitu czasu polecen (KILL, RESTORE, DROP).
     async fn fresh_client(&self) -> Result<MssqlClient, DbError> {
-        open_client(&self.connection_string).await
+        open_client(&self.connection_string, None).await
+    }
+
+    /// Polaczenie na zapytania uzytkownika (karta, EXPLAIN) - limit z `Command Timeout`.
+    async fn query_client(&self) -> Result<MssqlClient, DbError> {
+        open_client(&self.connection_string, command_timeout(&self.connection_string)?).await
     }
 
     /// Nowe polaczenie z limitem czasu laczenia - niedostepny host nie moze zawiesic
@@ -88,7 +95,7 @@ impl MssqlBackend {
             *guard = None;
         }
         if guard.is_none() {
-            let mut client = self.fresh_client().await?;
+            let mut client = open_client(&self.connection_string, Some(META_COMMAND_TIMEOUT)).await?;
             self.register_app_connection(&mut client).await;
             *guard = Some(client);
         }
@@ -104,8 +111,13 @@ impl MssqlBackend {
     }
 }
 
-async fn open_client(connection_string: &str) -> Result<MssqlClient, DbError> {
-    let config = parse_mssql_config(connection_string)?;
+async fn open_client(
+    connection_string: &str,
+    command_timeout: Option<std::time::Duration>,
+) -> Result<MssqlClient, DbError> {
+    let mut config = parse_mssql_config(connection_string)?;
+    // Zawsze jawnie: tiberius domyslnie przerywa polecenie po 30 s
+    config.command_timeout(command_timeout);
     let tcp = TcpStream::connect(config.get_addr())
         .await
         .map_err(map_io_error)?;
@@ -143,7 +155,7 @@ impl DatabaseBackend for MssqlBackend {
     where
         Self: Sized,
     {
-        let mut client = open_client(connection_string).await?;
+        let mut client = open_client(connection_string, Some(META_COMMAND_TIMEOUT)).await?;
 
         client
             .query("SELECT 1", &[])
@@ -161,7 +173,7 @@ impl DatabaseBackend for MssqlBackend {
         Self: Sized,
     {
         // Weryfikacja od razu; to polaczenie zostaje jako polaczenie na metadane
-        let mut client = open_client(connection_string).await?;
+        let mut client = open_client(connection_string, Some(META_COMMAND_TIMEOUT)).await?;
 
         let backend = MssqlBackend {
             connection_string: connection_string.to_string(),

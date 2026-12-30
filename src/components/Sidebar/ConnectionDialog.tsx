@@ -228,6 +228,7 @@ export function ConnectionDialog({
                       ssl: "",
                       trustCert: newParams.trustCert,
                       integrated: false,
+                      commandTimeout: "",
                       extra: [],
                     };
                   });
@@ -426,6 +427,21 @@ export function ConnectionDialog({
                   </label>
                 )}
               </div>
+              {engine === "mssql" && (
+                <div>
+                  <label className="block text-text-secondary text-xs mb-1">Command timeout (seconds)</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={params.commandTimeout}
+                    onChange={(e) => setParam("commandTimeout", e.target.value.replace(/[^0-9]/g, ""))}
+                    placeholder="No limit"
+                    title="Stop a query when the server sends nothing for this long. Empty or 0 = no limit"
+                    className={INPUT_CLASS}
+                  />
+                </div>
+              )}
               {params.extra.length > 0 && (
                 <p className="text-text-muted text-xs">
                   Other options kept:{" "}

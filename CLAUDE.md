@@ -161,6 +161,7 @@ Lekki desktop SQL client. PostgreSQL, SQL Server, MySQL.
 - `ColumnType::DatetimeOffsetn` (z `n`!), nie `DatetimeOffset`
 - `Config::from_ado_string()` — natywne parsowanie ADO.NET
 - **Windows auth** (`Integrated Security=true`): feature `winauth` tylko dla `cfg(windows)` (SSPI, biezace konto). Poza Windows `parse_mssql_config` odrzuca to z czytelnym bledem (tiberius po cichu zrobilby logowanie SQL z pustym loginem). Formularz: pole Authentication; `Trusted_Connection` parsowane jako integrated, skladane jako `Integrated Security=true`
+- **Command timeout**: tiberius 0.13+ domyslnie przerywa polecenie po 30 s ciszy serwera, wiec `open_client` ZAWSZE ustawia limit jawnie: karty i EXPLAIN (`query_client`) z `Command Timeout=<s>` connection stringa (brak/0 = bez limitu; pole w formularzu), metadane 30 s, `fresh_client` (KILL, RESTORE, DROP) bez limitu
 - `client.query()` wymaga `&mut self` → `Arc<Mutex<Client>>`
 - **SET nie persystuje** miedzy oddzielnymi `execute()`/`query()` — laczyc w jednym batchu
 - **MSSQL explain**: `SET STATISTICS XML ON` (nie SHOWPLAN_XML), w tym samym batchu — zapytanie jest naprawde WYKONYWANE, wiec `SqlEditor` pyta przed `mayModifyData()`. PG/MySQL: EXPLAIN tylko przez prepared statement (jedna instrukcja; simple query wykonaloby reszte po `;`). XML namespace → `element.localName` zamiast CSS selectors

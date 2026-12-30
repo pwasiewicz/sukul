@@ -31,6 +31,16 @@ pub(super) fn server_message(m: tiberius::ServerMessage) -> Option<QueryMessage>
 }
 
 pub(super) fn map_tiberius_error(e: tiberius::error::Error) -> DbError {
+    // Komunikat tiberius odsyla do API biblioteki (`Config::command_timeout`)
+    if let tiberius::error::Error::Io { kind: std::io::ErrorKind::TimedOut, message } = &e {
+        if message.contains("Config::command_timeout") {
+            return DbError::from(
+                "Command timed out: the server did not respond in time. For queries, the limit is \
+                 Command timeout in the connection settings (empty or 0 = no limit)."
+                    .to_string(),
+            );
+        }
+    }
     DbError {
         message: format!("{}", e),
         code: None,
