@@ -1,15 +1,32 @@
-import { memo, useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo, lazy, Suspense } from "react";
-import { save } from "@tauri-apps/plugin-dialog";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { GridContextMenu } from "./grid/GridContextMenu";
+import { BusyOverlay, CellPeekPopup, ContentViewer, ExportProgress } from "./grid/GridOverlays";
+import { GridHeader, GridRow } from "./grid/GridRows";
+import {
+  type CellPeek,
+  cellText,
+  clamp,
+  COL_OVERSCAN,
+  COL_STEP,
+  type ContentViewerState,
+  DEFAULT_COL_WIDTH,
+  detectContentLanguage,
+  formatContent,
+  type GridMenuState,
+  type GridSelection,
+  HEADER_HEIGHT,
+  MIN_COL_WIDTH,
+  MOVES,
+  OVERSCAN,
+  ROW_HEIGHT,
+  ROW_NUM_WIDTH,
+  SCROLL_STEP,
+  selectionRect,
+} from "./grid/gridModel";
+import { useGridCopy } from "./grid/useGridCopy";
+import { useGridExport } from "./grid/useGridExport";
 import type { DatabaseEngine, QueryResult } from "../../types/database";
-import { exportXlsx, generateInsertSql, writeFileRaw } from "../../api/tauri";
-import { useToast } from "../ToastHost";
-import { formatError, normalizeError } from "../../utils/errors";
-import { escapeCsvCell, jsonKeys, toCsv, toCsvRows, toJson, toJsonRows, toMarkdown, toTsv, type ResultSlice } from "../../utils/resultFormat";
 import { needsScaling, scaledScrollTopFor, scaledWindow } from "../../utils/virtualScroll";
-import { useTauriCommand } from "../../hooks/useTauriCommand";
-
-// Monaco tylko dla podgladu JSON/XML — osobny chunk
-const ReadOnlyCodeViewer = lazy(() => import("./ReadOnlyCodeViewer"));
 
 interface ResultsGridProps {
   result: QueryResult | null;
@@ -18,221 +35,25 @@ interface ResultsGridProps {
   sourceTable?: string | null;
 }
 
-type CopyFormat = "tsv" | "tsv-headers" | "csv" | "json" | "markdown" | "insert" | "columns";
-
-/** Strzalki/PageUp/PageDown: [wiersze, kolumny]. Z Ctrl — skok do krawedzi. */
-const MOVES: Record<string, [number, number]> = {
-  ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1],
-  PageUp: [-20, 0], PageDown: [20, 0],
-};
-
-const clamp = (v: number, max: number) => Math.max(0, Math.min(max, v));
-
-/** Zaznaczenie prostokatne: kotwica (pierwsze klikniecie) + aktywna komorka. */
-interface GridSelection {
-  ar: number;
-  ac: number;
-  fr: number;
-  fc: number;
-}
-
-function selectionRect(sel: GridSelection) {
-  return {
-    r0: Math.min(sel.ar, sel.fr),
-    r1: Math.max(sel.ar, sel.fr),
-    c0: Math.min(sel.ac, sel.fc),
-    c1: Math.max(sel.ac, sel.fc),
-  };
-}
-
-interface ContentViewerState {
-  content: string;
-  language: "json" | "xml";
-  colName: string;
-}
-
-function detectContentLanguage(cell: unknown): "json" | "xml" | null {
-  if (cell === null) return null;
-  if (typeof cell === "object") return "json";
-  if (typeof cell !== "string") return null;
-  const trimmed = cell.trim();
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    try {
-      JSON.parse(trimmed);
-      return "json";
-    } catch { /* not valid JSON */ }
-  }
-  if (trimmed.startsWith("<") && trimmed.includes(">")) return "xml";
-  return null;
-}
-
-function formatContent(cell: unknown, lang: "json" | "xml"): string {
-  if (lang === "json") {
-    const parsed = typeof cell === "object" ? cell : JSON.parse(String(cell));
-    return JSON.stringify(parsed, null, 2);
-  }
-  return String(cell);
-}
-
-const ROW_HEIGHT = 25;
-const OVERSCAN = 20;
-/** startIndex zmienia sie skokowo co SCROLL_STEP wierszy — re-render co ~10 wierszy scrolla, nie co piksel */
-const SCROLL_STEP = 10;
-const DEFAULT_COL_WIDTH = 150;
-const ROW_NUM_WIDTH = 60;
-const MIN_COL_WIDTH = 40;
-/** Wirtualizacja kolumn: zapas kolumn poza widokiem i skok okna (re-render co COL_STEP kolumn) */
-const COL_OVERSCAN = 3;
-const COL_STEP = 4;
-/** Komorka pokazuje najwyzej tyle znakow — pelna wartosc w podgladzie/kopiowaniu (z result.rows) */
-const DISPLAY_MAX = 500;
-/** Eksport porcjami (UI nie zamarza, pasek postepu) */
-const EXPORT_CHUNK = 2000;
-
-function cellText(cell: unknown): string {
-  return cell === null ? "NULL" : typeof cell === "object" ? JSON.stringify(cell) : String(cell);
-}
-
-/** Tekst do wyswietlenia: bardzo dlugie wartosci obciete (DOM i layout nie mierza megabajtow tekstu). */
-function displayText(cell: unknown): string {
-  const text = cellText(cell);
-  return text.length > DISPLAY_MAX ? text.slice(0, DISPLAY_MAX) + "…" : text;
-}
-
-const CELL_CLASS =
-  "px-2 py-1 border-r border-border/40 whitespace-nowrap overflow-hidden text-ellipsis text-text-primary font-mono text-xs cursor-default";
-const CELL_CLASS_SELECTED = CELL_CLASS + " bg-accent/25";
-const HEADER_HEIGHT = 38;
-
-/** Wiersz memo: przy scrollu montuja sie tylko nowe wiersze, reszta to cache hit (tablica wiersza ma stala tozsamosc).
- *  Zaznaczenie przekazywane jako prymitywy (selFrom/selTo = -1 poza zaznaczeniem) — wiersze poza nim sie nie renderuja.
- *  Zdarzenia komorek obsluguje delegacja na <tbody> (data-r / data-c) — zero closure per komorka. */
-const GridRow = memo(function GridRow({
-  row,
-  rowIdx,
-  selFrom,
-  selTo,
-  colStart,
-  colEnd,
-}: {
-  row: unknown[];
-  rowIdx: number;
-  selFrom: number;
-  selTo: number;
-  /** Renderowane kolumny [colStart, colEnd) — reszta to komorki-odstepy */
-  colStart: number;
-  colEnd: number;
-}) {
-  const cells: React.ReactNode[] = [];
-  for (let colIdx = colStart; colIdx < colEnd; colIdx++) {
-    const cell = row[colIdx];
-    cells.push(
-      <td
-        key={colIdx}
-        data-c={colIdx}
-        className={colIdx >= selFrom && colIdx <= selTo ? CELL_CLASS_SELECTED : CELL_CLASS}
-      >
-        {cell === null ? <span className="text-text-muted italic">NULL</span> : displayText(cell)}
-      </td>
-    );
-  }
-  return (
-    <tr data-r={rowIdx} className="hover:bg-accent/10 border-b border-border/40">
-      <td
-        data-rn=""
-        className={`px-2 py-1 border-r border-border/40 text-[11px] text-right tabular-nums cursor-pointer ${selFrom >= 0 ? "bg-accent/15 text-text-primary" : "text-text-muted"}`}
-      >
-        {rowIdx + 1}
-      </td>
-      {colStart > 0 && <td />}
-      {cells}
-      {colEnd < row.length && <td />}
-    </tr>
-  );
-});
-
-/** Naglowek memo: przy przeciaganiu zaznaczenia po wierszach nie przerysowuje wszystkich <th>. */
-const GridHeader = memo(function GridHeader({
-  columns,
-  colStart,
-  colEnd,
-  selC0,
-  selC1,
-  onHeaderMouseDown,
-  onHeaderMouseEnter,
-  onResizeStart,
-}: {
-  columns: QueryResult["columns"];
-  colStart: number;
-  colEnd: number;
-  /** Zaznaczone kolumny (-1 = brak zaznaczenia) */
-  selC0: number;
-  selC1: number;
-  onHeaderMouseDown: (e: React.MouseEvent, colIdx: number) => void;
-  onHeaderMouseEnter: (colIdx: number) => void;
-  onResizeStart: (e: React.MouseEvent, colIdx: number) => void;
-}) {
-  const ths: React.ReactNode[] = [];
-  for (let colIdx = colStart; colIdx < colEnd; colIdx++) {
-    const col = columns[colIdx];
-    ths.push(
-      <th
-        key={colIdx}
-        className={`border-b border-r border-border px-2 py-1 text-left text-text-primary font-semibold text-xs whitespace-nowrap relative group cursor-pointer
-          ${colIdx >= selC0 && colIdx <= selC1 ? "bg-bg-elevated" : "bg-bg-secondary"}`}
-        onMouseDown={(e) => onHeaderMouseDown(e, colIdx)}
-        onMouseEnter={() => onHeaderMouseEnter(colIdx)}
-        title={`${col.name} — click to select column`}
-      >
-        <div className="flex flex-col overflow-hidden text-ellipsis">
-          <span>{col.name}</span>
-          <span className="text-text-muted text-[10px] font-normal">{col.data_type}</span>
-        </div>
-        {/* Resize handle */}
-        <div
-          onMouseDown={(e) => onResizeStart(e, colIdx)}
-          className="absolute top-0 right-0 w-[5px] h-full cursor-col-resize hover:bg-accent/50 active:bg-accent"
-        />
-      </th>
-    );
-  }
-  return (
-    <thead className="sticky top-0 z-10">
-      <tr>
-        <th className="bg-bg-secondary border-b border-r border-border px-2 py-1 text-right text-text-muted font-medium text-[11px] whitespace-nowrap">
-          #
-        </th>
-        {colStart > 0 && <th className="bg-bg-secondary border-b border-border" />}
-        {ths}
-        {colEnd < columns.length && <th className="bg-bg-secondary border-b border-border" />}
-      </tr>
-    </thead>
-  );
-});
-
 export const ResultsGrid = memo(function ResultsGrid({
   result,
   engine,
   sourceTable,
 }: ResultsGridProps) {
-  const { runSilent } = useTauriCommand();
-  const { showToast } = useToast();
   const [selection, setSelection] = useState<GridSelection | null>(null);
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
   /** Przeciaganie zaznaczenia: "cell" | "row" (numery wierszy) | "col" (naglowki) */
   const dragRef = useRef<"cell" | "row" | "col" | null>(null);
   const [contentViewer, setContentViewer] = useState<ContentViewerState | null>(null);
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; cellValue?: unknown } | null>(null);
-  const [exportProgress, setExportProgress] = useState<{ current: number; total: number } | null>(null);
-  const [busyMessage, setBusyMessage] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<GridMenuState | null>(null);
   const [startIndex, setStartIndex] = useState(0);
   /** Dokladny scrollTop — tylko dla wyniku wyzszego niz limit wysokosci elementu (scroll skalowany) */
   const [scaledTop, setScaledTop] = useState(0);
   const [colRange, setColRange] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
   const [viewport, setViewport] = useState<{ w: number; h: number }>({ w: 1200, h: 600 });
   const [columnWidths, setColumnWidths] = useState<number[]>([]);
-  const [cellPeek, setCellPeek] = useState<{ x: number; y: number; text: string; colName: string } | null>(null);
+  const [cellPeek, setCellPeek] = useState<CellPeek | null>(null);
   const cellPeekRef = useRef(cellPeek);
   cellPeekRef.current = cellPeek;
   const resultRef = useRef(result);
@@ -249,14 +70,8 @@ export const ResultsGrid = memo(function ResultsGrid({
   const columnWidthsRef = useRef<number[]>([]);
   columnWidthsRef.current = columnWidths;
 
-
-  // Close content viewer on Escape
-  useEffect(() => {
-    if (!contentViewer) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setContentViewer(null); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [contentViewer]);
+  const closeContentViewer = useCallback(() => setContentViewer(null), []);
+  const closeCellPeek = useCallback(() => setCellPeek(null), []);
 
   // Reset scroll position and column widths when result changes
   useEffect(() => {
@@ -432,21 +247,6 @@ export const ResultsGrid = memo(function ResultsGrid({
     return () => window.removeEventListener("click", close);
   }, [contextMenu]);
 
-  useEffect(() => {
-    if (!cellPeek) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setCellPeek(null); };
-    const onClick = (e: MouseEvent) => {
-      const peek = document.getElementById("cell-peek-popup");
-      if (peek && !peek.contains(e.target as Node)) setCellPeek(null);
-    };
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("mousedown", onClick);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("mousedown", onClick);
-    };
-  }, [cellPeek]);
-
   const cellFromEvent = (e: React.MouseEvent): { td: HTMLTableCellElement; cell: unknown; colIdx: number } | null => {
     if (!result) return null;
     const td = (e.target as HTMLElement).closest<HTMLTableCellElement>("td[data-c]");
@@ -570,56 +370,7 @@ export const ResultsGrid = memo(function ResultsGrid({
     [result]
   );
 
-  // --- Dane zaznaczenia i kopiowanie ---
-
-  /** Zaznaczony prostokat; bez zaznaczenia — caly wynik. */
-  const getSlice = useCallback((): ResultSlice | null => {
-    if (!result) return null;
-    const sel = selectionRef.current;
-    if (!sel) return { columns: result.columns, rows: result.rows };
-    const { r0, r1, c0, c1 } = selectionRect(sel);
-    const full = c0 === 0 && c1 === result.columns.length - 1;
-    const rows = result.rows.slice(r0, r1 + 1);
-    return {
-      columns: result.columns.slice(c0, c1 + 1),
-      rows: full ? rows : rows.map((r) => r.slice(c0, c1 + 1)),
-    };
-  }, [result]);
-
-  const copyText = useCallback(async (text: string, what: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      showToast(`Copied ${what}`, "success", 1500);
-    } catch {
-      showToast("Clipboard write failed", "error");
-    }
-  }, [showToast]);
-
-  const copyAs = useCallback(async (format: CopyFormat) => {
-    const slice = getSlice();
-    if (!slice) return;
-    const n = slice.rows.length;
-    const what = `${n.toLocaleString()} row${n !== 1 ? "s" : ""}`;
-    switch (format) {
-      case "tsv": return copyText(toTsv(slice, false), what);
-      case "tsv-headers": return copyText(toTsv(slice, true), `${what} with headers`);
-      case "csv": return copyText(toCsv(slice), `${what} as CSV`);
-      case "json": return copyText(toJson(slice), `${what} as JSON`);
-      case "markdown": return copyText(toMarkdown(slice), `${what} as Markdown`);
-      case "columns": return copyText(slice.columns.map((c) => c.name).join(", "), "column names");
-      case "insert": {
-        if (!engine) return;
-        try {
-          const sql = await runSilent("generateInsertSql", () =>
-            generateInsertSql(engine, sourceTable || "table_name", slice.columns, slice.rows)
-          );
-          return copyText(sql, `${what} as INSERT`);
-        } catch (err) {
-          showToast(`Failed to generate INSERT: ${formatError(normalizeError(err))}`, "error", 3500);
-        }
-      }
-    }
-  }, [getSlice, copyText, engine, sourceTable, runSilent, showToast]);
+  const { copyText, copyAs } = useGridCopy({ result, engine, sourceTable, selectionRef });
 
   // --- Klawiatura: Ctrl+C, Ctrl+Shift+C, Ctrl+A, strzalki, Esc ---
 
@@ -648,6 +399,10 @@ export const ResultsGrid = memo(function ResultsGrid({
     else if (left + w > el.scrollLeft + el.clientWidth) el.scrollLeft = left + w - el.clientWidth;
   }, []);
 
+  const selectAll = () => {
+    if (result && result.rows.length > 0) setSelection({ ar: 0, ac: 0, fr: lastRow, fc: lastCol });
+  };
+
   const onGridKeyDown = (e: React.KeyboardEvent) => {
     if (!result || result.columns.length === 0) return;
     const ctrl = e.ctrlKey || e.metaKey;
@@ -659,7 +414,7 @@ export const ResultsGrid = memo(function ResultsGrid({
     }
     if (ctrl && key === "a") {
       e.preventDefault();
-      if (result.rows.length > 0) setSelection({ ar: 0, ac: 0, fr: lastRow, fc: lastCol });
+      selectAll();
       return;
     }
     if (e.key === "Escape") { setSelection(null); return; }
@@ -675,98 +430,8 @@ export const ResultsGrid = memo(function ResultsGrid({
     scrollCellIntoView(fr, fc);
   };
 
-  // --- Eksport do pliku (caly wynik) ---
-
-  /** Tresc budowana porcjami (UI nie zamarza, postep), zapis surowymi bajtami — bez JSON-a w IPC. */
-  const exportChunked = useCallback(
-    async (filePath: string, total: number, head: string, chunk: (from: number, to: number) => string, tail: string) => {
-      const showProgress = total > EXPORT_CHUNK;
-      if (showProgress) setExportProgress({ current: 0, total });
-      try {
-        const enc = new TextEncoder();
-        const parts: Uint8Array[] = [enc.encode(head)];
-        for (let from = 0; from < total; from += EXPORT_CHUNK) {
-          const to = Math.min(total, from + EXPORT_CHUNK);
-          parts.push(enc.encode(chunk(from, to)));
-          if (showProgress) {
-            setExportProgress({ current: to, total });
-            await new Promise((r) => setTimeout(r, 0));
-          }
-        }
-        parts.push(enc.encode(tail));
-        const bytes = new Uint8Array(parts.reduce((sum, p) => sum + p.length, 0));
-        let pos = 0;
-        for (const p of parts) {
-          bytes.set(p, pos);
-          pos += p.length;
-        }
-        await runSilent("writeFile", () => writeFileRaw(filePath, bytes));
-        return true;
-      } catch (err) {
-        showToast(`Export failed: ${formatError(normalizeError(err))}`, "error", 3500);
-        return false;
-      } finally {
-        if (showProgress) setExportProgress(null);
-      }
-    },
-    [runSilent, showToast]
-  );
-
-  const exportToCsv = useCallback(
-    async (e: React.MouseEvent) => {
-      e.stopPropagation();
-      setContextMenu(null);
-      if (!result) return;
-
-      const filePath = await save({
-        defaultPath: "export.csv",
-        filters: [{ name: "CSV", extensions: ["csv"] }],
-      });
-      if (!filePath) return;
-
-      const header = result.columns.map((c) => escapeCsvCell(c.name)).join(",") + "\r\n";
-      if (await exportChunked(filePath, result.rows.length, header, (from, to) => toCsvRows(result.rows, from, to), "")) {
-        showToast("Exported to CSV", "success");
-      }
-    },
-    [result, exportChunked, showToast]
-  );
-
-  const exportToJson = useCallback(async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    setContextMenu(null);
-    if (!result) return;
-    const filePath = await save({ defaultPath: "export.json", filters: [{ name: "JSON", extensions: ["json"] }] });
-    if (!filePath) return;
-    const keys = jsonKeys(result.columns);
-    const empty = result.rows.length === 0;
-    // Wynik identyczny z JSON.stringify(obiekty, null, 2)
-    const ok = await exportChunked(
-      filePath,
-      result.rows.length,
-      empty ? "[]" : "[\n",
-      (from, to) => (from > 0 ? ",\n" : "") + toJsonRows(result.rows, keys, from, to),
-      empty ? "" : "\n]"
-    );
-    if (ok) showToast("Exported to JSON", "success");
-  }, [result, exportChunked, showToast]);
-
-  const exportToXlsx = useCallback(async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    setContextMenu(null);
-    if (!result) return;
-    const filePath = await save({ defaultPath: "export.xlsx", filters: [{ name: "Excel", extensions: ["xlsx"] }] });
-    if (!filePath) return;
-    setBusyMessage("Exporting Excel…");
-    try {
-      await runSilent("exportXlsx", () => exportXlsx(filePath, result.columns, result.rows));
-      showToast("Exported to Excel", "success");
-    } catch (err) {
-      showToast(`Export failed: ${formatError(normalizeError(err))}`, "error", 3500);
-    } finally {
-      setBusyMessage(null);
-    }
-  }, [result, runSilent, showToast]);
+  const closeContextMenu = useCallback(() => setContextMenu(null), []);
+  const { exportProgress, busyMessage, exportToCsv, exportToJson, exportToXlsx } = useGridExport(result, closeContextMenu);
 
   if (!result) {
     return (
@@ -791,29 +456,8 @@ export const ResultsGrid = memo(function ResultsGrid({
 
   return (
     <div className="h-full flex flex-col bg-bg-tertiary relative">
-      {/* Export progress overlay */}
-      {exportProgress && (
-        <div className="absolute inset-0 z-30 bg-bg-tertiary/80 flex items-center justify-center">
-          <div className="flex flex-col items-center gap-2">
-            <span className="text-text-primary text-sm">
-              Exporting... {exportProgress.current}/{exportProgress.total} rows
-            </span>
-            <div className="w-48 h-1.5 bg-border rounded-full overflow-hidden">
-              <div
-                className="h-full bg-accent transition-all duration-100"
-                style={{ width: `${(exportProgress.current / exportProgress.total) * 100}%` }}
-              />
-            </div>
-          </div>
-        </div>
-      )}
-
-      {busyMessage && (
-        <div className="absolute inset-0 z-30 bg-bg-tertiary/80 flex items-center justify-center gap-2">
-          <div className="w-4 h-4 border-2 border-accent border-t-transparent rounded-full animate-spin" />
-          <span className="text-text-primary text-sm">{busyMessage}</span>
-        </div>
-      )}
+      {exportProgress && <ExportProgress {...exportProgress} />}
+      {busyMessage && <BusyOverlay message={busyMessage} />}
 
       {/* Status bar */}
       <div className="h-7 flex items-center px-3 border-b border-border text-[11.5px] text-text-secondary bg-bg-secondary shrink-0 select-none">
@@ -941,122 +585,24 @@ export const ResultsGrid = memo(function ResultsGrid({
         })()}
       </div>
 
-      {/* Cell peek popup */}
-      {cellPeek && (
-        <div
-          id="cell-peek-popup"
-          className="popover fixed z-50 flex flex-col p-0!"
-          style={{
-            left: Math.min(cellPeek.x, window.innerWidth - 420),
-            top: Math.min(cellPeek.y, window.innerHeight - 340),
-            width: 400,
-            maxHeight: 320,
-          }}
-        >
-          <div className="flex items-center justify-between px-2 py-1 border-b border-border">
-            <span className="text-[10px] text-text-muted truncate">{cellPeek.colName}</span>
-            <button
-              onClick={() => setCellPeek(null)}
-              className="text-text-muted hover:text-text-primary text-xs px-1 cursor-pointer"
-            >
-              ✕
-            </button>
-          </div>
-          <textarea
-            readOnly
-            value={cellPeek.text}
-            className="flex-1 bg-bg-tertiary text-text-primary font-mono text-xs p-2 resize-none outline-none border-none"
-            onFocus={(e) => e.currentTarget.select()}
-          />
-        </div>
+      {cellPeek && <CellPeekPopup peek={cellPeek} onClose={closeCellPeek} />}
+      {contentViewer && <ContentViewer viewer={contentViewer} onClose={closeContentViewer} />}
+      {contextMenu && (
+        <GridContextMenu
+          menu={contextMenu}
+          result={result}
+          selection={selection}
+          sourceTable={sourceTable}
+          canInsert={!!engine}
+          onClose={closeContextMenu}
+          onCopyText={copyText}
+          onCopyAs={copyAs}
+          onSelectAll={selectAll}
+          onExportCsv={exportToCsv}
+          onExportJson={exportToJson}
+          onExportXlsx={exportToXlsx}
+        />
       )}
-
-      {/* JSON/XML Content Viewer */}
-      {contentViewer && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center"
-          onClick={(e) => { if (e.target === e.currentTarget) setContentViewer(null); }}
-        >
-          <div className="bg-bg-secondary border border-border rounded-xl shadow-2xl flex flex-col overflow-hidden" style={{ width: 700, height: 500 }}>
-            <div className="flex items-center justify-between px-4 py-2 border-b border-border shrink-0">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-medium text-text-primary">{contentViewer.language.toUpperCase()}</span>
-                <span className="text-xs text-text-muted truncate max-w-[400px]">{contentViewer.colName}</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => {
-                    navigator.clipboard.writeText(contentViewer.content);
-                  }}
-                  className="text-text-muted hover:text-text-primary text-xs px-2 py-0.5 rounded hover:bg-bg-elevated cursor-pointer"
-                >
-                  Copy
-                </button>
-                <button
-                  onClick={() => setContentViewer(null)}
-                  className="text-text-muted hover:text-text-primary text-sm px-1 cursor-pointer"
-                >
-                  ✕
-                </button>
-              </div>
-            </div>
-            <div className="flex-1 overflow-hidden">
-              <Suspense fallback={null}>
-                <ReadOnlyCodeViewer content={contentViewer.content} language={contentViewer.language} />
-              </Suspense>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Context menu */}
-      {contextMenu && (() => {
-        const slice = selection ? selectionRect(selection) : null;
-        const scope = slice
-          ? `${(slice.r1 - slice.r0 + 1).toLocaleString()} row${slice.r1 !== slice.r0 ? "s" : ""} × ${slice.c1 - slice.c0 + 1} col${slice.c1 !== slice.c0 ? "s" : ""}`
-          : `all ${result.rows.length.toLocaleString()} rows`;
-        const item = (label: string, action: () => void, shortcut?: string, disabled?: boolean) => (
-          <button
-            disabled={disabled}
-            onClick={(e) => {
-              e.stopPropagation();
-              setContextMenu(null);
-              action();
-            }}
-            className="menu-item disabled:opacity-40 disabled:pointer-events-none"
-          >
-            <span>{label}</span>
-            {shortcut && <span className="menu-shortcut">{shortcut}</span>}
-          </button>
-        );
-        return (
-          <div
-            className="popover fixed z-50 min-w-[240px]"
-            style={{ left: Math.min(contextMenu.x, window.innerWidth - 260), top: Math.min(contextMenu.y, window.innerHeight - 440) }}
-          >
-            {contextMenu.cellValue !== undefined && item("Copy cell", () => void copyText(cellText(contextMenu.cellValue), "cell"))}
-            <div className="px-2.5 pt-1 pb-0.5 text-[10.5px] text-text-muted select-none">Copy {scope}</div>
-            {item("Copy", () => void copyAs("tsv"), "Ctrl+C")}
-            {item("Copy with headers", () => void copyAs("tsv-headers"), "Ctrl+Shift+C")}
-            {item("Copy as CSV", () => void copyAs("csv"))}
-            {item("Copy as JSON", () => void copyAs("json"))}
-            {item("Copy as Markdown", () => void copyAs("markdown"))}
-            {item(
-              `Copy as INSERT${sourceTable ? ` (${sourceTable.length > 24 ? sourceTable.slice(0, 23) + "…" : sourceTable})` : ""}`,
-              () => void copyAs("insert"),
-              undefined,
-              !engine
-            )}
-            {item("Copy column names", () => void copyAs("columns"))}
-            <div className="menu-separator" />
-            <button onClick={exportToCsv} className="menu-item">Export all to CSV…</button>
-            <button onClick={exportToJson} className="menu-item">Export all to JSON…</button>
-            <button onClick={exportToXlsx} className="menu-item">Export all to Excel (.xlsx)…</button>
-            <div className="menu-separator" />
-            {item("Select all", () => result.rows.length > 0 && setSelection({ ar: 0, ac: 0, fr: lastRow, fc: lastCol }), "Ctrl+A")}
-          </div>
-        );
-      })()}
     </div>
   );
 });

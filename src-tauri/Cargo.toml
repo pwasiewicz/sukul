@@ -33,7 +33,6 @@ async-trait = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 log = "0.4"
-rust_decimal = { version = "1", features = ["db-tokio-postgres"] }
 futures-util = "0.3"
 
 # TLS (PostgreSQL)

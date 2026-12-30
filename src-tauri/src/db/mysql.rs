@@ -572,7 +572,9 @@ impl DatabaseBackend for MysqlBackend {
 
         let start = Instant::now();
         let explain_sql = format!("EXPLAIN FORMAT=JSON {}", sql);
-        let plan: Option<String> = conn.query_first(&explain_sql).await.map_err(map_mysql_error)?;
+        // Prepared statement: serwer przyjmuje w nim jedna instrukcje. Zwykle zapytanie
+        // (multi-statement) wykonaloby naprawde wszystko po pierwszym `;`
+        let plan: Option<String> = conn.exec_first(&explain_sql, ()).await.map_err(map_mysql_error)?;
         let execution_time_ms = start.elapsed().as_millis() as u64;
 
         Ok(ExplainResult {

@@ -32,7 +32,7 @@ fn is_plain_number(s: &str) -> bool {
         None => (body, None),
     };
     let digits = mantissa.replacen('.', "", 1);
-    let exponent_ok = exponent.map_or(true, |e| {
+    let exponent_ok = exponent.is_none_or(|e| {
         let e = e.strip_prefix(['-', '+']).unwrap_or(e);
         !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
     });

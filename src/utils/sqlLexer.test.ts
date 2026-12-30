@@ -5,6 +5,7 @@ import {
   guessSourceTable,
   guessSourceTables,
   lexSql,
+  mayModifyData,
   splitStatements,
   statementAt,
   substituteParams,
@@ -248,4 +249,23 @@ describe("guessSourceTable", () => {
     expect(guessSourceTables("select * from a", "postgres", 1)).toEqual(["a"]);
     expect(guessSourceTables("select * from a; select * from b", "postgres", 3)).toEqual([null, null, null]);
   });
+});
+
+describe("mayModifyData", () => {
+  it.each([
+    "SELECT * FROM t",
+    "-- delete\nselect 'drop table x', [update] from t",
+    "(select 1) union (select 2)",
+    "WITH c AS (SELECT 1 AS a) SELECT * FROM c",
+    "DECLARE @update int = 1; SELECT @update",
+  ])("read only: %s", (sql) => expect(mayModifyData(sql, "mssql")).toBe(false));
+
+  it.each([
+    "delete from t",
+    "SELECT 1; DELETE FROM t",
+    "WITH c AS (SELECT 1 AS a) UPDATE c SET a = 2",
+    "SELECT * INTO #x FROM t",
+    "sp_rename 'a', 'b'",
+    "EXEC dbo.p",
+  ])("modifies: %s", (sql) => expect(mayModifyData(sql, "mssql")).toBe(true));
 });
