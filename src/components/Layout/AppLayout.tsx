@@ -1,54 +1,39 @@
-import { DatabaseTree } from "../Sidebar/DatabaseTree";
-import type { SqlEditorHandle } from "../Editor/SqlEditor";
-import { PlainTextEditor } from "../Editor/PlainTextEditor";
-import { ResultsPanel } from "../Results/ResultsPanel";
-import { ConnectionDialog } from "../Sidebar/ConnectionDialog";
-import { SettingsModal } from "../Settings/SettingsModal";
-import { TopMenu } from "./TopMenu";
-import { AppLogo, EngineBadge, engineName } from "../ui/EngineBadge";
-import {
-  AlertIcon,
-  CheckIcon,
-  ChevronRightIcon,
-  CloseIcon,
-  DatabaseIcon,
-  FileIcon,
-  FilePlusIcon,
-  PlanIcon,
-  PlayAllIcon,
-  PlayIcon,
-  PlugIcon,
-  PlusIcon,
-  ServerIcon,
-  SettingsIcon,
-  StopIcon,
-} from "../ui/Icons";
-import type { Workspace, SavedConnectionConfig, DbError, MultiQueryResult, QueryResult } from "../../types/database";
-import { useState, useCallback, useEffect, useMemo, useRef, lazy, Suspense } from "react";
-import { ask, open, save } from "@tauri-apps/plugin-dialog";
-import { collectConnectionIds, connectionSessionChanged, findWorkspaceItem } from "../../utils/workspace";
-import { openTx } from "../../utils/transactions";
-import { useTabTransactions } from "../../hooks/useTabTransactions";
-import { TxBadge, TxStatusItem, TxToolbar } from "./TransactionControls";
-import { connectionColorHex } from "../../utils/connectionColors";
-import { formatError, normalizeError } from "../../utils/errors";
-import { useToast } from "../ToastHost";
-import { useTabs } from "../../hooks/useTabs";
-import { useTauriCommand } from "../../hooks/useTauriCommand";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ask } from "@tauri-apps/plugin-dialog";
 import {
   buildSelectQuery,
   cancelQuery,
   closeQuerySession,
   executeQuery,
-  fileSize,
   getRoutineDefinition,
-  readFileRaw,
-  writeFile,
 } from "../../api/tauri";
-import type { SearchItem, SearchPickMode } from "../Search/ObjectSearch";
+import { PlainTextEditor } from "../Editor/PlainTextEditor";
+import type { SqlEditorHandle } from "../Editor/SqlEditor";
 import { disposeTabModel } from "../Editor/editorModels";
 import { pruneSchemaCaches } from "../Editor/schemaMetadata";
-import { QueryProgressLabel } from "../Results/QueryProgressLabel";
+import { EditorTabBar } from "./EditorTabBar";
+import { MainToolbar } from "./MainToolbar";
+import { StatusBar } from "./StatusBar";
+import { ToolStrip } from "./ToolStrip";
+import { WelcomeScreen } from "./WelcomeScreen";
+import { ResultsPanel } from "../Results/ResultsPanel";
+import type { SearchItem, SearchPickMode } from "../Search/ObjectSearch";
+import { SettingsModal } from "../Settings/SettingsModal";
+import { ConnectionDialog } from "../Sidebar/ConnectionDialog";
+import { DatabaseTree } from "../Sidebar/DatabaseTree";
+import { useToast } from "../ToastHost";
+import { useAppShortcuts } from "../../hooks/useAppShortcuts";
+import { useEditorResize, useSidebarResize } from "../../hooks/usePaneResize";
+import { useScreenshot } from "../../hooks/useScreenshot";
+import { useSqlFiles } from "../../hooks/useSqlFiles";
+import { useTabTransactions } from "../../hooks/useTabTransactions";
+import { useTabs } from "../../hooks/useTabs";
+import { useTauriCommand } from "../../hooks/useTauriCommand";
+import type { DbError, MultiQueryResult, SavedConnectionConfig, Workspace } from "../../types/database";
+import { connectionColorHex } from "../../utils/connectionColors";
+import { formatError, normalizeError } from "../../utils/errors";
+import { openTx } from "../../utils/transactions";
+import { collectConnectionIds, connectionSessionChanged, findWorkspaceItem } from "../../utils/workspace";
 
 const MAX_EXECUTED_SQL = 100_000;
 
@@ -66,18 +51,6 @@ function EditorFallback() {
       Loading editor…
     </div>
   );
-}
-
-function formatDuration(ms: number): string {
-  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`;
-}
-
-function summarizeResults(results: QueryResult[]): string {
-  if (results.length === 0) return "Done";
-  if (results.length > 1) return `${results.length} statements`;
-  const r = results[0];
-  if (r.columns.length === 0) return `${r.row_count} row${r.row_count !== 1 ? "s" : ""} affected`;
-  return `${r.row_count.toLocaleString()} row${r.row_count !== 1 ? "s" : ""}${r.truncated ? " (limit)" : ""}`;
 }
 
 interface AppLayoutProps {
@@ -151,16 +124,14 @@ export function AppLayout({
   const [showObjectSearch, setShowObjectSearch] = useState(false);
   const settingsTriggerRef = useRef<HTMLElement | null>(null);
 
-  const [isOpeningFile, setIsOpeningFile] = useState(false);
   const [isCancellingQuery, setIsCancellingQuery] = useState(false);
 
-  const [sidebarWidth, setSidebarWidth] = useState(300);
+  const { sidebarWidth, sidebarRef, startSidebarResize } = useSidebarResize(300);
   const [sidebarVisible, setSidebarVisible] = useState(true);
-  const [editorHeight, setEditorHeight] = useState(40);
+  const toggleSidebar = useCallback(() => setSidebarVisible((v) => !v), []);
+  const { editorHeight, editorPaneRef, startEditorResize } = useEditorResize(40);
 
   const captureRef = useRef<HTMLDivElement>(null);
-  const sidebarRef = useRef<HTMLDivElement>(null);
-  const editorPaneRef = useRef<HTMLDivElement>(null);
 
   // workspaceId → konfiguracja polaczenia (pasek kart, naglowek) — bez przeszukiwania drzewa workspace w renderze
   const connConfigs = useMemo(() => {
@@ -409,99 +380,13 @@ export function AppLayout({
 
   // --- Open SQL file ---
 
-  const LARGE_FILE_THRESHOLD = 5 * 1024 * 1024; // 5MB — Monaco: disable syntax
-  const TEXTAREA_THRESHOLD = 50 * 1024 * 1024; // 50MB — skip Monaco, use textarea
-
-  const handleOpenSql = useCallback(async () => {
-    const filePath = await open({
-      filters: [{ name: "SQL", extensions: ["sql"] }],
-    });
-    if (!filePath) return;
-
-    const selected = Array.isArray(filePath) ? filePath[0] : filePath;
-    if (!selected) return;
-    const path = typeof selected === "string" ? selected : (selected as { path: string }).path;
-    if (!path) return;
-
-    // Find a connection context before doing IO
-    let wsId: string | null = null;
-    if (activeTab) {
-      wsId = activeTab.workspaceId;
-    } else {
-      const firstKey = activeConnections.keys().next();
-      if (!firstKey.done) wsId = firstKey.value;
-    }
-
-    if (!wsId) {
-      showToast("No active connection. Connect to a database first.", "warning", 2500);
-      return;
-    }
-
-    // Check file size before loading
-    const size = await runSilent("fileSize", () => fileSize(path));
-    const sizeMB = (size / (1024 * 1024)).toFixed(1);
-    const isLarge = size > LARGE_FILE_THRESHOLD;
-    const useTextarea = size > TEXTAREA_THRESHOLD;
-
-    if (isLarge) {
-      const msg = useTextarea
-        ? `File is ${sizeMB} MB. It will open in textarea mode (without Monaco). Open?`
-        : `File is ${sizeMB} MB. Syntax highlighting will be disabled. Open?`;
-      const confirmed = await ask(msg, { title: "Large file", kind: "warning" });
-      if (!confirmed) return;
-    }
-
-    setIsOpeningFile(true);
-    try {
-      // Raw bytes over IPC for large files — bypasses JSON serialization
-      const buffer = await runSilent("readFileRaw", () => readFileRaw(path));
-      const content = new TextDecoder("utf-8").decode(buffer);
-      const fileName = path.split(/[/\\]/).pop() ?? "query.sql";
-      const newTabId = createTab(wsId, { sql: content, title: fileName, isLargeFile: isLarge, useTextarea });
-      updateTab(newTabId, { filePath: path });
-    } catch (e) {
-      const err = normalizeError(e, "Failed to load file");
-      showToast(`Failed to load file: ${formatError(err)}`, "error", 3500);
-    } finally {
-      setIsOpeningFile(false);
-    }
-  }, [activeTab, activeConnections, createTab, updateTab, showToast, runSilent]);
-
-  // --- Save / Save As ---
-
-  const handleSaveAs = useCallback(async () => {
-    if (!activeTab) return;
-
-    const filePath = await save({
-      defaultPath: activeTab.filePath ?? activeTab.title,
-      filters: [{ name: "SQL", extensions: ["sql"] }],
-    });
-    if (!filePath) return;
-
-    const content = sqlEditorRef.current?.getContent() ?? activeTab.sqlContent;
-    await runSilent(
-      "writeFile",
-      () => writeFile(filePath, content)
-    );
-
-    const fileName = filePath.split(/[/\\]/).pop() ?? "query.sql";
-    updateTab(activeTab.id, { filePath, title: fileName });
-  }, [activeTab, updateTab, runSilent]);
-
-  const handleSave = useCallback(async () => {
-    if (!activeTab) return;
-
-    if (!activeTab.filePath) {
-      handleSaveAs();
-      return;
-    }
-
-    const content = sqlEditorRef.current?.getContent() ?? activeTab.sqlContent;
-    await runSilent(
-      "writeFile",
-      () => writeFile(activeTab.filePath!, content)
-    );
-  }, [activeTab, handleSaveAs, runSilent]);
+  const { isOpeningFile, handleOpenSql, handleSave, handleSaveAs } = useSqlFiles({
+    activeTab,
+    activeConnections,
+    editorRef: sqlEditorRef,
+    createTab,
+    updateTab,
+  });
 
   // --- New SQL: nowa karta na polaczeniu aktywnej karty / zaznaczonym w drzewie / pierwszym aktywnym ---
 
@@ -524,31 +409,7 @@ export function AppLayout({
 
   // --- Screenshot: capture right panel to clipboard ---
 
-  const captureScreenshot = useCallback(async () => {
-    const el = captureRef.current;
-    if (!el) return;
-
-    try {
-      const bgColor = getComputedStyle(document.documentElement).getPropertyValue("--color-bg-app").trim();
-      const { toBlob } = await import("html-to-image");
-      const blob = await toBlob(el, {
-        backgroundColor: bgColor || "#1e1e2e",
-        pixelRatio: 2,
-      });
-      if (!blob) {
-        showToast("Failed to create image", "error");
-        return;
-      }
-
-      await navigator.clipboard.write([
-        new ClipboardItem({ "image/png": blob }),
-      ]);
-      showToast("Copied to clipboard!", "success");
-    } catch (e) {
-      console.error("Screenshot failed:", e);
-      showToast("Error — try saving to a file", "error");
-    }
-  }, [showToast]);
+  const captureScreenshot = useScreenshot(captureRef);
 
   // --- Transakcje kart (logika w useTabTransactions) ---
 
@@ -624,58 +485,27 @@ export function AppLayout({
     [runSilent, closeTab, settleTabTransaction]
   );
 
-  // --- Keyboard shortcuts: Ctrl+W (close tab), Ctrl+T (go to object), Ctrl+N (new tab same connection), Ctrl+O (open SQL), Ctrl+S (save), Ctrl+Shift+S (save as), Ctrl+Shift+X (screenshot) ---
-
-  // Listener rejestrowany raz; obsluga przez ref z najnowszymi kartami/handlerami (wczesniej efekt
-  // zdejmowal i zakladal listener przy kazdej zmianie kart i aktywnej karty)
-  const onKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
-  onKeyDownRef.current = (e: KeyboardEvent) => {
-    if (e.ctrlKey && e.key === "w") {
-      e.preventDefault();
+  useAppShortcuts({
+    closeTab: () => {
       if (activeTabId) void closeTabWithCleanup(activeTabId);
-    }
-    if (e.ctrlKey && !e.shiftKey && e.key === "t") {
-      e.preventDefault();
-      setShowObjectSearch((v) => !v);
-    }
-    if (e.ctrlKey && !e.shiftKey && e.key === "n") {
-      e.preventDefault();
-      handleNewSql();
-    }
-    if (e.ctrlKey && e.key === "o") {
-      e.preventDefault();
-      handleOpenSql();
-    }
-    if (e.ctrlKey && e.shiftKey && e.key === "S") {
-      e.preventDefault();
-      handleSaveAs();
-    }
-    if (e.ctrlKey && !e.shiftKey && e.key === "s") {
-      e.preventDefault();
-      handleSave();
-    }
-    if (e.ctrlKey && e.shiftKey && e.key === "X") {
-      e.preventDefault();
-      captureScreenshot();
-    }
-    if (e.altKey && e.key === "1") {
-      e.preventDefault();
-      setSidebarVisible((v) => !v);
-    }
-    if (e.ctrlKey && e.key === "Tab" && tabs.length > 1) {
-      e.preventDefault();
+    },
+    toggleSearch: () => setShowObjectSearch((v) => !v),
+    newSql: handleNewSql,
+    openSql: handleOpenSql,
+    saveAs: handleSaveAs,
+    save: handleSave,
+    screenshot: captureScreenshot,
+    toggleSidebar,
+    cycleTab: (backwards) => {
+      if (tabs.length <= 1) return false;
       const idx = tabs.findIndex((t) => t.id === activeTabId);
-      const next = e.shiftKey
+      const next = backwards
         ? (idx - 1 + tabs.length) % tabs.length
         : (idx + 1) % tabs.length;
       setActiveTabId(tabs[next].id);
-    }
-  };
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => onKeyDownRef.current(e);
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, []);
+      return true;
+    },
+  });
 
   useEffect(() => {
     if (showSettings) {
@@ -685,61 +515,6 @@ export function AppLayout({
     const el = settingsTriggerRef.current;
     if (el) el.focus();
   }, [showSettings]);
-
-  // --- Resize handlers ---
-
-  // Resize: w trakcie przeciagania styl ustawiany bezposrednio w DOM (bez re-renderu calego layoutu
-  // na kazdy ruch myszy), stan React zapisywany raz — przy puszczeniu.
-  const startSidebarResize = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault();
-      const el = sidebarRef.current;
-      if (!el) return;
-      const startX = e.clientX;
-      const startWidth = sidebarWidth;
-      let width = startWidth;
-
-      const onMouseMove = (e: MouseEvent) => {
-        width = Math.max(200, Math.min(600, startWidth + e.clientX - startX));
-        el.style.width = `${width}px`;
-      };
-      const onMouseUp = () => {
-        document.removeEventListener("mousemove", onMouseMove);
-        document.removeEventListener("mouseup", onMouseUp);
-        setSidebarWidth(width);
-      };
-      document.addEventListener("mousemove", onMouseMove);
-      document.addEventListener("mouseup", onMouseUp);
-    },
-    [sidebarWidth]
-  );
-
-  const startEditorResize = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault();
-      const container = (e.target as HTMLElement).parentElement;
-      const el = editorPaneRef.current;
-      if (!container || !el) return;
-      const rect = container.getBoundingClientRect();
-      const startY = e.clientY;
-      const startPct = editorHeight;
-      let pct = startPct;
-
-      const onMouseMove = (e: MouseEvent) => {
-        const deltaPct = ((e.clientY - startY) / rect.height) * 100;
-        pct = Math.max(15, Math.min(85, startPct + deltaPct));
-        el.style.height = `${pct}%`;
-      };
-      const onMouseUp = () => {
-        document.removeEventListener("mousemove", onMouseMove);
-        document.removeEventListener("mouseup", onMouseUp);
-        setEditorHeight(pct);
-      };
-      document.addEventListener("mousemove", onMouseMove);
-      document.addEventListener("mouseup", onMouseUp);
-    },
-    [editorHeight]
-  );
 
   // Derive connectionId, connectionName and engine for active tab
   const tabConnectionId = activeTab ? activeConnections.get(activeTab.workspaceId) ?? null : null;
@@ -765,130 +540,46 @@ export function AppLayout({
     setShowConnectionDialog(true);
   }, [getTargetFolderId]);
 
-  const engineFor = (workspaceId: string) => connConfigs.get(workspaceId)?.engine;
-  const colorFor = (workspaceId: string) => connConfigs.get(workspaceId)?.color;
-  const tabColor = activeTab ? colorFor(activeTab.workspaceId) : undefined;
+  const tabColor = activeTab ? connConfigs.get(activeTab.workspaceId)?.color : undefined;
   const tabColorHex = connectionColorHex(tabColor);
 
-  const isExecuting = !!activeTab?.isExecuting;
   const activeTx = activeTab ? openTx(activeTab, activeConnections) : null;
 
   return (
     <div className="h-screen w-screen flex flex-col bg-bg-app text-text-primary">
       {/* Main toolbar */}
-      <header className="h-11 flex items-center gap-1 px-2 bg-bg-header shrink-0 select-none">
-        <div className="flex items-center gap-2 pl-1 pr-2">
-          <AppLogo size={22} />
-          <span className="font-semibold text-[13px] tracking-tight">Sukul</span>
-        </div>
-        <TopMenu
-          onNewSql={handleNewSql}
-          onOpenSql={handleOpenSql}
-          onSave={handleSave}
-          onSaveAs={handleSaveAs}
-          onFormatSql={activeTab && !activeTab.isLargeFile && !activeTab.useTextarea
-            ? () => sqlEditorRef.current?.formatSql?.()
-            : undefined}
-          onScreenshot={activeTab ? captureScreenshot : undefined}
-        />
-
-        {activeTab && (
-          <>
-            <div className="w-px h-5 bg-text-primary/10 mx-1.5" />
-            <div
-              className="flex items-center gap-2 h-7 px-2 rounded-md text-[13px] min-w-0"
-              style={tabColorHex ? { background: `color-mix(in srgb, ${tabColorHex} 22%, transparent)`, boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${tabColorHex} 55%, transparent)` } : undefined}
-            >
-              <EngineBadge engine={tabEngine} size={18} dimmed={!tabConnectionId} />
-              <span className="font-medium truncate max-w-[260px]">{tabConnectionName}</span>
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${tabConnectionId ? "bg-success" : "bg-text-muted"}`}
-                title={tabConnectionId ? "Connected" : "Disconnected"}
-              />
-            </div>
-          </>
-        )}
-
-        <div className="ml-auto flex items-center gap-0.5">
-          {activeTab && (
-            <>
-              <button
-                className="tool-btn pr-2.5"
-                onClick={() => sqlEditorRef.current?.execute?.()}
-                disabled={isExecuting}
-                title="Run statement at cursor or selection (Ctrl+Enter)"
-              >
-                <PlayIcon size={16} className="text-success" />
-                <span className="text-[13px]">Run</span>
-              </button>
-              <button
-                className="tool-btn pr-2.5"
-                onClick={() => (sqlEditorRef.current?.executeAll ?? sqlEditorRef.current?.execute)?.()}
-                disabled={isExecuting}
-                title="Run whole script (F5 / Ctrl+Shift+Enter)"
-              >
-                <PlayAllIcon size={16} className="text-success" />
-                <span className="text-[13px]">Script</span>
-              </button>
-              <button
-                className="tool-btn"
-                onClick={() => sqlEditorRef.current?.explain?.()}
-                disabled={isExecuting || !!activeTab.useTextarea}
-                title="Explain execution plan"
-              >
-                <PlanIcon size={16} />
-              </button>
-              <button
-                className="tool-btn"
-                onClick={handleCancelQuery}
-                disabled={!isExecuting || !tabConnectionId || isCancellingQuery}
-                title="Cancel running query"
-              >
-                <StopIcon size={15} className={isExecuting ? "text-error" : ""} />
-              </button>
-              {activeTx && (
-                <TxToolbar status={activeTx} disabled={isExecuting || isEndingTx} onEnd={handleActiveTabEndTx} />
-              )}
-              <div className="w-px h-5 bg-text-primary/10 mx-1.5" />
-            </>
-          )}
-          <button className="tool-btn pr-2.5" onClick={openNewConnection} title="New connection">
-            <PlusIcon size={16} />
-            <span className="text-[13px]">New Connection</span>
-          </button>
-          <button className="tool-btn" onClick={handleOpenSettings} title="Settings">
-            <SettingsIcon size={16} />
-          </button>
-        </div>
-      </header>
+      <MainToolbar
+        editorRef={sqlEditorRef}
+        activeTab={activeTab}
+        connectionName={tabConnectionName}
+        isConnected={!!tabConnectionId}
+        engine={tabEngine}
+        colorHex={tabColorHex}
+        activeTx={activeTx}
+        isEndingTx={isEndingTx}
+        isCancelling={isCancellingQuery}
+        onEndTx={handleActiveTabEndTx}
+        onCancelQuery={handleCancelQuery}
+        onNewSql={handleNewSql}
+        onOpenSql={handleOpenSql}
+        onSave={handleSave}
+        onSaveAs={handleSaveAs}
+        onScreenshot={captureScreenshot}
+        onNewConnection={openNewConnection}
+        onOpenSettings={handleOpenSettings}
+      />
 
       {/* Main content */}
       <div className="flex-1 flex min-h-0 pr-1.5 pt-1.5">
         {/* Tool window strip */}
-        <nav className="w-11 flex flex-col items-center gap-1 shrink-0">
-          <button
-            className="tool-btn h-8 w-8"
-            data-active={sidebarVisible}
-            onClick={() => setSidebarVisible((v) => !v)}
-            title="Explorer (Alt+1)"
-          >
-            <DatabaseIcon size={17} />
-          </button>
-          <button className="tool-btn h-8 w-8" onClick={handleNewSql} title="New SQL (Ctrl+N)">
-            <FilePlusIcon size={17} />
-          </button>
-          <button className="tool-btn h-8 w-8" onClick={openNewConnection} title="New connection">
-            <PlugIcon size={17} />
-          </button>
-          <button className="tool-btn h-8 w-8" onClick={handleOpenSql} title="Open SQL file (Ctrl+O)">
-            <FileIcon size={17} />
-          </button>
-          <div className="mt-auto mb-1.5 flex flex-col items-center gap-1">
-            <button className="tool-btn h-8 w-8" onClick={handleOpenSettings} title="Settings">
-              <SettingsIcon size={17} />
-            </button>
-          </div>
-        </nav>
+        <ToolStrip
+          sidebarVisible={sidebarVisible}
+          onToggleSidebar={toggleSidebar}
+          onNewSql={handleNewSql}
+          onNewConnection={openNewConnection}
+          onOpenSql={handleOpenSql}
+          onOpenSettings={handleOpenSettings}
+        />
 
         {/* Left sidebar */}
         {sidebarVisible && (
@@ -938,66 +629,15 @@ export function AppLayout({
           {activeTab ? (
             <>
               <div ref={editorPaneRef} className="island flex flex-col" style={{ height: `${editorHeight}%` }}>
-                {/* Tab bar */}
-                <div className="h-10 flex items-center gap-0.5 px-1.5 border-b border-border shrink-0 overflow-x-auto overflow-y-hidden">
-                  {tabs.map((tab) => {
-                    const isActive = tab.id === activeTabId;
-                    const isConnected = activeConnections.has(tab.workspaceId);
-                    const colorHex = connectionColorHex(colorFor(tab.workspaceId));
-                    const tx = openTx(tab, activeConnections);
-                    return (
-                      <div
-                        key={tab.id}
-                        className={`group relative flex items-center gap-1.5 h-7 pl-2 pr-1 rounded-md text-[12.5px] cursor-pointer shrink-0 select-none transition-colors
-                          ${isActive ? "bg-bg-elevated text-text-primary" : "text-text-secondary hover:bg-bg-elevated/60 hover:text-text-primary"}`}
-                        onClick={() => switchTab(tab.id)}
-                        onMouseDown={(e) => {
-                          if (e.button === 1) {
-                            e.preventDefault();
-                            void closeTabWithCleanup(tab.id);
-                          }
-                        }}
-                        title={tab.filePath ?? tab.title}
-                        style={colorHex ? { boxShadow: `inset 2px 0 0 ${colorHex}` } : undefined}
-                      >
-                        {tab.isExecuting ? (
-                          <span className="w-3.5 h-3.5 flex items-center justify-center">
-                            <span className="w-3 h-3 border-[1.5px] border-accent border-t-transparent rounded-full animate-spin" />
-                          </span>
-                        ) : tab.filePath ? (
-                          <FileIcon size={14} className={isConnected ? "text-accent" : "text-text-muted"} />
-                        ) : (
-                          <EngineBadge engine={engineFor(tab.workspaceId)} size={14} dimmed={!isConnected} />
-                        )}
-                        <span className={`truncate max-w-[180px] ${!isConnected ? "italic opacity-70" : ""}`}>
-                          {tab.title}
-                        </span>
-                        {tx && <TxBadge status={tx} />}
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void closeTabWithCleanup(tab.id);
-                          }}
-                          className={`w-5 h-5 flex items-center justify-center rounded text-text-muted hover:text-text-primary hover:bg-text-primary/10 cursor-pointer
-                            ${isActive ? "" : "opacity-0 group-hover:opacity-100"}`}
-                          title="Close (Ctrl+W)"
-                        >
-                          <CloseIcon size={12} />
-                        </button>
-                        {isActive && (
-                          <span className="absolute left-2 right-2 -bottom-[5px] h-[2px] rounded-full bg-accent" />
-                        )}
-                      </div>
-                    );
-                  })}
-                  <button
-                    className="tool-btn h-7 min-w-7 ml-0.5"
-                    onClick={handleNewSql}
-                    title="New SQL (Ctrl+N)"
-                  >
-                    <PlusIcon size={14} />
-                  </button>
-                </div>
+                <EditorTabBar
+                  tabs={tabs}
+                  activeTabId={activeTabId}
+                  activeConnections={activeConnections}
+                  connConfigs={connConfigs}
+                  onSelect={switchTab}
+                  onClose={closeTabWithCleanup}
+                  onNewSql={handleNewSql}
+                />
 
                 {/* SQL Editor */}
                 <div className="flex-1 min-h-0">
@@ -1059,83 +699,20 @@ export function AppLayout({
               </div>
             </>
           ) : (
-            <div className="island flex-1 mb-1.5 flex items-center justify-center">
-              <div className="flex flex-col items-center gap-5 text-center select-none">
-                <AppLogo size={56} />
-                <div>
-                  <div className="text-lg font-semibold">Sukul</div>
-                  <div className="text-text-muted text-xs mt-1">PostgreSQL · SQL Server · MySQL</div>
-                </div>
-                <div className="flex flex-col gap-1 min-w-[280px] text-[13px]">
-                  <button className="menu-item" onClick={openNewConnection}>
-                    <span className="flex items-center gap-2"><PlusIcon size={14} />New connection</span>
-                  </button>
-                  <button className="menu-item" onClick={handleNewSql}>
-                    <span className="flex items-center gap-2"><FilePlusIcon size={14} />New SQL</span>
-                    <span className="menu-shortcut">Ctrl+N</span>
-                  </button>
-                  <button className="menu-item" onClick={handleOpenSql}>
-                    <span className="flex items-center gap-2"><FileIcon size={14} />Open SQL file</span>
-                    <span className="menu-shortcut">Ctrl+O</span>
-                  </button>
-                  <div className="menu-item pointer-events-none text-text-muted!">
-                    <span className="flex items-center gap-2"><ServerIcon size={14} />Click a server in Explorer to query</span>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <WelcomeScreen onNewConnection={openNewConnection} onNewSql={handleNewSql} onOpenSql={handleOpenSql} />
           )}
         </div>
       </div>
 
       {/* Status bar */}
-      <footer className="h-7 flex items-center gap-3 px-3 text-[12px] text-text-secondary bg-bg-app shrink-0 select-none">
-        <div className="flex items-center gap-1 min-w-0">
-          {activeTab ? (
-            <>
-              <span className="truncate">{tabConnectionName}</span>
-              <ChevronRightIcon size={11} className="text-text-muted shrink-0" />
-              <span className="truncate text-text-primary">{activeTab.title}</span>
-            </>
-          ) : (
-            <span className="text-text-muted">No query tab open</span>
-          )}
-        </div>
-        {activeTab && (
-          <div className="flex items-center gap-1.5 min-w-0">
-            {activeTab.isExecuting ? (
-              <>
-                <span className="w-3 h-3 border-[1.5px] border-accent border-t-transparent rounded-full animate-spin" />
-                <span>Executing…</span>
-                <QueryProgressLabel tabId={activeTab.id} className="text-text-muted" />
-              </>
-            ) : activeTab.queryError ? (
-              <>
-                <AlertIcon size={13} className="text-error" />
-                <span className="text-error">
-                  {activeTab.queryResults?.length ? "Completed with errors" : "Query failed"}
-                </span>
-              </>
-            ) : activeTab.queryResults ? (
-              <>
-                <CheckIcon size={13} className="text-success" />
-                <span>{summarizeResults(activeTab.queryResults)}</span>
-                <span className="text-text-muted">· {formatDuration(activeTab.totalExecutionTimeMs)}</span>
-              </>
-            ) : null}
-          </div>
-        )}
-        {activeTx && <TxStatusItem status={activeTx} />}
-        <div className="ml-auto flex items-center gap-4">
-          {tabColorHex && <span className="w-2 h-2 rounded-full" style={{ backgroundColor: tabColorHex }} />}
-          {tabEngine && <span>{engineName(tabEngine)}</span>}
-          <span className="flex items-center gap-1.5">
-            <span className={`w-1.5 h-1.5 rounded-full ${activeConnections.size > 0 ? "bg-success" : "bg-text-muted"}`} />
-            {activeConnections.size} connected
-          </span>
-          <span>UTF-8</span>
-        </div>
-      </footer>
+      <StatusBar
+        activeTab={activeTab}
+        connectionName={tabConnectionName}
+        engine={tabEngine}
+        colorHex={tabColorHex}
+        activeTx={activeTx}
+        connectedCount={activeConnections.size}
+      />
 
       {/* Settings modal */}
       {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
